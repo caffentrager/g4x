@@ -39,12 +39,17 @@ class Tokenizer {
     }
   };
 
+  struct MergeInfo {
+    int32_t rank;
+    int32_t merged_id;
+  };
+
   void encode_segment(std::string_view seg, std::vector<int32_t>& out) const;
   static std::string replace_all(std::string_view s, std::string_view from, std::string_view to);
 
   std::vector<std::string> id_to_tok_;
   std::unordered_map<std::string, int32_t> tok_to_id_;
-  std::unordered_map<uint64_t, int32_t, PairHash> merge_ranks_;
+  std::unordered_map<uint64_t, MergeInfo, PairHash> merge_ranks_;
   std::vector<std::pair<std::string, int32_t>> added_tokens_;  // sorted longest-first
   int32_t byte_ids_[256] = {};
   int32_t bos_id_ = 2;

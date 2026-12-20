@@ -4,7 +4,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <queue>
 #include <sstream>
 
 #include "loader/json_min.h"
@@ -161,7 +163,14 @@ bool Tokenizer::load(const char* path, std::string* err) {
       auto ia = tok_to_id_.find(std::string(a));
       auto ib = tok_to_id_.find(std::string(b));
       if (ia != tok_to_id_.end() && ib != tok_to_id_.end()) {
-        merge_ranks_.emplace(pair_key(ia->second, ib->second), rank);
+        std::string combined;
+        combined.reserve(a.size() + b.size());
+        combined.append(a);
+        combined.append(b);
+        auto im = tok_to_id_.find(combined);
+        if (im != tok_to_id_.end()) {
+          merge_ranks_.emplace(pair_key(ia->second, ib->second), MergeInfo{rank, im->second});
+        }
       }
       ++rank;
     }
@@ -191,29 +200,68 @@ void Tokenizer::encode_segment(std::string_view seg, std::vector<int32_t>& out) 
     pos += len;
   }
 
-  // Greedy BPE merges by lowest merge rank
-  while (syms.size() >= 2) {
-    int32_t best_rank = std::numeric_limits<int32_t>::max();
-    size_t best_pos = syms.size();
-    int32_t best_merged = -1;
-    for (size_t i = 0; i + 1 < syms.size(); ++i) {
-      auto it = merge_ranks_.find(pair_key(syms[i], syms[i + 1]));
-      if (it != merge_ranks_.end() && it->second < best_rank) {
-        const std::string combined = id_to_tok_[static_cast<size_t>(syms[i])] +
-                                     id_to_tok_[static_cast<size_t>(syms[i + 1])];
-        auto iv = tok_to_id_.find(combined);
-        if (iv != tok_to_id_.end()) {
-          best_rank = it->second;
-          best_pos = i;
-          best_merged = iv->second;
-        }
-      }
-    }
-    if (best_merged < 0) break;
-    syms[best_pos] = best_merged;
-    syms.erase(syms.begin() + static_cast<ptrdiff_t>(best_pos + 1));
+  // Exact O(N log N) BPE merges using min-heap (rank asc, leftmost pos asc) + doubly-linked list
+  const int32_t n = static_cast<int32_t>(syms.size());
+  if (n == 0) return;
+  if (n == 1) {
+    out.push_back(syms[0]);
+    return;
   }
-  out.insert(out.end(), syms.begin(), syms.end());
+
+  std::vector<int32_t> prev(static_cast<size_t>(n));
+  std::vector<int32_t> next(static_cast<size_t>(n));
+  std::vector<uint8_t> alive(static_cast<size_t>(n), 1);
+  for (int32_t i = 0; i < n; ++i) {
+    prev[static_cast<size_t>(i)] = i - 1;
+    next[static_cast<size_t>(i)] = (i + 1 < n) ? (i + 1) : -1;
+  }
+
+  struct Cand {
+    int32_t rank;
+    int32_t left;
+    int32_t right;
+    bool operator>(const Cand& o) const noexcept {
+      return (rank != o.rank) ? (rank > o.rank) : (left > o.left);
+    }
+  };
+  std::vector<Cand> heap_buf;
+  heap_buf.reserve(static_cast<size_t>(n) * 2);
+  std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq(std::greater<Cand>(), std::move(heap_buf));
+
+  auto push_pair = [&](int32_t l, int32_t r) {
+    if (l < 0 || r < 0) return;
+    auto it = merge_ranks_.find(pair_key(syms[static_cast<size_t>(l)], syms[static_cast<size_t>(r)]));
+    if (it != merge_ranks_.end()) {
+      pq.push(Cand{it->second.rank, l, r});
+    }
+  };
+  for (int32_t i = 0; i + 1 < n; ++i) push_pair(i, i + 1);
+
+  while (!pq.empty()) {
+    const Cand c = pq.top();
+    pq.pop();
+    const int32_t l = c.left;
+    const int32_t r = c.right;
+    if (!alive[static_cast<size_t>(l)] || !alive[static_cast<size_t>(r)] ||
+        next[static_cast<size_t>(l)] != r) {
+      continue;
+    }
+    auto it = merge_ranks_.find(pair_key(syms[static_cast<size_t>(l)], syms[static_cast<size_t>(r)]));
+    if (it == merge_ranks_.end() || it->second.rank != c.rank) continue;
+
+    syms[static_cast<size_t>(l)] = it->second.merged_id;
+    alive[static_cast<size_t>(r)] = 0;
+    const int32_t nr = next[static_cast<size_t>(r)];
+    next[static_cast<size_t>(l)] = nr;
+    if (nr >= 0) prev[static_cast<size_t>(nr)] = l;
+
+    push_pair(prev[static_cast<size_t>(l)], l);
+    push_pair(l, nr);
+  }
+
+  for (int32_t cur = 0; cur >= 0; cur = next[static_cast<size_t>(cur)]) {
+    out.push_back(syms[static_cast<size_t>(cur)]);
+  }
 }
 
 std::vector<int32_t> Tokenizer::encode(std::string_view text, bool add_bos) const {

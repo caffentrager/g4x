@@ -1,10 +1,14 @@
 #pragma once
 
 #include <immintrin.h>
+#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <climits>
 #include <cstdint>
 
 namespace g4x::cpu {
@@ -36,7 +40,11 @@ class SpinPool {
   ~SpinPool() {
     if (nthreads_ > 1) {
       stop_.store(true, std::memory_order_release);
-      epoch_.fetch_add(1, std::memory_order_release);
+      epoch_.fetch_add(1, std::memory_order_seq_cst);
+      if (sleeping_.load(std::memory_order_seq_cst) > 0) {
+        ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&epoch_), FUTEX_WAKE_PRIVATE, INT_MAX,
+                  nullptr, nullptr, 0);
+      }
       for (int i = 1; i < nthreads_; ++i) {
         pthread_join(threads_[i - 1], nullptr);
       }
@@ -58,7 +66,11 @@ class SpinPool {
     fn_.store(fn, std::memory_order_relaxed);
     ctx_.store(ctx, std::memory_order_relaxed);
     done_.store(0, std::memory_order_relaxed);
-    epoch_.fetch_add(1, std::memory_order_release);
+    epoch_.fetch_add(1, std::memory_order_seq_cst);
+    if (sleeping_.load(std::memory_order_seq_cst) > 0) {
+      ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&epoch_), FUTEX_WAKE_PRIVATE, INT_MAX,
+                nullptr, nullptr, 0);
+    }
 
     fn(ctx, 0, nthreads_);
 
@@ -88,11 +100,24 @@ class SpinPool {
     pin_current_thread(tid);
     pool->ready_.fetch_add(1, std::memory_order_release);
 
-    uint64_t seen = 0;
+    uint32_t seen = 0;
+    constexpr int kMaxIdleSpins = 1500000;  // ~20ms hot spin during active inference, then 0% CPU futex sleep
     for (;;) {
-      uint64_t cur = pool->epoch_.load(std::memory_order_acquire);
+      uint32_t cur = pool->epoch_.load(std::memory_order_acquire);
+      int spins = 0;
       while (cur == seen) {
-        _mm_pause();
+        if (++spins < kMaxIdleSpins) {
+          _mm_pause();
+        } else {
+          pool->sleeping_.fetch_add(1, std::memory_order_seq_cst);
+          cur = pool->epoch_.load(std::memory_order_seq_cst);
+          if (cur == seen && !pool->stop_.load(std::memory_order_acquire)) {
+            ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&pool->epoch_), FUTEX_WAIT_PRIVATE,
+                      seen, nullptr, nullptr, 0);
+          }
+          pool->sleeping_.fetch_sub(1, std::memory_order_relaxed);
+          spins = 0;
+        }
         cur = pool->epoch_.load(std::memory_order_acquire);
       }
       seen = cur;
@@ -110,7 +135,8 @@ class SpinPool {
   pthread_t* threads_ = nullptr;
   WorkerArg* args_ = nullptr;
 
-  alignas(64) std::atomic<uint64_t> epoch_{0};
+  alignas(64) std::atomic<uint32_t> epoch_{0};
+  alignas(64) std::atomic<int> sleeping_{0};
   alignas(64) std::atomic<int> ready_{0};
   alignas(64) std::atomic<int> done_{0};
   alignas(64) std::atomic<bool> stop_{false};
