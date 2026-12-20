@@ -868,6 +868,120 @@ __global__ void plain_mm_tc_a8_kernel(const uint8_t* __restrict__ weights,
   }
 }
 
+// 8-warp BM=64, BN=64, BK=64 Ampere sm_86 INT8 Tensor Core GEMM for R >= 33 prefill (2x less weight traffic!)
+__global__ void plain_mm_tc_bn64_a8_kernel(const uint8_t* __restrict__ weights,
+                                           const uint16_t* __restrict__ scales,
+                                           int m, int k, int R,
+                                           const int8_t* __restrict__ x,
+                                           const float* __restrict__ xs,
+                                           const int32_t* __restrict__ xsum,
+                                           float* __restrict__ y,
+                                           int32_t* __restrict__ raw) {
+  constexpr int kBN = 64;
+  __shared__ uint32_t sm_w[64][17];   // 4,352 B
+  __shared__ uint32_t sm_x[kBN][17];  // 4,352 B
+
+  const int tid = threadIdx.x;  // 0..255 (8 warps = 4 M-warps x 2 N-warps!)
+  const int wid = tid >> 5;     // 0..7
+  const int wid_m = wid >> 1;   // 0..3 -> 16 rows each
+  const int wid_n = wid & 1;    // 0..1 -> 32 cols each
+  const int lane = tid & 31;
+  const int g = lane >> 2;      // 0..7
+  const int tg = lane & 3;      // 0..3
+
+  const int m_blk = blockIdx.x * 64;
+  const int m0 = m_blk + wid_m * 16;
+  const int r_blk = blockIdx.y * kBN;
+  const int r0 = r_blk + wid_n * 32;
+
+  int d0[4] = {0, 0, 0, 0};
+  int d1[4] = {0, 0, 0, 0};
+  int d2[4] = {0, 0, 0, 0};
+  int d3[4] = {0, 0, 0, 0};
+
+  for (int kk = 0; kk < k; kk += 64) {
+    // 256 threads load 64x64B W (1 uint4/thread!) and 64x64B X (1 uint4/thread!)
+    {
+      const int rr = tid >> 2;  // 0..63
+      const int q4 = tid & 3;   // 0..3
+      const int gm = m_blk + rr;
+      uint4 vw = make_uint4(0, 0, 0, 0);
+      if (gm < m && (kk + q4 * 16) < k) {
+        vw = __ldg(reinterpret_cast<const uint4*>(weights + size_t(gm) * k + kk) + q4);
+      }
+      sm_w[rr][q4 * 4 + 0] = vw.x;
+      sm_w[rr][q4 * 4 + 1] = vw.y;
+      sm_w[rr][q4 * 4 + 2] = vw.z;
+      sm_w[rr][q4 * 4 + 3] = vw.w;
+
+      const int gr = r_blk + rr;
+      uint4 vx = make_uint4(0, 0, 0, 0);
+      if (gr < R && (kk + q4 * 16) < k) {
+        vx = __ldg(reinterpret_cast<const uint4*>(x + size_t(gr) * k + kk) + q4);
+      }
+      sm_x[rr][q4 * 4 + 0] = vx.x;
+      sm_x[rr][q4 * 4 + 1] = vx.y;
+      sm_x[rr][q4 * 4 + 2] = vx.z;
+      sm_x[rr][q4 * 4 + 3] = vx.w;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int ks = 0; ks < 2; ++ks) {
+      const int ko = ks * 8;
+      const uint32_t a0 = sm_w[wid_m * 16 + g][ko + tg];
+      const uint32_t a1 = sm_w[wid_m * 16 + g + 8][ko + tg];
+      const uint32_t a2 = sm_w[wid_m * 16 + g][ko + 4 + tg];
+      const uint32_t a3 = sm_w[wid_m * 16 + g + 8][ko + 4 + tg];
+#pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const uint32_t b0 = sm_x[wid_n * 32 + nt * 8 + g][ko + tg];
+        const uint32_t b1 = sm_x[wid_n * 32 + nt * 8 + g][ko + 4 + tg];
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+            : "+r"(d0[nt]), "+r"(d1[nt]), "+r"(d2[nt]), "+r"(d3[nt])
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+      }
+    }
+    __syncthreads();
+  }
+
+  const bool row0_ok = (m0 + g) < m;
+  const bool row1_ok = (m0 + g + 8) < m;
+  const float sr0 = row0_ok ? row_scale(scales, m0 + g) : 0.0f;
+  const float sr1 = row1_ok ? row_scale(scales, m0 + g + 8) : 0.0f;
+#pragma unroll
+  for (int nt = 0; nt < 4; ++nt) {
+    const int c0 = r0 + nt * 8 + tg * 2;
+    const int c1 = c0 + 1;
+    if (c0 < R) {
+      const float xsc = xs[c0];
+      const int64_t bias = 128LL * int64_t(xsum[c0]);
+      if (row0_ok) {
+        if (raw) raw[size_t(c0) * m + (m0 + g)] = d0[nt];
+        y[size_t(c0) * m + (m0 + g)] = float(int64_t(d0[nt]) - bias) * xsc * sr0;
+      }
+      if (row1_ok) {
+        if (raw) raw[size_t(c0) * m + (m0 + g + 8)] = d2[nt];
+        y[size_t(c0) * m + (m0 + g + 8)] = float(int64_t(d2[nt]) - bias) * xsc * sr1;
+      }
+    }
+    if (c1 < R) {
+      const float xsc = xs[c1];
+      const int64_t bias = 128LL * int64_t(xsum[c1]);
+      if (row0_ok) {
+        if (raw) raw[size_t(c1) * m + (m0 + g)] = d1[nt];
+        y[size_t(c1) * m + (m0 + g)] = float(int64_t(d1[nt]) - bias) * xsc * sr0;
+      }
+      if (row1_ok) {
+        if (raw) raw[size_t(c1) * m + (m0 + g + 8)] = d3[nt];
+        y[size_t(c1) * m + (m0 + g + 8)] = float(int64_t(d3[nt]) - bias) * xsc * sr1;
+      }
+    }
+  }
+}
+
 // ============================================================================
 // Phase 4C: Batched Packed MoE (decode each 16x16 FITQ tile ONCE for up to 8 tokens!)
 // ============================================================================
@@ -1599,7 +1713,13 @@ void launch_plain8_mm_a8(const uint8_t* d_u8, const uint16_t* d_s_row, int M, in
     }
     return;
   }
-  // R >= 9: Coalesced BK=64 Ampere sm_86 INT8 Tensor Core mma.sync.aligned.m16n8k32 (380+ GB/s & 162 TOPS!)
+  // R >= 33: 8-warp BM=64, BN=64, BK=64 Ampere sm_86 INT8 Tensor Core GEMM (2x less weight traffic!)
+  if (R >= 33) {
+    const dim3 grid((M + 63) / 64, (R + 63) / 64);
+    plain_mm_tc_bn64_a8_kernel<<<grid, 256, 0, s>>>(d_u8, d_s_row, M, K, R, d_x_i8, d_x_scale, d_x_sum, d_y_rot, d_acc_out);
+    return;
+  }
+  // R in 9..32: 4-warp BM=64, BN=32, BK=64 Ampere sm_86 INT8 Tensor Core GEMM
   const dim3 grid((M + 63) / 64, (R + 31) / 32);
   plain_mm_tc_a8_kernel<<<grid, 128, 0, s>>>(d_u8, d_s_row, M, K, R, d_x_i8, d_x_scale, d_x_sum, d_y_rot, d_acc_out);
 }

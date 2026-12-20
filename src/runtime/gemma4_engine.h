@@ -332,8 +332,9 @@ class Gemma4Engine {
   void* h_row_map_ = nullptr;
   int32_t* h_staged_toks_ = nullptr;
   float* h_staged_ws_ = nullptr;
-  static constexpr int kMaxBatchedPairs = 256;
-  static constexpr int kMaxBatchedWork = 256;
+  static constexpr int kMaxBatchedPairs = 1024;
+  static constexpr int kMaxBatchedWork = 512;
+  static constexpr int kMaxPrefillWaves = 6;
 
   // Dynamic zero-stall 4-slot pipelined async LRFU cache (BG stager ring + stream_pcie_!)
   static constexpr int kPromRing = 4;
