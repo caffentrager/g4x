@@ -1,0 +1,108 @@
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+#include "g4x/fitq_format.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// ============================================================================
+// Zen 3 x86-64 GAS (.S) AVX2 + FMA + BMI2 microkernels (System V AMD64 ABI)
+// ============================================================================
+// Each computes raw unscaled dot products for one 16-row band of K/16 FITQ 16x16 tiles.
+// `K` must be a positive multiple of 16 (Gemma 4 26B-A4B uses K=2816 and K=704).
+//
+// `tile_row` points to (K/16) contiguous 16x16 tiles:
+//   t4: W=32 u32 words (128 bytes) per tile -> wc[0..15], wf[0..15]
+//   t5: W=40 u32 words (160 bytes) per tile -> wc[0..15], wf[0..23]
+//
+// Exact FP32 dot product:
+//   out_dot16[lr] = sum_{c=0}^{K-1} float(q[lr, c]) * x_rot[c]
+// A8 integer dot product:
+//   out_acc16[lr] = sum_{c=0}^{K-1} int32_t(q[lr, c]) * int32_t(x_i8[c])
+//   (Note: t4 has q in [0..57], safe for vpmaddubsw; t5 has q in [0..229], must NOT overflow s16!)
+
+void g4x_zen3_t4_band_f32(const uint32_t* tile_row, const float* x_rot, int K, float* out_dot16);
+void g4x_zen3_t5_band_f32(const uint32_t* tile_row, const float* x_rot, int K, float* out_dot16);
+void g4x_zen3_t4_band_a8(const uint32_t* tile_row, const int8_t* x_i8, int K, int32_t* out_acc16);
+void g4x_zen3_t5_band_a8(const uint32_t* tile_row, const int8_t* x_i8, int K, int32_t* out_acc16);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif
+
+namespace g4x::cpu {
+
+class SpinPool;
+
+// Input rotation x_rot = FWHT_{rot_in}(D(sign_in) * x) and A8 quantization.
+// If x_rot_f32 is non-null, writes rotated FP32 vector.
+// If x_i8 is non-null, quantizes x_rot to symmetric int8 [-127..127] with scale & sum.
+void rot_in_a8(const float* x, const uint32_t* sign_in, int K, int rot_in,
+               float* x_rot_f32, int8_t* x_i8, float* x_scale, int32_t* x_sum);
+
+// Inverse output rotation in-place: y = D(out_signs) * FWHT_{rot_out}(y)
+void inv_rot_out(float* y, const uint32_t* out_signs, int M, int rot_out);
+
+// Multi-threaded packed FITQ matvec: y = R_out^-1(W_rot * R_in(x))
+// Uses Zen 3 GAS ASM band kernels across SpinPool physical cores 0..5.
+void packed_gemv_mt(SpinPool& pool, CodeType code, const uint32_t* streams, const uint16_t* s_row,
+                    const uint32_t* sign_in, const uint32_t* out_signs,
+                    float unit, int rot_in, int rot_out, int M, int K,
+                    const float* x, float* y, bool exact_f32);
+
+// Multi-threaded pre-rotated A8 matvec (no rot_in / inv_rot_out) for raw DDR4 roofline & hybrid MoE.
+// If acc_out is non-null, writes raw int32 accumulators [M].
+// If y_rot_out is non-null, writes dequantized rotated outputs [M].
+void packed_gemv_a8_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* streams, const uint16_t* s_row,
+                               float unit, int M, int K,
+                               const int8_t* x_i8, float x_scale, int32_t x_sum,
+                               int32_t* acc_out, float* y_rot_out);
+
+// Multi-threaded pre-rotated exact FP32 matvec (no rot_in / inv_rot_out).
+void packed_gemv_f32_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* streams, const uint16_t* s_row,
+                                float unit, int M, int K,
+                                const float* x_rot, float* y_rot_out);
+
+}  // namespace g4x::cpu
+
+namespace g4x::gpu {
+
+// Input rotation R_in(x) = FWHT_{rot_in}(D(sign_in) * x) for R rows (rot_in in {1, 64, 128, 256, 4096, 8192})
+void launch_rot_in_f32(const float* d_x, const uint32_t* d_sign_in, int R, int K, int rot_in,
+                       float* d_x_rot, cudaStream_t s);
+
+// Input rotation + A8 quantization (x_i8, x_scale, x_sum).
+// When rot_in > 4096 or K > 8192, d_f32_tmp must hold at least R * K floats (rot_in<=8192 runs in SMEM).
+void launch_rot_in_a8(const float* d_x, const uint32_t* d_sign_in, int R, int K, int rot_in,
+                      int8_t* d_x_i8, float* d_x_scale, int32_t* d_x_sum,
+                      float* d_f32_tmp, cudaStream_t s);
+
+// Output inverse rotation R_out^-1(y_rot) = D(out_signs) * FWHT_{rot_out}(y_rot) (rot_out in {1, 64, 128})
+void launch_inv_rot_out(const float* d_y_rot, const uint32_t* d_out_signs, int R, int M, int rot_out,
+                        float* d_y, cudaStream_t s);
+
+// FITQ packed t4/t5 GEMV (R=1) using sm_86 inline PTX (shf.l.clamp, lop3.b32, dp4a.u32.s32).
+// If d_acc_out != nullptr (A8 variant), also writes raw int32 accumulators [M] for exact parity checking.
+void launch_packed_gemv_a8(CodeType code, const uint32_t* d_streams, const uint16_t* d_s_row,
+                           float unit, int M, int K,
+                           const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                           float* d_y_rot, cudaStream_t s, int32_t* d_acc_out = nullptr);
+
+void launch_packed_gemv_f32(CodeType code, const uint32_t* d_streams, const uint16_t* d_s_row,
+                            float unit, int M, int K,
+                            const float* d_x_rot, float* d_y_rot, cudaStream_t s);
+
+// Plain8 GEMV (u8[M, K], s_row[M]) using sm_86 dp4a.u32.s32 (A8) and exact FP32.
+void launch_plain8_gemv_a8(const uint8_t* d_u8, const uint16_t* d_s_row, int M, int K,
+                           const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                           float* d_y_rot, cudaStream_t s, int32_t* d_acc_out = nullptr);
+
+void launch_plain8_gemv_f32(const uint8_t* d_u8, const uint16_t* d_s_row, int M, int K,
+                            const float* d_x_rot, float* d_y_rot, cudaStream_t s);
+
+}  // namespace g4x::gpu
