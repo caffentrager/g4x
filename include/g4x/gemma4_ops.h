@@ -118,12 +118,14 @@ void launch_gqa_attn_i8(const float* d_q,
                         const int8_t* d_v_i8, const __half* d_v_sc,
                         const float* d_k_norm,  // required when k_eq_v == true
                         int R, int n_q, int n_kv, int hd, int kv_end0, int kv_cap, int window, bool k_eq_v,
-                        float* d_out, float* d_split_buf, cudaStream_t s);
+                        float* d_out, float* d_split_buf, cudaStream_t s,
+                        const int32_t* d_kv_end = nullptr);
 
 // Helper for MTP drafter: Q-only RMSNorm + RoPE(pos) (no KV store).
 void launch_q_norm_rope_only(const float* d_q_raw, const float* d_q_norm,
                              int n_q, int hd, int rot_pairs, float eps, int pos,
-                             float* d_q_out, cudaStream_t s);
+                             float* d_q_out, cudaStream_t s,
+                             const int32_t* d_pos = nullptr);
 
 // Gemma 4 MoE Router (single token):
 // tmp = rms_norm_unit(d_attn_out) * (1/sqrt(hidden)) * d_router_scale

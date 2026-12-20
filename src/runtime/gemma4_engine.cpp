@@ -141,9 +141,12 @@ void* Gemma4Engine::d_alloc(size_t bytes) {
 void Gemma4Engine::start_promote_thread() {
   stop_promote_thread();
   promote_stop_ = false;
-  promote_copy_req_ = false;
-  promote_copy_done_.store(false, std::memory_order_relaxed);
-  promote_copy_busy_.store(false, std::memory_order_relaxed);
+  prom_q_head_ = prom_q_tail_ = 0;
+  for (int r = 0; r < kPromRing; ++r) {
+    prom_ring_[r].state.store(0, std::memory_order_relaxed);
+    prom_ring_[r].layer = prom_ring_[r].exp = prom_ring_[r].cache_slot = -1;
+    prom_ring_[r].bytes = 0;
+  }
   promote_thread_ = std::thread(&Gemma4Engine::promote_worker_loop, this);
 }
 
@@ -152,32 +155,42 @@ void Gemma4Engine::stop_promote_thread() {
   {
     std::lock_guard<std::mutex> lk(promote_mtx_);
     promote_stop_ = true;
-    promote_copy_req_ = false;
+    prom_q_head_ = prom_q_tail_ = 0;
   }
   promote_cv_.notify_all();
   promote_thread_.join();
-  promote_copy_done_.store(false, std::memory_order_relaxed);
-  promote_copy_busy_.store(false, std::memory_order_relaxed);
+  for (int r = 0; r < kPromRing; ++r) {
+    prom_ring_[r].state.store(0, std::memory_order_relaxed);
+  }
+}
+
+void Gemma4Engine::drain_all_promotions() {
+  for (int r = 0; r < kPromRing; ++r) {
+    if (prom_ring_[r].state.load(std::memory_order_acquire) == 3) {
+      cuda_chk(cudaEventSynchronize(prom_ring_[r].ev_done), "sync prom ring");
+    }
+  }
+  poll_async_promote();
 }
 
 void Gemma4Engine::promote_worker_loop() {
   auto align64 = [](uint64_t x) { return (x + 63ULL) & ~63ULL; };
   while (true) {
-    int l = -1, e = -1;
+    int r = -1;
     {
       std::unique_lock<std::mutex> lk(promote_mtx_);
-      promote_cv_.wait(lk, [&] { return promote_stop_ || promote_copy_req_; });
+      promote_cv_.wait(lk, [&] { return promote_stop_ || (prom_q_head_ != prom_q_tail_); });
       if (promote_stop_) return;
-      l = stage_layer_;
-      e = stage_exp_;
-      promote_copy_req_ = false;
+      r = prom_q_[prom_q_head_];
+      prom_q_head_ = (prom_q_head_ + 1) % (kPromRing * 2);
     }
-    const LayerWeights& lw = layers_[static_cast<size_t>(l)];
-    const HostExpert& he = lw.host_exp[e];
+    PromSlot& ps = prom_ring_[r];
+    const LayerWeights& lw = layers_[static_cast<size_t>(ps.layer)];
+    const HostExpert& he = lw.host_exp[ps.exp];
     uint64_t loff = 0;
     auto copy_part = [&](const void* src, uint64_t nb) {
       if (nb == 0 || !src) return;
-      std::memcpy(h_promote_bounce_ + loff, src, static_cast<size_t>(nb));
+      std::memcpy(ps.h_buf + loff, src, static_cast<size_t>(nb));
       loff += align64(nb);
     };
     copy_part(he.gu_streams, he.gu_stream_bytes);
@@ -187,9 +200,8 @@ void Gemma4Engine::promote_worker_loop() {
     copy_part(he.dn_s_row, spec::kHiddenSize * sizeof(uint16_t));
     copy_part(he.dn_out_signs, he.dn_out_sign_bytes);
     copy_part(he.dn_sign_in, he.dn_in_sign_bytes);
-    stage_bytes_ = loff;
-    promote_copy_done_.store(true, std::memory_order_release);
-    promote_copy_busy_.store(false, std::memory_order_release);
+    ps.bytes = loff;
+    ps.state.store(2, std::memory_order_release);  // READY_DMA
   }
 }
 
@@ -226,10 +238,12 @@ void Gemma4Engine::unload() {
     if (ev_gpu_stage_done_[i]) { cudaEventDestroy(ev_gpu_stage_done_[i]); ev_gpu_stage_done_[i] = nullptr; }
     d_stage_[i] = nullptr;
   }
-  if (ev_promote_done_) { cudaEventDestroy(ev_promote_done_); ev_promote_done_ = nullptr; }
+  for (int r = 0; r < kPromRing; ++r) {
+    if (prom_ring_[r].ev_done) { cudaEventDestroy(prom_ring_[r].ev_done); prom_ring_[r].ev_done = nullptr; }
+    if (prom_ring_[r].h_buf) { cudaFreeHost(prom_ring_[r].h_buf); prom_ring_[r].h_buf = nullptr; }
+    prom_ring_[r].state.store(0, std::memory_order_relaxed);
+  }
   if (ev_main_before_promote_) { cudaEventDestroy(ev_main_before_promote_); ev_main_before_promote_ = nullptr; }
-  promote_inflight_ = false;
-  promote_slot_ = promote_layer_ = promote_exp_ = -1;
   cache_slots_.clear();
   cpu_sum_inflight_ = false;
   for (void* p : dev_allocs_) cudaFree(p);
@@ -291,10 +305,12 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
     cuda_chk(cudaEventCreateWithFlags(&ev_pcie_ready_[i], cudaEventDisableTiming), "ev_pcie_ready");
     cuda_chk(cudaEventCreateWithFlags(&ev_gpu_stage_done_[i], cudaEventDisableTiming), "ev_gpu_stage_done");
   }
-  cuda_chk(cudaEventCreateWithFlags(&ev_promote_done_, cudaEventDisableTiming), "ev_promote_done");
+  for (int r = 0; r < kPromRing; ++r) {
+    cuda_chk(cudaEventCreateWithFlags(&prom_ring_[r].ev_done, cudaEventDisableTiming), "ev_prom_ring");
+    cuda_chk(cudaMallocHost(&prom_ring_[r].h_buf, 4ULL << 20), "pin prom_ring");
+    prom_ring_[r].state.store(0, std::memory_order_relaxed);
+  }
   cuda_chk(cudaEventCreateWithFlags(&ev_main_before_promote_, cudaEventDisableTiming), "ev_main_bp");
-  promote_inflight_ = false;
-  promote_slot_ = promote_layer_ = promote_exp_ = -1;
   global_step_ = 0;
   total_promotions_ = 0;
 
@@ -656,9 +672,12 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   if (!cfg.all_cpu_experts) {
     cuda_chk(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo before experts");
     const uint64_t used_now = total_b - free_b;
+    const uint64_t mtp_res = static_cast<uint64_t>(std::max(0, cfg.mtp_vram_reserve_mib)) << 20;
     const uint64_t budget_bytes = static_cast<uint64_t>(cfg.vram_budget_mib) << 20;
-    uint64_t avail = (budget_bytes > used_now + (192ULL << 20)) ? (budget_bytes - used_now - (192ULL << 20)) : 0;
-    const uint64_t hard_cap = (free_b > (256ULL << 20)) ? (free_b - (256ULL << 20)) : 0;
+    uint64_t avail = (budget_bytes > used_now + mtp_res + (192ULL << 20))
+                         ? (budget_bytes - used_now - mtp_res - (192ULL << 20))
+                         : 0;
+    const uint64_t hard_cap = (free_b > mtp_res + (256ULL << 20)) ? (free_b - mtp_res - (256ULL << 20)) : 0;
     avail = std::min(avail, hard_cap);
 
     auto align64 = [](uint64_t x) { return (x + 63ULL) & ~63ULL; };
@@ -763,43 +782,66 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   return true;
 }
 
-void Gemma4Engine::poll_async_promote() {
-  if (promote_inflight_) {
-    if (cudaEventQuery(ev_promote_done_) != cudaSuccess) return;
-    // Async DMA finished cleanly: publish the new resident expert!
-    LayerWeights& lw = layers_[static_cast<size_t>(promote_layer_)];
-    lw.dev_exp[promote_exp_].resident = true;
-    lw.host_exp[promote_exp_].in_vram = true;
-    lw.exp_miss_streak[promote_exp_] = 0;
-    CacheSlot& slot = cache_slots_[static_cast<size_t>(promote_slot_)];
-    slot.layer = promote_layer_;
-    slot.exp = promote_exp_;
+void Gemma4Engine::poll_async_promote(bool launch_dmas) {
+  if (cache_slots_.empty()) return;
+  // Pass 1: Complete any finished PCIe DMAs in the ring!
+  for (int r = 0; r < kPromRing; ++r) {
+    PromSlot& ps = prom_ring_[r];
+    if (ps.state.load(std::memory_order_acquire) != 3) continue;
+    if (cudaEventQuery(ps.ev_done) != cudaSuccess) continue;
+    LayerWeights& lw = layers_[static_cast<size_t>(ps.layer)];
+    lw.dev_exp[ps.exp].resident = true;
+    lw.host_exp[ps.exp].in_vram = true;
+    lw.exp_miss_streak[ps.exp] = 0;
+    CacheSlot& slot = cache_slots_[static_cast<size_t>(ps.cache_slot)];
+    slot.layer = ps.layer;
+    slot.exp = ps.exp;
     slot.score = 2.5f;
     slot.last_step = global_step_;
-    lw.exp_score[promote_exp_] = 2.5f;
-    lw.exp_last_step[promote_exp_] = global_step_;
-    promote_inflight_ = false;
-    promote_slot_ = promote_layer_ = promote_exp_ = -1;
+    lw.exp_score[ps.exp] = 2.5f;
+    lw.exp_last_step[ps.exp] = global_step_;
+    ps.layer = ps.exp = ps.cache_slot = -1;
+    ps.state.store(0, std::memory_order_release);
     ++total_promotions_;
   }
+  if (!launch_dmas) return;
 
-  // If background thread finished copying a cold expert into pinned h_promote_bounce_, fire zero-stall DMA now!
-  if (!promote_inflight_ && promote_copy_done_.load(std::memory_order_acquire)) {
-    promote_copy_done_.store(false, std::memory_order_relaxed);
-    const int layer = stage_layer_;
-    const int exp = stage_exp_;
-    if (layer < 0 || exp < 0) return;
+  // Pass 2: Launch async PCIe DMA for any READY_DMA slots (pipelined back-to-back at 25.1 GB/s!)
+  bool recorded_main = false;
+  for (int r = 0; r < kPromRing; ++r) {
+    PromSlot& ps = prom_ring_[r];
+    if (ps.state.load(std::memory_order_acquire) != 2) continue;
+    const int layer = ps.layer;
+    const int exp = ps.exp;
+    if (layer < 0 || exp < 0) {
+      ps.state.store(0, std::memory_order_release);
+      continue;
+    }
     LayerWeights& lw = layers_[static_cast<size_t>(layer)];
-    if (lw.dev_exp[exp].resident) return;
+    if (lw.dev_exp[exp].resident) {
+      ps.layer = ps.exp = -1;
+      ps.state.store(0, std::memory_order_release);
+      continue;
+    }
     const HostExpert& he = lw.host_exp[exp];
     const int bkt = expert_bucket(he.gu_code, he.dn_code);
-    const uint64_t need = stage_bytes_;
+    const uint64_t need = ps.bytes;
 
     int best_slot = -1;
     float best_score = 1e30f;
     for (size_t si = 0; si < cache_slots_.size(); ++si) {
       const CacheSlot& cs = cache_slots_[si];
       if (cs.bucket != bkt || cs.cap_bytes < need) continue;
+      // Never evict a cache slot that currently has an inflight DMA!
+      bool locked = false;
+      for (int o = 0; o < kPromRing; ++o) {
+        if (prom_ring_[o].state.load(std::memory_order_relaxed) == 3 &&
+            prom_ring_[o].cache_slot == static_cast<int>(si)) {
+          locked = true;
+          break;
+        }
+      }
+      if (locked) continue;
       const uint64_t age = (global_step_ > cs.last_step) ? (global_step_ - cs.last_step) : 0;
       const float eff = cs.score * decay_pow(age);
       if (eff < best_score) {
@@ -807,9 +849,12 @@ void Gemma4Engine::poll_async_promote() {
         best_slot = static_cast<int>(si);
       }
     }
-    if (best_slot < 0) return;
+    if (best_slot < 0) {
+      ps.layer = ps.exp = -1;
+      ps.state.store(0, std::memory_order_release);
+      continue;
+    }
 
-    // Evict victim immediately (prior kernels on stream_main_ finish before DMA via ev_main_before_promote_)
     CacheSlot& victim = cache_slots_[static_cast<size_t>(best_slot)];
     if (victim.layer >= 0 && victim.exp >= 0) {
       LayerWeights& vlw = layers_[static_cast<size_t>(victim.layer)];
@@ -845,37 +890,48 @@ void Gemma4Engine::poll_async_promote() {
     de.slot_idx = best_slot;
     de.resident = false;
 
-    cuda_chk(cudaEventRecord(ev_main_before_promote_, stream_main_), "rec main before promote");
-    cuda_chk(cudaStreamWaitEvent(stream_pcie_, ev_main_before_promote_, 0), "wait main before promote");
-    cuda_chk(cudaMemcpyAsync(victim.ptr, h_promote_bounce_, static_cast<size_t>(stage_bytes_),
+    if (!recorded_main) {
+      cuda_chk(cudaEventRecord(ev_main_before_promote_, stream_main_), "rec main before promote");
+      cuda_chk(cudaStreamWaitEvent(stream_pcie_, ev_main_before_promote_, 0), "wait main before promote");
+      recorded_main = true;
+    }
+    cuda_chk(cudaMemcpyAsync(victim.ptr, ps.h_buf, static_cast<size_t>(ps.bytes),
                              cudaMemcpyHostToDevice, stream_pcie_), "H2D pinned promote");
-    cuda_chk(cudaEventRecord(ev_promote_done_, stream_pcie_), "rec promote done");
-    promote_inflight_ = true;
-    promote_slot_ = best_slot;
-    promote_layer_ = layer;
-    promote_exp_ = exp;
+    cuda_chk(cudaEventRecord(ps.ev_done, stream_pcie_), "rec promote done");
+    ps.cache_slot = best_slot;
+    ps.state.store(3, std::memory_order_release);  // DMA_INFLIGHT
   }
 }
 
-void Gemma4Engine::maybe_promote_expert(int layer, int exp, const int32_t* protected_ids, int n_prot) {
+void Gemma4Engine::maybe_promote_expert(int layer, int exp, const int32_t* protected_ids, int n_prot, int min_streak) {
   (void)protected_ids;
   (void)n_prot;
   if (cfg_.all_cpu_experts || cache_slots_.empty()) return;
-  if (promote_inflight_ || promote_copy_busy_.load(std::memory_order_acquire) ||
-      promote_copy_done_.load(std::memory_order_acquire)) {
-    return;  // Background stager or PCIe DMA already active -> zero host stall!
-  }
   LayerWeights& lw = layers_[static_cast<size_t>(layer)];
   if (lw.dev_exp[exp].resident) return;
-  if (lw.exp_miss_streak[exp] < 2) return;
+  if (lw.exp_miss_streak[exp] < min_streak) return;
 
-  // Dispatch 3 MiB mmap->pinned copy onto background thread (~1 us here!)
-  promote_copy_busy_.store(true, std::memory_order_relaxed);
+  // Deduplicate against already queued/inflight ring slots & find a FREE slot
+  int free_r = -1;
+  for (int r = 0; r < kPromRing; ++r) {
+    const int st = prom_ring_[r].state.load(std::memory_order_acquire);
+    if (st == 0) {
+      if (free_r < 0) free_r = r;
+    } else if (prom_ring_[r].layer == layer && prom_ring_[r].exp == exp) {
+      return;  // Already in progress!
+    }
+  }
+  if (free_r < 0) return;
+
+  PromSlot& ps = prom_ring_[free_r];
+  ps.layer = layer;
+  ps.exp = exp;
+  ps.cache_slot = -1;
+  ps.state.store(1, std::memory_order_release);  // COPYING_BG
   {
     std::lock_guard<std::mutex> lk(promote_mtx_);
-    stage_layer_ = layer;
-    stage_exp_ = exp;
-    promote_copy_req_ = true;
+    prom_q_[prom_q_tail_] = free_r;
+    prom_q_tail_ = (prom_q_tail_ + 1) % (kPromRing * 2);
   }
   promote_cv_.notify_one();
 }
@@ -1349,11 +1405,16 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
     return true;
   }
 
+  const bool prof = cfg_.profile;
+  auto now = [] { return std::chrono::steady_clock::now(); };
+  auto ms_since = [](auto t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  };
+
   const bool is_verify = (R <= spec::kMaxVerifyRows);
-  // If large prefill will use stream_pcie_ for cold expert staging, wait for any inflight LRFU promote first!
-  if (!is_verify && promote_inflight_) {
-    cuda_chk(cudaEventSynchronize(ev_promote_done_), "sync promote before prefill");
-    poll_async_promote();
+  // If large prefill will use stream_pcie_ for cold expert staging, drain any inflight LRFU promotes first!
+  if (!is_verify) {
+    drain_all_promotions();
   }
 
   // 1. Embedding lookup on CPU for R tokens + H2D
@@ -1398,12 +1459,14 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
 
   // 2. 30 Transformer layers
   for (int l = 0; l < spec::kNumLayers; ++l) {
-    if (is_verify) poll_async_promote();
+    if (is_verify) poll_async_promote(true);
     LayerWeights& lw = layers_[static_cast<size_t>(l)];
 
+    auto tp = now();
     // 2.1 Batched QKV (dp4a weight-reuse for R<=8, Ampere INT8 Tensor Core mma.sync for R>=9!)
     gpu::launch_plain8_mm_a8(lw.qkv_concat.u8, lw.qkv_concat.s_row, lw.qkv_concat.M, lw.qkv_concat.K, R,
                              d_x_i8_, d_x_sc_, d_x_sum_, d_qkv_raw_, stream_main_);
+    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
 
     // 2.2 Fused inv_rot(128) + QK norm + RoPE + INT8/k_eq_v KV store + causal GQA attention
     const float* d_q_ptr = d_qkv_raw_;
@@ -1420,6 +1483,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
         R, spec::kNumHeads, lw.n_kv, lw.hd, pos0, lw.kv_cap, lw.window, lw.is_global,
         d_attn_out_, nullptr, stream_main_);
+    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_kv_ms += ms_since(tp); tp = now(); }
 
     // 2.3 Batched O projection + 5-in-1 post_o_fused for all R rows
     gpu::launch_rot_in_a8(d_attn_out_, lw.d_o_sign_in, R, lw.o_proj.K, lw.o_proj.rot_in,
@@ -1431,6 +1495,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         lw.d_attn_post_norm, lw.d_ffn_pre_norm_2, lw.d_router_scale, lw.d_ffn_norm, lw.d_mlp_gu_sign_in,
         R, spec::kHiddenSize, spec::kRmsNormEps,
         d_moe_in_, d_router_tmp_, d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
+    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
 
     // 2.4 Batched router + async D2H (overlaps with Shared MLP!)
     ops::launch_router_logits_topk_gemma4(
@@ -1446,6 +1511,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
     cuda_chk(cudaMemcpyAsync(h_moe_in_, d_moe_in_, static_cast<size_t>(R) * spec::kHiddenSize * sizeof(float),
                              cudaMemcpyDeviceToHost, stream_d2h_), "D2H batch moe_in");
     cuda_chk(cudaEventRecord(ev_moe_in_ready_, stream_d2h_), "rec batch moe_in");
+    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.router_ms += ms_since(tp); tp = now(); }
 
     // 2.5 Batched Shared MLP (Tensor Core for R>=9, weight-reuse dp4a for R<=8!)
     gpu::launch_plain8_mm_a8(lw.mlp_gu_concat.u8, lw.mlp_gu_concat.s_row, lw.mlp_gu_concat.M, lw.mlp_gu_concat.K, R,
@@ -1456,6 +1522,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
     gpu::launch_plain8_mm_a8(lw.mlp_down.u8, lw.mlp_down.s_row, lw.mlp_down.M, lw.mlp_down.K, R,
                              d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_out_, stream_main_);
+    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.shared_mlp_ms += ms_since(tp); tp = now(); }
 
     // 2.6 Sync router D2H and group all R*8 routed pairs by expert ID (0..127)
     cuda_chk(cudaEventSynchronize(ev_moe_in_ready_), "sync batch moe_in");
@@ -1463,7 +1530,6 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
     struct TokWeight { int32_t tok; float w; };
     std::array<std::vector<TokWeight>, spec::kNumExperts> exp_routes;
     int total_gpu_hits = 0, total_cpu_misses = 0;
-    int first_cold_prom = -1;
     for (int r = 0; r < R; ++r) {
       for (int k = 0; k < spec::kTopK; ++k) {
         const int id = h_top_ids_[r * spec::kTopK + k];
@@ -1484,7 +1550,6 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
           ++total_cpu_misses;
           if (is_verify) {
             lw.exp_miss_streak[id] += 1;
-            if (first_cold_prom < 0 && lw.exp_miss_streak[id] >= 2) first_cold_prom = id;
           }
         }
       }
@@ -1599,9 +1664,11 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       } else {
         ops::launch_zero_f32(d_moe_sum_, R * spec::kHiddenSize, stream_main_);
       }
+      if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.gpu_exp_ms += ms_since(tp); tp = now(); }
 
       // Run cold experts on Zen 3 ASM concurrently (L1/L2 weight reuse across routed tokens!)
       if (!cold_exps.empty()) {
+        auto tc0 = now();
         if (cpu_sum_inflight_) {
           cuda_chk(cudaEventSynchronize(ev_cpu_sum_sent_), "sync prev batch cpu_sum");
           cpu_sum_inflight_ = false;
@@ -1663,6 +1730,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         cuda_chk(cudaEventRecord(ev_cpu_sum_sent_, stream_main_), "rec batch cpu_sum");
         cpu_sum_inflight_ = true;
         ops::launch_vec_add(d_moe_sum_, d_moe_tmp_, R * spec::kHiddenSize, stream_main_);
+        if (prof) { stats_.prof.cpu_exp_wall_ms += ms_since(tc0); }
       }
     } else {
       // =====================================================================
@@ -1894,6 +1962,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
     }
 
     // 2.7 Fused combine + mlp inv_rot(128) + scalar + NEXT layer norm+rot_in_a8(256) for all R rows!
+    if (prof) { tp = now(); }
     const float* next_norm = (l + 1 < spec::kNumLayers) ? layers_[static_cast<size_t>(l + 1)].d_attn_norm : nullptr;
     const uint32_t* next_sign_in = (l + 1 < spec::kNumLayers) ? layers_[static_cast<size_t>(l + 1)].d_q_sign_in : nullptr;
     ops::launch_ffn_combine_next_fused(
@@ -1902,15 +1971,44 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         lw.d_ffn_post_norm_1, lw.d_ffn_post_norm_2, lw.d_ffn_post_norm,
         lw.layer_scalar, R, spec::kHiddenSize, spec::kRmsNormEps,
         next_norm, next_sign_in, d_x_i8_, d_x_sc_, d_x_sum_, nullptr, stream_main_);
+    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.combine_ms += ms_since(tp); }
 
-    if (is_verify && !cfg_.all_cpu_experts && first_cold_prom >= 0) {
-      maybe_promote_expert(l, first_cold_prom, nullptr, 0);
+    // Smooth 4-slot trickle LRFU warmup across all 30 layers
+    if (!cfg_.all_cpu_experts && !cold_exps.empty()) {
+      if (is_verify) {
+        int promoted = 0;
+        for (int e : cold_exps) {
+          if (exp_routes[static_cast<size_t>(e)].size() >= 2) {
+            maybe_promote_expert(l, e, nullptr, 0, 1);
+            if (++promoted >= 3) break;
+          }
+        }
+        if (promoted < 2) {
+          for (int e : cold_exps) {
+            if (lw.exp_miss_streak[e] >= 2) {
+              maybe_promote_expert(l, e, nullptr, 0, 2);
+              if (++promoted >= 2) break;
+            }
+          }
+        }
+        poll_async_promote(true);
+      } else if (n_logits_tail > 0) {
+        poll_async_promote(true);
+        for (size_t ci = 0; ci < std::min<size_t>(2, cold_exps.size()); ++ci) {
+          const int e = cold_exps[ci];
+          if (exp_routes[static_cast<size_t>(e)].size() >= 3) {
+            lw.exp_miss_streak[e] = std::max(lw.exp_miss_streak[e], 2);
+            maybe_promote_expert(l, e, nullptr, 0, 2);
+          }
+        }
+      }
     }
   }
   global_step_ += static_cast<uint64_t>(R);
 
   // 3. Final norm (saving d_norm_ = d_tap_rows() for MTP!) + batched LM head argmax for last `n_logits_tail` rows
   if (n_logits_tail > 0) {
+    auto tlm = now();
     const int tail_off = R - n_logits_tail;
     gpu::launch_rms_norm_rot_in_a8(
         d_x_ + static_cast<size_t>(tail_off) * spec::kHiddenSize,
@@ -1926,6 +2024,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
     cuda_chk(cudaMemcpyAsync(h_max_logit_, d_lm_out_val_, n_logits_tail * sizeof(float),
                              cudaMemcpyDeviceToHost, stream_main_), "D2H batch logit");
     cuda_chk(cudaStreamSynchronize(stream_main_), "sync batch");
+    if (prof) { stats_.prof.lm_head_ms += ms_since(tlm); }
     cpu_sum_inflight_ = false;
     if (next_tokens_out) {
       for (int i = 0; i < n_logits_tail; ++i) next_tokens_out[i] = h_next_tok_[i];

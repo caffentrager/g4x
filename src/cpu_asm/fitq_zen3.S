@@ -209,4 +209,174 @@ band g4x_zen3_t5_band_a8,  5, 0
 band g4x_zen3_t4_band_f32, 4, 1
 band g4x_zen3_t5_band_f32, 5, 1
 
+// ============================================================================
+// Multi-token Zen 3 AVX2 A8 band microkernels (2x and 4x)!
+// Decode each 16x16 FITQ tile ONCE and accumulate 2 or 4 tokens simultaneously!
+// SysV ABI: rdi = tiles, rsi = const int8_t* const* xs, edx = K, rcx = out[16*ntok]
+// ============================================================================
+.macro dot_pair_multi bits, ntok, g
+    decode_pair \bits, \g
+    .if \bits == 4
+        vpmaddubsw ymm7, ymm0, ymm12
+        vpmaddwd ymm7, ymm7, ymm6
+        vpaddd ymm7, ymm7, [rsp + 0*256 + 32*\g]
+        vmovdqa [rsp + 0*256 + 32*\g], ymm7
+
+        vpmaddubsw ymm8, ymm0, ymm13
+        vpmaddwd ymm8, ymm8, ymm6
+        vpaddd ymm8, ymm8, [rsp + 1*256 + 32*\g]
+        vmovdqa [rsp + 1*256 + 32*\g], ymm8
+        .if \ntok == 4
+            vpmaddubsw ymm9, ymm0, ymm14
+            vpmaddwd ymm9, ymm9, ymm6
+            vpaddd ymm9, ymm9, [rsp + 2*256 + 32*\g]
+            vmovdqa [rsp + 2*256 + 32*\g], ymm9
+
+            vpmaddubsw ymm10, ymm0, ymm15
+            vpmaddwd ymm10, ymm10, ymm6
+            vpaddd ymm10, ymm10, [rsp + 3*256 + 32*\g]
+            vmovdqa [rsp + 3*256 + 32*\g], ymm10
+        .endif
+    .else
+        // Widen 2 rows of u8 -> i16 ONCE, then multiply against all ntok x vectors!
+        vextracti128 xmm1, ymm0, 1
+        vpmovzxbw ymm0, xmm0
+        vpmovzxbw ymm1, xmm1
+
+        vpmaddwd ymm2, ymm0, ymm12
+        vpmaddwd ymm3, ymm1, ymm12
+        vphaddd ymm2, ymm2, ymm3
+        vpaddd ymm2, ymm2, [rsp + 0*256 + 32*\g]
+        vmovdqa [rsp + 0*256 + 32*\g], ymm2
+
+        vpmaddwd ymm2, ymm0, ymm13
+        vpmaddwd ymm3, ymm1, ymm13
+        vphaddd ymm2, ymm2, ymm3
+        vpaddd ymm2, ymm2, [rsp + 1*256 + 32*\g]
+        vmovdqa [rsp + 1*256 + 32*\g], ymm2
+        .if \ntok == 4
+            vpmaddwd ymm2, ymm0, ymm14
+            vpmaddwd ymm3, ymm1, ymm14
+            vphaddd ymm2, ymm2, ymm3
+            vpaddd ymm2, ymm2, [rsp + 2*256 + 32*\g]
+            vmovdqa [rsp + 2*256 + 32*\g], ymm2
+
+            vpmaddwd ymm2, ymm0, ymm15
+            vpmaddwd ymm3, ymm1, ymm15
+            vphaddd ymm2, ymm2, ymm3
+            vpaddd ymm2, ymm2, [rsp + 3*256 + 32*\g]
+            vmovdqa [rsp + 3*256 + 32*\g], ymm2
+        .endif
+    .endif
+.endm
+
+.macro reduce_tok_slot bits, t
+    vmovdqa ymm8,  [rsp + \t*256 + 0]
+    vmovdqa ymm9,  [rsp + \t*256 + 32]
+    vmovdqa ymm10, [rsp + \t*256 + 64]
+    vmovdqa ymm11, [rsp + \t*256 + 96]
+    reduce_rows \bits, 0, ymm8, ymm9, ymm10, ymm11, 64*\t + 0
+    vmovdqa ymm12, [rsp + \t*256 + 128]
+    vmovdqa ymm13, [rsp + \t*256 + 160]
+    vmovdqa ymm14, [rsp + \t*256 + 192]
+    vmovdqa ymm15, [rsp + \t*256 + 224]
+    reduce_rows \bits, 0, ymm12, ymm13, ymm14, ymm15, 64*\t + 32
+.endm
+
+.macro band_multi name, bits, ntok
+    .p2align 5
+    .globl \name
+    .type \name, @function
+\name:
+    push rbp
+    mov rbp, rsp
+    and rsp, -32
+    sub rsp, 256 * \ntok
+
+    mov r8, [rsi]
+    mov r9, [rsi + 8]
+    .if \ntok == 4
+        mov r10, [rsi + 16]
+        mov r11, [rsi + 24]
+    .endif
+
+    vpxor ymm0, ymm0, ymm0
+    xor eax, eax
+.Lzero\@:
+    vmovdqa [rsp + rax], ymm0
+    vmovdqa [rsp + rax + 32], ymm0
+    vmovdqa [rsp + rax + 64], ymm0
+    vmovdqa [rsp + rax + 96], ymm0
+    add eax, 128
+    cmp eax, 256 * \ntok
+    jb .Lzero\@
+
+    vmovdqa ymm4, [rip + .Lwindows]
+    vpbroadcastd ymm5, [rip + .Lnibble]
+    .if \bits == 4
+        vpbroadcastw ymm6, [rip + .Lones]
+    .endif
+
+    .p2align 5
+.Ltilem\@:
+    prefetcht0 [rdi + 32*\bits]
+    prefetcht0 [rdi + 32*\bits + 64]
+    .if \bits == 5
+        prefetcht0 [rdi + 32*\bits + 128]
+    .endif
+    .if \bits == 4
+        vbroadcasti128 ymm12, [r8]
+        vbroadcasti128 ymm13, [r9]
+        .if \ntok == 4
+            vbroadcasti128 ymm14, [r10]
+            vbroadcasti128 ymm15, [r11]
+        .endif
+    .else
+        vpmovsxbw ymm12, [r8]
+        vpmovsxbw ymm13, [r9]
+        .if \ntok == 4
+            vpmovsxbw ymm14, [r10]
+            vpmovsxbw ymm15, [r11]
+        .endif
+    .endif
+    add r8, 16
+    add r9, 16
+    .if \ntok == 4
+        add r10, 16
+        add r11, 16
+    .endif
+
+    dot_pair_multi \bits, \ntok, 0
+    dot_pair_multi \bits, \ntok, 1
+    dot_pair_multi \bits, \ntok, 2
+    dot_pair_multi \bits, \ntok, 3
+    dot_pair_multi \bits, \ntok, 4
+    dot_pair_multi \bits, \ntok, 5
+    dot_pair_multi \bits, \ntok, 6
+    dot_pair_multi \bits, \ntok, 7
+
+    add rdi, 32*\bits
+    sub edx, 16
+    jnz .Ltilem\@
+
+    vmovdqa ymm2, [rip + .Linterleave]
+    reduce_tok_slot \bits, 0
+    reduce_tok_slot \bits, 1
+    .if \ntok == 4
+        reduce_tok_slot \bits, 2
+        reduce_tok_slot \bits, 3
+    .endif
+
+    mov rsp, rbp
+    pop rbp
+    vzeroupper
+    ret
+    .size \name, .-\name
+.endm
+
+band_multi g4x_zen3_t4_band_a8_2x, 4, 2
+band_multi g4x_zen3_t5_band_a8_2x, 5, 2
+band_multi g4x_zen3_t4_band_a8_4x, 4, 4
+band_multi g4x_zen3_t5_band_a8_4x, 5, 4
+
 .section .note.GNU-stack,"",@progbits

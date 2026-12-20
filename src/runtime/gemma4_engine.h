@@ -21,6 +21,7 @@ struct EngineConfig {
   std::string model_dir;
   int max_ctx = 16384;
   int vram_budget_mib = 7650;  // Safe upper bound on Linux 8 GiB RTX 3070 (~350+ MiB free headroom)
+  int mtp_vram_reserve_mib = 0;  // Reserve VRAM before expert slab when MTP drafter is enabled (~240 MiB)
   int cpu_threads = spec::kCpuPhysCores;
   bool exact_f32 = false;      // Exact FP32 reference path (for parity check)
   bool kv_fp16 = false;        // Default false = INT8 SWA + single-buffer INT8 k_eq_v Global (4x smaller!)
@@ -334,39 +335,43 @@ class Gemma4Engine {
   static constexpr int kMaxBatchedPairs = 256;
   static constexpr int kMaxBatchedWork = 256;
 
-  // Dynamic zero-stall async LRFU cache (background stager thread + stream_pcie_ + cudaEventQuery)
-  cudaEvent_t ev_promote_done_ = nullptr;
+  // Dynamic zero-stall 4-slot pipelined async LRFU cache (BG stager ring + stream_pcie_!)
+  static constexpr int kPromRing = 4;
+  struct PromSlot {
+    uint8_t* h_buf = nullptr;
+    cudaEvent_t ev_done = nullptr;
+    std::atomic<int> state{0};  // 0=FREE, 1=COPYING_BG, 2=READY_DMA, 3=DMA_INFLIGHT
+    int layer = -1;
+    int exp = -1;
+    int cache_slot = -1;
+    uint64_t bytes = 0;
+  };
+  PromSlot prom_ring_[kPromRing];
   cudaEvent_t ev_main_before_promote_ = nullptr;
-  bool promote_inflight_ = false;
-  int promote_slot_ = -1;
-  int promote_layer_ = -1;
-  int promote_exp_ = -1;
   std::vector<CacheSlot> cache_slots_;
   uint64_t global_step_ = 0;
   int64_t total_promotions_ = 0;
 
-  // Background host memcpy stager (eliminates 1.3 ms/tok host memcpy stall from combine!)
+  // Background host memcpy stager thread (drains prom_q_ into prom_ring_[r].h_buf at full speed!)
   std::thread promote_thread_;
   std::mutex promote_mtx_;
   std::condition_variable promote_cv_;
   bool promote_stop_ = false;
-  bool promote_copy_req_ = false;
-  std::atomic<bool> promote_copy_done_{false};
-  std::atomic<bool> promote_copy_busy_{false};
-  int stage_layer_ = -1;
-  int stage_exp_ = -1;
-  uint64_t stage_bytes_ = 0;
+  int prom_q_[kPromRing * 2] = {};
+  int prom_q_head_ = 0;
+  int prom_q_tail_ = 0;
   void start_promote_thread();
   void stop_promote_thread();
   void promote_worker_loop();
+  void drain_all_promotions();
 
   // Helpers for dynamic LRFU promotion
   static int expert_bucket(CodeType gu_c, CodeType dn_c) {
     const int n5 = (gu_c == CodeType::T5 ? 1 : 0) + (dn_c == CodeType::T5 ? 1 : 0);
     return n5;  // 0=(t4,t4), 1=(t4,t5), 2=(t5,t5)
   }
-  void poll_async_promote();
-  void maybe_promote_expert(int layer, int exp, const int32_t* protected_ids, int n_prot);
+  void poll_async_promote(bool launch_dmas = true);
+  void maybe_promote_expert(int layer, int exp, const int32_t* protected_ids, int n_prot, int min_streak = 2);
 
   // Pinned host buffers for low-latency hybrid GPU<->CPU exchange
   int32_t* h_top_ids_ = nullptr;

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "runtime/gemma4_engine.h"
+#include "runtime/mtp_drafter.h"
 #include "runtime/tokenizer.h"
 
 struct BenchPrompt {
@@ -18,11 +19,19 @@ int main(int argc, char** argv) {
   g4x::EngineConfig cfg;
   cfg.model_dir = "/home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw";
   cfg.profile = false;
+  std::string mtp_path;
+  int spec_k = 5;
+  float spec_pmin = 0.55f;
   int gen_limit = 128;
+  bool check_mtp_parity = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--model" && i + 1 < argc) cfg.model_dir = argv[++i];
+    else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+    else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
+    else if (a == "--spec-pmin" && i + 1 < argc) spec_pmin = std::atof(argv[++i]);
+    else if (a == "--check-mtp-parity") check_mtp_parity = true;
     else if (a == "--max-tokens" && i + 1 < argc) gen_limit = std::atoi(argv[++i]);
     else if (a == "--ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);
     else if (a == "--vram-budget" && i + 1 < argc) cfg.vram_budget_mib = std::atoi(argv[++i]);
@@ -31,6 +40,7 @@ int main(int argc, char** argv) {
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--profile") cfg.profile = true;
   }
+  if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;
 
   g4x::Tokenizer tok;
   std::string err;
@@ -43,6 +53,13 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Engine error: %s\n", err.c_str());
     return 1;
   }
+  g4x::MtpDrafter mtp;
+  if (!mtp_path.empty()) {
+    if (!mtp.load(mtp_path.c_str(), &err)) {
+      std::fprintf(stderr, "MTP error: %s\n", err.c_str());
+      return 1;
+    }
+  }
 
   const BenchPrompt suite[] = {
       {"en_struct", "Count from 1 to 60 separated by single spaces only.", gen_limit},
@@ -53,6 +70,7 @@ int main(int argc, char** argv) {
   };
 
   std::vector<double> dec_tps_list;
+  std::vector<std::vector<int32_t>> mtp_gens;
   double total_hit = 0, total_exp = 0;
 
   std::printf("=== g4x E2E Benchmark (Gemma 4 26B-A4B heretic-FITQ-4.5bpw, T=0 greedy, %s) ===\n",
@@ -76,17 +94,75 @@ int main(int argc, char** argv) {
     const auto td0 = std::chrono::steady_clock::now();
     std::vector<int32_t> gen;
     int pos = static_cast<int>(ids.size());
-    for (int g = 0; g < bp.gen_tokens; ++g) {
-      if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
-      gen.push_back(next_tok);
-      if (!engine.step_token(next_tok, pos++, true, &next_tok, nullptr, &err)) {
-        std::fprintf(stderr, "Decode error on %s: %s\n", bp.name, err.c_str());
-        return 1;
+    int64_t total_drafted = 0, total_accepted = 0, total_steps = 0;
+    double total_draft_ms = 0.0;
+
+    if (!mtp.is_loaded()) {
+      for (int g = 0; g < bp.gen_tokens; ++g) {
+        if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+        gen.push_back(next_tok);
+        if (!engine.step_token(next_tok, pos++, true, &next_tok, nullptr, &err)) {
+          std::fprintf(stderr, "Decode error on %s: %s\n", bp.name, err.c_str());
+          return 1;
+        }
+      }
+    } else {
+      // Lossless Greedy Speculative Decoding Loop with Gemma 4 MTP Assistant Drafter!
+      // After prefill, `next_tok` is the 1st generated token (anchor at `pos`), and
+      // `engine.d_tap_rows()` holds the post-final-norm hidden state from `pos - 1`!
+      int tap_row_idx = 0;
+      std::vector<int32_t> drafts;
+      std::vector<int32_t> verify_in;
+      std::vector<int32_t> verify_pred;
+      while (static_cast<int>(gen.size()) < bp.gen_tokens) {
+        if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+        gen.push_back(next_tok);
+        if (static_cast<int>(gen.size()) >= bp.gen_tokens) break;
+
+        const int rem = bp.gen_tokens - static_cast<int>(gen.size());
+        const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
+        const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
+        const int n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, &total_draft_ms);
+        total_drafted += n_dft;
+
+        const int R = 1 + n_dft;
+        verify_in.resize(static_cast<size_t>(R));
+        verify_in[0] = next_tok;
+        for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+        verify_pred.resize(static_cast<size_t>(R));
+
+        if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
+          std::fprintf(stderr, "Verify error on %s: %s\n", bp.name, err.c_str());
+          return 1;
+        }
+        ++total_steps;
+
+        // Match drafted tokens against exact target greedy predictions!
+        int acc = 0;
+        bool hit_eos = false;
+        while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
+          const int32_t tok_id = drafts[static_cast<size_t>(acc)];
+          if (tok_id == tok.eos_id() || tok_id == tok.turn_end_id()) {
+            hit_eos = true;
+            break;
+          }
+          gen.push_back(tok_id);
+          ++acc;
+          if (static_cast<int>(gen.size()) >= bp.gen_tokens) break;
+        }
+        total_accepted += acc;
+        if (hit_eos || static_cast<int>(gen.size()) >= bp.gen_tokens) break;
+
+        // Bonus token = verify_pred[acc], its post-final-norm hidden state is at tap row `acc`!
+        next_tok = verify_pred[static_cast<size_t>(acc)];
+        tap_row_idx = acc;
+        pos += (acc + 1);
       }
     }
     const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
     const double dec_tps = gen.empty() ? 0.0 : (gen.size() * 1000.0 / dec_ms);
     dec_tps_list.push_back(dec_tps);
+    if (check_mtp_parity) mtp_gens.push_back(gen);
 
     const auto& p = engine.stats().prof;
     total_hit += static_cast<double>(p.exp_hits);
@@ -101,14 +177,37 @@ int main(int argc, char** argv) {
       preview.resize(cut);
     }
 
-    const double d = p.tokens > 0 ? static_cast<double>(p.tokens) : 1.0;
-    std::printf(
-        "[%-9s] pt=%2zu gen=%3zu | TTFT=%6.1fms | DEC=%6.2f tok/s | hit=%5.1f%% | "
-        "prof(ap=%.1f kv=%.1f r=%.1f mlp=%.1f ge=%.1f ce=%.1f cb=%.1f lm=%.1f) | %s\n",
-        bp.name, ids.size(), gen.size(), pp_ms, dec_tps, hit_pct,
-        p.attn_proj_ms / d, p.attn_kv_ms / d, p.router_ms / d, p.shared_mlp_ms / d,
-        p.gpu_exp_ms / d, p.cpu_exp_wall_ms / d, p.combine_ms / d, p.lm_head_ms / d,
-        preview.c_str());
+    if (mtp.is_loaded()) {
+      const double acc_pct = total_drafted > 0 ? (100.0 * total_accepted / total_drafted) : 0.0;
+      const double tok_per_step = total_steps > 0 ? (static_cast<double>(gen.size()) / total_steps) : 0.0;
+      const double d = total_steps > 0 ? static_cast<double>(total_steps) : 1.0;
+      if (cfg.profile) {
+        std::printf(
+            "[%-9s] pt=%2zu gen=%3zu | DEC=%6.2f tok/s | hit=%5.1f%% | "
+            "MTP(acc=%5.1f%% st=%lld tok/st=%.2f dft=%.1fms=%.2fms/d) | "
+            "ver/st(ap=%.1f kv=%.1f r=%.1f mlp=%.1f ge=%.1f ce=%.1f cb=%.1f lm=%.1f)\n",
+            bp.name, ids.size(), gen.size(), dec_tps, hit_pct,
+            acc_pct, (long long)total_steps, tok_per_step, total_draft_ms,
+            total_drafted > 0 ? (total_draft_ms / total_drafted) : 0.0,
+            p.attn_proj_ms / d, p.attn_kv_ms / d, p.router_ms / d, p.shared_mlp_ms / d,
+            p.gpu_exp_ms / d, p.cpu_exp_wall_ms / d, p.combine_ms / d, p.lm_head_ms / d);
+      } else {
+        std::printf(
+            "[%-9s] pt=%2zu gen=%3zu | TTFT=%6.1fms | DEC=%6.2f tok/s | hit=%5.1f%% | "
+            "MTP(acc=%5.1f%% tok/st=%.2f dft=%.1fms) | %s\n",
+            bp.name, ids.size(), gen.size(), pp_ms, dec_tps, hit_pct,
+            acc_pct, tok_per_step, total_draft_ms, preview.c_str());
+      }
+    } else {
+      const double d = p.tokens > 0 ? static_cast<double>(p.tokens) : 1.0;
+      std::printf(
+          "[%-9s] pt=%2zu gen=%3zu | TTFT=%6.1fms | DEC=%6.2f tok/s | hit=%5.1f%% | "
+          "prof(ap=%.1f kv=%.1f r=%.1f mlp=%.1f ge=%.1f ce=%.1f cb=%.1f lm=%.1f) | %s\n",
+          bp.name, ids.size(), gen.size(), pp_ms, dec_tps, hit_pct,
+          p.attn_proj_ms / d, p.attn_kv_ms / d, p.router_ms / d, p.shared_mlp_ms / d,
+          p.gpu_exp_ms / d, p.cpu_exp_wall_ms / d, p.combine_ms / d, p.lm_head_ms / d,
+          preview.c_str());
+    }
   }
 
   std::sort(dec_tps_list.begin(), dec_tps_list.end());
@@ -120,5 +219,34 @@ int main(int argc, char** argv) {
               med5, mean5, total_exp ? 100.0 * total_hit / total_exp : 0.0,
               engine.stats().vram_experts, engine.stats().total_experts,
               engine.stats().free_vram_after_load_mib);
+
+  if (check_mtp_parity && mtp.is_loaded()) {
+    // Compare all 5 prompts token-by-token against pure 1-token step_token with identical loaded engine!
+    int exact_prompts = 0;
+    size_t idx = 0;
+    for (const auto& bp : suite) {
+      engine.reset_kv();
+      const std::string full = std::string("<bos><|turn>user\n") + bp.text + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+      const auto ids = tok.encode(full, false);
+      int32_t nt = 0;
+      if (!engine.prefill_tokens(ids.data(), static_cast<int>(ids.size()), 0, &nt, nullptr, &err)) return 1;
+      std::vector<int32_t> ref_gen;
+      int pos = static_cast<int>(ids.size());
+      for (int g = 0; g < bp.gen_tokens; ++g) {
+        if (nt == tok.eos_id() || nt == tok.turn_end_id()) break;
+        ref_gen.push_back(nt);
+        if (!engine.step_token(nt, pos++, true, &nt, nullptr, &err)) return 1;
+      }
+      const auto& mg = mtp_gens[idx++];
+      int match = 0;
+      const int lim = static_cast<int>(std::min(mg.size(), ref_gen.size()));
+      while (match < lim && mg[match] == ref_gen[match]) ++match;
+      const bool ok = (mg == ref_gen);
+      if (ok) ++exact_prompts;
+      std::printf("[MTP PARITY %-9s] prefix_match=%d/%zu (mtp=%zu ref=%zu) %s\n",
+                  bp.name, match, ref_gen.size(), mg.size(), ref_gen.size(), ok ? "EXACT" : "DIFF");
+    }
+    std::printf("=== MTP PARITY: %d/5 EXACT ===\n", exact_prompts);
+  }
   return 0;
 }

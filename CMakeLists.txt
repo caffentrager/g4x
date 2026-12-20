@@ -54,9 +54,12 @@ target_compile_options(bench_roofline PRIVATE -O3 -march=znver3 -mtune=znver3 -f
 target_link_libraries(bench_roofline PRIVATE g4x_core)
 
 add_library(g4x_runtime STATIC
+  src/loader/gguf_min.cpp
   src/gpu_ptx/gemma4_ops.cu
+  src/gpu_ptx/mtp_kernels.cu
   src/runtime/tokenizer.cpp
   src/runtime/gemma4_engine.cpp
+  src/runtime/mtp_drafter.cpp
 )
 target_compile_options(g4x_runtime PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=znver3 -mtune=znver3 -mavx2 -mfma -mbmi2 -mf16c -fno-exceptions -Wall -Wextra>

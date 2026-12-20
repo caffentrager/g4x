@@ -30,6 +30,10 @@ void g4x_zen3_t4_band_f32(const uint32_t* tile_row, const float* x_rot, int K, f
 void g4x_zen3_t5_band_f32(const uint32_t* tile_row, const float* x_rot, int K, float* out_dot16);
 void g4x_zen3_t4_band_a8(const uint32_t* tile_row, const int8_t* x_i8, int K, int32_t* out_acc16);
 void g4x_zen3_t5_band_a8(const uint32_t* tile_row, const int8_t* x_i8, int K, int32_t* out_acc16);
+void g4x_zen3_t4_band_a8_2x(const uint32_t* tile_row, const int8_t* const* xs, int K, int32_t* out_acc32);
+void g4x_zen3_t5_band_a8_2x(const uint32_t* tile_row, const int8_t* const* xs, int K, int32_t* out_acc32);
+void g4x_zen3_t4_band_a8_4x(const uint32_t* tile_row, const int8_t* const* xs, int K, int32_t* out_acc64);
+void g4x_zen3_t5_band_a8_4x(const uint32_t* tile_row, const int8_t* const* xs, int K, int32_t* out_acc64);
 
 #ifdef __cplusplus
 }  // extern "C"

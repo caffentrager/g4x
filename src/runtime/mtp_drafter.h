@@ -1,0 +1,118 @@
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "runtime/gemma4_engine.h"
+
+namespace g4x {
+
+class MtpDrafter {
+ public:
+  MtpDrafter() = default;
+  ~MtpDrafter() { unload(); }
+
+  MtpDrafter(const MtpDrafter&) = delete;
+  MtpDrafter& operator=(const MtpDrafter&) = delete;
+
+  bool load(const char* gguf_path, std::string* err = nullptr);
+  void unload();
+
+  bool is_loaded() const { return loaded_; }
+  size_t vram_bytes() const { return vram_bytes_; }
+  double load_sec() const { return load_sec_; }
+
+  // Draft up to `max_k` tokens following `anchor` at position `pos0`, reading target's
+  // post-final-norm hidden state `d_tap_row` ([2816] on GPU) and target KV caches at layers 28 & 29
+  // up to `seen = pos0 - 1`. Stops early if top-1 draft probability < `p_min` (when p_min > 0).
+  // Returns number of drafted tokens appended to `out_tokens` (0..max_k).
+  int draft_tokens(const Gemma4Engine& target, int32_t anchor, const float* d_tap_row,
+                   int pos0, int max_k, float p_min,
+                   std::vector<int32_t>& out_tokens,
+                   double* draft_ms_out = nullptr);
+
+ private:
+  struct DevQ4 {
+    uint8_t* qs = nullptr;   // [M, K/2] 16-byte aligned
+    __half* sc = nullptr;    // [M, K/32]
+    int M = 0;
+    int K = 0;
+  };
+
+  struct Layer {
+    bool is_global = false;
+    int target_kv_layer = 28;
+    int n_q = 16;
+    int n_kv = 8;
+    int hd = 256;
+    int rot_pairs = 128;
+    int window = 1024;
+    float layer_scalar = 1.0f;
+
+    float* d_attn_norm = nullptr;
+    float* d_q_norm = nullptr;
+    float* d_post_attn_norm = nullptr;
+    float* d_ffn_norm = nullptr;
+    float* d_post_ffw_norm = nullptr;
+
+    DevQ4 wq;
+    DevQ4 wo;
+    DevQ4 ffn_gu;  // concatenated [gate; up] = [16384, 1024]
+    DevQ4 ffn_down;
+  };
+
+  static constexpr int kNumLayers = 4;
+  static constexpr int kDim = 1024;
+  static constexpr int kFfn = 8192;
+  static constexpr int kBackbone = 2816;
+  static constexpr int kVocab = 262144;
+
+  bool loaded_ = false;
+  size_t vram_bytes_ = 0;
+  double load_sec_ = 0.0;
+
+  void* d_slab_ = nullptr;
+  DevQ4 pre_proj_;
+  DevQ4 post_proj_;
+  DevQ4 lm_head_;
+  float* d_out_norm_ = nullptr;
+  Layer layers_[kNumLayers];
+
+  // Scratch device buffers (inside same slab or tiny alloc)
+  void* d_scratch_ = nullptr;
+  float* d_in_ = nullptr;        // [5632] = [embed(2816), h(2816)]
+  float* d_hs_ = nullptr;        // [1024]
+  float* d_q_raw_ = nullptr;     // [8192]
+  float* d_q_rot_ = nullptr;     // [8192]
+  float* d_att_ = nullptr;       // [8192]
+  float* d_tmp_ = nullptr;       // [1024]
+  float* d_ff_gu_ = nullptr;     // [16384]
+  float* d_xn_ = nullptr;        // [1024]
+  int8_t* d_xq_ = nullptr;       // [8192]
+  float* d_xd_ = nullptr;        // [256]
+  int32_t* d_xs_ = nullptr;      // [256]
+  float* d_blk_val_ = nullptr;   // [512]
+  int32_t* d_blk_idx_ = nullptr; // [512]
+  float* d_blk_lse_ = nullptr;   // [512]
+  int32_t* d_out_tok_ = nullptr; // [1]
+  float* d_out_prob_ = nullptr;  // [1]
+  int32_t* d_pos_seen_ = nullptr;  // [2] = {pos0, seen} for CUDA Graph indirect RoPE/GQA!
+
+  // Pinned host buffers for zero-stall 11 KiB embed H2D & 8-byte result D2H
+  float* h_emb_ = nullptr;       // [2816]
+  int32_t* h_tok_ = nullptr;
+  float* h_prob_ = nullptr;
+  int32_t* h_pos_seen_ = nullptr;
+
+  // Single-launch CUDA Graph capturing the entire 4-layer MTP draft step + LM head + post_proj!
+  cudaGraph_t graph_ = nullptr;
+  cudaGraphExec_t graph_exec_ = nullptr;
+  const int8_t* cap_kv_swa_ = nullptr;
+  const int8_t* cap_kv_glob_ = nullptr;
+};
+
+}  // namespace g4x
