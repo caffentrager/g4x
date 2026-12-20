@@ -366,6 +366,10 @@ void launch_plain8_gemv_a8(const uint8_t* weights, const uint16_t* scales, int m
   int blocks = (m + warps - 1) / warps;
   if (k == 2816)
     plain<true, 2816><<<blocks, threads, 0, s>>>(weights, scales, m, k, x, xs, sum, y, raw);
+  else if (k == 2112)
+    plain<true, 2112><<<blocks, threads, 0, s>>>(weights, scales, m, k, x, xs, sum, y, raw);
+  else if (k == 4096)
+    plain<true, 4096><<<blocks, threads, 0, s>>>(weights, scales, m, k, x, xs, sum, y, raw);
   else if (k == 8192)
     plain<true, 8192><<<blocks, threads, 0, s>>>(weights, scales, m, k, x, xs, sum, y, raw);
   else

@@ -96,7 +96,11 @@ int main(int argc, char** argv) {
 
     std::string preview = tok.decode(gen);
     for (char& c : preview) if (c == '\n' || c == '\r') c = ' ';
-    if (preview.size() > 96) preview.resize(96);
+    if (preview.size() > 96) {
+      size_t cut = 96;
+      while (cut > 0 && (static_cast<unsigned char>(preview[cut]) & 0xC0u) == 0x80u) --cut;
+      preview.resize(cut);
+    }
 
     const double d = p.tokens > 0 ? static_cast<double>(p.tokens) : 1.0;
     std::printf(

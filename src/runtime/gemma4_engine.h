@@ -128,7 +128,18 @@ class Gemma4Engine {
     float dn_unit = 0.0f;
     CodeType gu_code = CodeType::None;
     CodeType dn_code = CodeType::None;
+    int slot_idx = -1;
     bool resident = false;
+  };
+
+  struct CacheSlot {
+    uint8_t* ptr = nullptr;
+    uint64_t cap_bytes = 0;
+    int bucket = 0;      // 0: (t4,t4), 1: (t4,t5)/(t5,t4), 2: (t5,t5)
+    int layer = -1;
+    int exp = -1;
+    float score = 0.0f;
+    uint64_t last_step = 0;
   };
 
   struct LayerWeights {
@@ -172,6 +183,9 @@ class Gemma4Engine {
     uint32_t* d_exp_gu_sign_in = nullptr;
     HostExpert host_exp[spec::kNumExperts];
     DevExpert dev_exp[spec::kNumExperts];
+    float exp_score[spec::kNumExperts] = {};
+    uint64_t exp_last_step[spec::kNumExperts] = {};
+    int32_t exp_miss_streak[spec::kNumExperts] = {};
 
     // KV Cache (FP16)
     __half* d_k_cache = nullptr;
@@ -194,9 +208,12 @@ class Gemma4Engine {
   // Streams / events
   cudaStream_t stream_main_ = nullptr;
   cudaStream_t stream_d2h_ = nullptr;
+  cudaStream_t stream_pcie_ = nullptr;
   cudaEvent_t ev_router_done_ = nullptr;
   cudaEvent_t ev_moe_in_ready_ = nullptr;
   cudaEvent_t ev_cpu_sum_sent_ = nullptr;
+  cudaEvent_t ev_pcie_ready_[2] = {nullptr, nullptr};
+  cudaEvent_t ev_gpu_stage_done_[2] = {nullptr, nullptr};
 
   // Non-layer weights
   const uint8_t* emb_u8_ = nullptr;
@@ -241,10 +258,35 @@ class Gemma4Engine {
   int32_t* d_dn_x_sum_ = nullptr; // [1]
   int32_t* d_top_ids_ = nullptr;  // [8]
   float* d_top_w_ = nullptr;      // [8]
+  float* d_router_tmp_ = nullptr;    // [2816]
+  float* d_router_logits_ = nullptr; // [128]
   float* d_lm_blk_val_ = nullptr;
   int32_t* d_lm_blk_idx_ = nullptr;
   float* d_lm_out_val_ = nullptr;
   int32_t* d_lm_out_idx_ = nullptr;
+
+  // Double-buffered PCIe staging slots (unused when zero-stall async promote active, kept for Phase 3-C)
+  uint8_t* d_stage_[2] = {nullptr, nullptr};
+  uint64_t stage_cap_bytes_ = 0;
+
+  // Dynamic zero-stall async LRFU cache (stream_pcie_ + cudaEventQuery)
+  cudaEvent_t ev_promote_done_ = nullptr;
+  cudaEvent_t ev_main_before_promote_ = nullptr;
+  bool promote_inflight_ = false;
+  int promote_slot_ = -1;
+  int promote_layer_ = -1;
+  int promote_exp_ = -1;
+  std::vector<CacheSlot> cache_slots_;
+  uint64_t global_step_ = 0;
+  int64_t total_promotions_ = 0;
+
+  // Helpers for dynamic LRFU promotion
+  static int expert_bucket(CodeType gu_c, CodeType dn_c) {
+    const int n5 = (gu_c == CodeType::T5 ? 1 : 0) + (dn_c == CodeType::T5 ? 1 : 0);
+    return n5;  // 0=(t4,t4), 1=(t4,t5), 2=(t5,t5)
+  }
+  void poll_async_promote();
+  void maybe_promote_expert(int layer, int exp, const int32_t* protected_ids, int n_prot);
 
   // Pinned host buffers for low-latency hybrid GPU<->CPU exchange
   int32_t* h_top_ids_ = nullptr;
@@ -255,6 +297,7 @@ class Gemma4Engine {
   float* h_embed_row_ = nullptr;    // [2816]
   int32_t* h_next_tok_ = nullptr;
   float* h_max_logit_ = nullptr;
+  uint8_t* h_promote_bounce_ = nullptr;  // 4 MiB pinned host bounce buffer for truly async H2D promote
 
   // CPU scratch buffers (per-expert)
   std::vector<float> cpu_x_rot_;

@@ -310,19 +310,11 @@ __global__ void gqa_decode_attn_kernel(const float* __restrict__ q,
   }
 }
 
-// Single-block router: 128 threads (4 warps) computes 128 BF16 logits, softmax, top-8, renorm * per_expert_scale.
-__global__ void router_topk_gemma4_kernel(const float* __restrict__ attn_out,
-                                          const uint16_t* __restrict__ proj_bf16,
-                                          const float* __restrict__ r_scale,
-                                          const float* __restrict__ per_exp_scale,
-                                          int hidden, int n_experts, int top_k, float eps,
-                                          int32_t* __restrict__ top_ids,
-                                          float* __restrict__ top_w) {
+// Fast 3-stage multi-block Gemma 4 router: 32 blocks stream 720 KiB BF16 at full GDDR6 bandwidth (~5 us total).
+__global__ void router_prep_kernel(const float* __restrict__ attn_out,
+                                   const float* __restrict__ r_scale,
+                                   int hidden, float eps, float* __restrict__ tmp) {
   constexpr int kThreads = 256;
-  extern __shared__ float sm_tmp[];  // [hidden] + [n_experts]
-  float* tmp = sm_tmp;
-  float* logits = sm_tmp + hidden;
-
   float ss = 0.0f;
   for (int i = threadIdx.x; i < hidden; i += kThreads) {
     const float v = attn_out[i];
@@ -333,54 +325,75 @@ __global__ void router_topk_gemma4_kernel(const float* __restrict__ attn_out,
   for (int i = threadIdx.x; i < hidden; i += kThreads) {
     tmp[i] = attn_out[i] * inv * inv_sqrt_h * r_scale[i];
   }
-  __syncthreads();
+}
 
-  // 8 warps compute 128 experts (16 experts per warp)
+__global__ void router_logits_mb_kernel(const float* __restrict__ tmp,
+                                        const uint16_t* __restrict__ proj_bf16,
+                                        int hidden, int n_experts,
+                                        float* __restrict__ logits) {
+  constexpr int kWarps = 4;
   const int lane = threadIdx.x & 31;
   const int wid = threadIdx.x >> 5;
-  for (int e = wid; e < n_experts; e += (kThreads / 32)) {
-    const uint16_t* wrow = proj_bf16 + static_cast<size_t>(e) * hidden;
-    float s = 0.0f;
-    for (int i = lane; i < hidden; i += 32) {
-      s += bf16_to_f32(wrow[i]) * tmp[i];
-    }
-    s = warp_sum(s);
-    if (lane == 0) logits[e] = s;
+  const int e = blockIdx.x * kWarps + wid;
+  if (e >= n_experts) return;
+
+  const uint4* wrow = reinterpret_cast<const uint4*>(proj_bf16 + static_cast<size_t>(e) * hidden);
+  const float4* trow = reinterpret_cast<const float4*>(tmp);
+  const int chunks = hidden >> 3;  // 8 BF16 elements per uint4 (16 bytes)
+  float s = 0.0f;
+  for (int c = lane; c < chunks; c += 32) {
+    const uint4 wv = __ldg(wrow + c);
+    const float4 t0 = __ldg(trow + 2 * c);
+    const float4 t1 = __ldg(trow + 2 * c + 1);
+    s += bf16_to_f32(static_cast<uint16_t>(wv.x & 0xFFFFu)) * t0.x;
+    s += bf16_to_f32(static_cast<uint16_t>(wv.x >> 16)) * t0.y;
+    s += bf16_to_f32(static_cast<uint16_t>(wv.y & 0xFFFFu)) * t0.z;
+    s += bf16_to_f32(static_cast<uint16_t>(wv.y >> 16)) * t0.w;
+    s += bf16_to_f32(static_cast<uint16_t>(wv.z & 0xFFFFu)) * t1.x;
+    s += bf16_to_f32(static_cast<uint16_t>(wv.z >> 16)) * t1.y;
+    s += bf16_to_f32(static_cast<uint16_t>(wv.w & 0xFFFFu)) * t1.z;
+    s += bf16_to_f32(static_cast<uint16_t>(wv.w >> 16)) * t1.w;
   }
-  __syncthreads();
+  s = warp_sum(s);
+  if (lane == 0) logits[e] = s;
+}
 
-  if (threadIdx.x == 0) {
-    float mx = -FLT_MAX;
-    for (int e = 0; e < n_experts; ++e) mx = fmaxf(mx, logits[e]);
-    double sum_exp = 0.0;
+__global__ void router_topk_select_kernel(float* __restrict__ logits,
+                                          const float* __restrict__ per_exp_scale,
+                                          int n_experts, int top_k,
+                                          int32_t* __restrict__ top_ids,
+                                          float* __restrict__ top_w) {
+  if (threadIdx.x != 0) return;
+  float mx = -FLT_MAX;
+  for (int e = 0; e < n_experts; ++e) mx = fmaxf(mx, logits[e]);
+  double sum_exp = 0.0;
+  for (int e = 0; e < n_experts; ++e) {
+    const float p = expf(logits[e] - mx);
+    logits[e] = p;
+    sum_exp += static_cast<double>(p);
+  }
+  const float inv_sum = 1.0f / static_cast<float>(sum_exp);
+  for (int e = 0; e < n_experts; ++e) logits[e] *= inv_sum;
+
+  float sel_sum = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    int best_e = 0;
+    float best_p = -1.0f;
     for (int e = 0; e < n_experts; ++e) {
-      const float p = expf(logits[e] - mx);
-      logits[e] = p;
-      sum_exp += static_cast<double>(p);
-    }
-    const float inv_sum = 1.0f / static_cast<float>(sum_exp);
-    for (int e = 0; e < n_experts; ++e) logits[e] *= inv_sum;
-
-    float sel_sum = 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-      int best_e = 0;
-      float best_p = -1.0f;
-      for (int e = 0; e < n_experts; ++e) {
-        if (logits[e] > best_p) {
-          best_p = logits[e];
-          best_e = e;
-        }
+      if (logits[e] > best_p) {
+        best_p = logits[e];
+        best_e = e;
       }
-      top_ids[k] = best_e;
-      top_w[k] = best_p;
-      sel_sum += best_p;
-      logits[best_e] = -2.0f;
     }
-    const float renorm = (sel_sum > 0.0f) ? (1.0f / sel_sum) : 0.0f;
-    for (int k = 0; k < top_k; ++k) {
-      const int e = top_ids[k];
-      top_w[k] = top_w[k] * renorm * per_exp_scale[e];
-    }
+    top_ids[k] = best_e;
+    top_w[k] = best_p;
+    sel_sum += best_p;
+    logits[best_e] = -2.0f;
+  }
+  const float renorm = (sel_sum > 0.0f) ? (1.0f / sel_sum) : 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    const int e = top_ids[k];
+    top_w[k] = top_w[k] * renorm * per_exp_scale[e];
   }
 }
 
@@ -716,11 +729,12 @@ void launch_gqa_decode_attn(const float* d_q, const __half* d_k_cache, const __h
 void launch_router_topk_gemma4(const float* d_attn_out, const uint16_t* d_router_proj_bf16,
                                const float* d_router_scale, const float* d_per_expert_scale,
                                int hidden, int n_experts, int top_k, float eps,
-                               int32_t* d_top_ids, float* d_top_w, cudaStream_t s) {
-  const size_t smem = static_cast<size_t>(hidden + n_experts) * sizeof(float);
-  router_topk_gemma4_kernel<<<1, 256, smem, s>>>(
-      d_attn_out, d_router_proj_bf16, d_router_scale, d_per_expert_scale,
-      hidden, n_experts, top_k, eps, d_top_ids, d_top_w);
+                               int32_t* d_top_ids, float* d_top_w,
+                               float* d_tmp, float* d_logits, cudaStream_t s) {
+  router_prep_kernel<<<1, 256, 0, s>>>(d_attn_out, d_router_scale, hidden, eps, d_tmp);
+  const int blocks = (n_experts + 3) / 4;
+  router_logits_mb_kernel<<<blocks, 128, 0, s>>>(d_tmp, d_router_proj_bf16, hidden, n_experts, d_logits);
+  router_topk_select_kernel<<<1, 32, 0, s>>>(d_logits, d_per_expert_scale, n_experts, top_k, d_top_ids, d_top_w);
 }
 
 void launch_ffn_combine_scalar(float* d_x, const float* d_mlp, const float* d_moe,

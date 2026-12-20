@@ -52,7 +52,8 @@ void launch_gqa_decode_attn(const float* d_q, const __half* d_k_cache, const __h
 void launch_router_topk_gemma4(const float* d_attn_out, const uint16_t* d_router_proj_bf16,
                                const float* d_router_scale, const float* d_per_expert_scale,
                                int hidden, int n_experts, int top_k, float eps,
-                               int32_t* d_top_ids, float* d_top_w, cudaStream_t s);
+                               int32_t* d_top_ids, float* d_top_w,
+                               float* d_tmp, float* d_logits, cudaStream_t s);
 
 // Dual-branch FFN combine + residual + layer_scalar:
 // comb = rms_norm(d_mlp, n1) + rms_norm(d_moe, n2)
