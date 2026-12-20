@@ -52,3 +52,23 @@ target_link_libraries(test_fitq_ref PRIVATE g4x_core)
 add_executable(bench_roofline tests/bench_roofline.cpp)
 target_compile_options(bench_roofline PRIVATE -O3 -march=znver3 -mtune=znver3 -fno-exceptions -Wall -Wextra)
 target_link_libraries(bench_roofline PRIVATE g4x_core)
+
+add_library(g4x_runtime STATIC
+  src/gpu_ptx/gemma4_ops.cu
+  src/runtime/tokenizer.cpp
+  src/runtime/gemma4_engine.cpp
+)
+target_compile_options(g4x_runtime PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=znver3 -mtune=znver3 -mavx2 -mfma -mbmi2 -mf16c -fno-exceptions -Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 --ptxas-options=-v -Xcompiler=-O3,-march=znver3,-fno-exceptions>
+)
+target_link_libraries(g4x_runtime PUBLIC g4x_core)
+set_target_properties(g4x_runtime PROPERTIES CUDA_ARCHITECTURES 86)
+
+add_executable(g4x-cli src/runtime/main_cli.cpp)
+target_compile_options(g4x-cli PRIVATE -O3 -march=znver3 -mtune=znver3 -fno-exceptions -Wall -Wextra)
+target_link_libraries(g4x-cli PRIVATE g4x_runtime)
+
+add_executable(g4x-bench tests/bench_e2e.cpp)
+target_compile_options(g4x-bench PRIVATE -O3 -march=znver3 -mtune=znver3 -fno-exceptions -Wall -Wextra)
+target_link_libraries(g4x-bench PRIVATE g4x_runtime)

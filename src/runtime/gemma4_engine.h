@@ -1,0 +1,267 @@
+#pragma once
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "cpu_asm/thread_pool.h"
+#include "g4x/fitq_format.h"
+#include "g4x/spec.h"
+
+namespace g4x {
+
+struct EngineConfig {
+  std::string model_dir;
+  int max_ctx = 16384;
+  int vram_budget_mib = 7350;  // Safe upper bound on 8 GiB RTX 3070
+  int cpu_threads = spec::kCpuPhysCores;
+  bool exact_f32 = false;      // Exact FP32 reference path (for parity check)
+  bool all_cpu_experts = false;
+  bool profile = false;
+  bool verbose = true;
+};
+
+struct LayerProfile {
+  double attn_proj_ms = 0.0;
+  double attn_kv_ms = 0.0;
+  double router_ms = 0.0;
+  double shared_mlp_ms = 0.0;
+  double gpu_exp_ms = 0.0;
+  double cpu_exp_wall_ms = 0.0;
+  double cpu_exp_wait_ms = 0.0;
+  double combine_ms = 0.0;
+  double lm_head_ms = 0.0;
+  int64_t tokens = 0;
+  int64_t exp_hits = 0;
+  int64_t exp_misses = 0;
+};
+
+struct EngineStats {
+  int total_experts = spec::kNumLayers * spec::kNumExperts;
+  int vram_experts = 0;
+  size_t non_expert_vram_bytes = 0;
+  size_t kv_vram_bytes = 0;
+  size_t scratch_vram_bytes = 0;
+  size_t expert_vram_bytes = 0;
+  size_t idle_vram_before_mib = 0;
+  size_t free_vram_after_load_mib = 0;
+  double load_sec = 0.0;
+  float layer0_norm_mean = 0.0f;
+  LayerProfile prof;
+};
+
+class Gemma4Engine {
+ public:
+  Gemma4Engine() = default;
+  ~Gemma4Engine();
+
+  Gemma4Engine(const Gemma4Engine&) = delete;
+  Gemma4Engine& operator=(const Gemma4Engine&) = delete;
+
+  bool load(const EngineConfig& cfg, std::string* err = nullptr);
+  void unload();
+
+  // Reset KV cache / position for a new conversation
+  void reset_kv() { cur_pos_ = 0; }
+
+  // Forward one token at `pos`, returning next greedy token ID (and optional argmax logit).
+  // If `compute_logits` is false (prompt prefill tokens before the last), skips lm_head.
+  bool step_token(int32_t token_id, int pos, bool compute_logits,
+                  int32_t* next_token_out, float* max_logit_out = nullptr,
+                  std::string* err = nullptr);
+
+  // Utility: check whether any NaN/Inf appeared in last token residual (debug)
+  bool check_finite_residual(bool* is_finite_out, float* l2_out = nullptr);
+
+  const EngineStats& stats() const { return stats_; }
+  EngineStats& stats_mut() { return stats_; }
+  const EngineConfig& config() const { return cfg_; }
+  void reset_profile() { stats_.prof = LayerProfile{}; }
+
+ private:
+  struct DevPlain8 {
+    uint8_t* u8 = nullptr;
+    uint16_t* s_row = nullptr;
+    uint32_t* out_signs = nullptr;
+    uint32_t* sign_in = nullptr;  // may alias shared layer sign buffer
+    int M = 0;
+    int K = 0;
+    int rot_in = 1;
+    int rot_out = 1;
+  };
+
+  struct HostExpert {
+    const uint32_t* gu_streams = nullptr;
+    const uint16_t* gu_s_row = nullptr;
+    const uint32_t* gu_out_signs = nullptr;
+    const uint32_t* gu_sign_in = nullptr;
+    const uint32_t* dn_streams = nullptr;
+    const uint16_t* dn_s_row = nullptr;
+    const uint32_t* dn_out_signs = nullptr;
+    const uint32_t* dn_sign_in = nullptr;
+    float gu_unit = 0.0f;
+    float dn_unit = 0.0f;
+    uint64_t gu_stream_bytes = 0;
+    uint64_t dn_stream_bytes = 0;
+    uint64_t gu_out_sign_bytes = 0;
+    uint64_t dn_out_sign_bytes = 0;
+    uint64_t dn_in_sign_bytes = 0;
+    int64_t calib_freq = 0;
+    CodeType gu_code = CodeType::None;
+    CodeType dn_code = CodeType::None;
+    bool in_vram = false;
+  };
+
+  struct DevExpert {
+    uint32_t* gu_streams = nullptr;
+    uint16_t* gu_s_row = nullptr;
+    uint32_t* gu_out_signs = nullptr;
+    uint32_t* dn_streams = nullptr;
+    uint16_t* dn_s_row = nullptr;
+    uint32_t* dn_out_signs = nullptr;
+    uint32_t* dn_sign_in = nullptr;
+    uint32_t* gu_sign_in = nullptr;  // points to layer's shared d_exp_gu_sign_in
+    float gu_unit = 0.0f;
+    float dn_unit = 0.0f;
+    CodeType gu_code = CodeType::None;
+    CodeType dn_code = CodeType::None;
+    bool resident = false;
+  };
+
+  struct LayerWeights {
+    bool is_global = false;
+    int n_kv = 0;
+    int hd = 0;
+    int rot_pairs = 0;
+    float rope_theta = 10000.0f;
+    float layer_scalar = 1.0f;
+
+    // Attention
+    float* d_attn_norm = nullptr;
+    float* d_attn_post_norm = nullptr;
+    float* d_q_norm = nullptr;
+    float* d_k_norm = nullptr;
+    uint32_t* d_q_sign_in = nullptr;
+    uint32_t* d_o_sign_in = nullptr;
+    DevPlain8 q_proj;
+    DevPlain8 k_proj;
+    DevPlain8 v_proj;  // unused on global k_eq_v layers
+    DevPlain8 o_proj;
+
+    // Shared MLP
+    float* d_ffn_norm = nullptr;
+    float* d_ffn_post_norm = nullptr;
+    float* d_ffn_post_norm_1 = nullptr;
+    float* d_ffn_post_norm_2 = nullptr;
+    float* d_ffn_pre_norm_2 = nullptr;
+    uint32_t* d_mlp_gu_sign_in = nullptr;
+    uint32_t* d_mlp_dn_sign_in = nullptr;
+    DevPlain8 mlp_gate;
+    DevPlain8 mlp_up;
+    DevPlain8 mlp_down;
+
+    // Router
+    uint16_t* d_router_proj_bf16 = nullptr;
+    float* d_router_scale = nullptr;
+    float* d_per_expert_scale = nullptr;
+
+    // Experts
+    uint32_t* d_exp_gu_sign_in = nullptr;
+    HostExpert host_exp[spec::kNumExperts];
+    DevExpert dev_exp[spec::kNumExperts];
+
+    // KV Cache (FP16)
+    __half* d_k_cache = nullptr;
+    __half* d_v_cache = nullptr;
+    int kv_cap = 0;
+    int window = 0;
+  };
+
+  void run_plain8(const DevPlain8& w, const float* d_x, float* d_y);
+  void run_cpu_expert_batch(int layer, const int32_t* ids, const float* weights, int count,
+                            const float* h_moe_in_f32, const int8_t* h_moe_in_i8,
+                            float h_moe_sc, int32_t h_moe_sum, float* h_moe_sum_out);
+
+  EngineConfig cfg_;
+  EngineStats stats_;
+  FitqFile ff_;
+  cpu::SpinPool* pool_ = nullptr;
+  int cur_pos_ = 0;
+
+  // Streams / events
+  cudaStream_t stream_main_ = nullptr;
+  cudaStream_t stream_d2h_ = nullptr;
+  cudaEvent_t ev_router_done_ = nullptr;
+  cudaEvent_t ev_moe_in_ready_ = nullptr;
+  cudaEvent_t ev_cpu_sum_sent_ = nullptr;
+
+  // Non-layer weights
+  const uint8_t* emb_u8_ = nullptr;
+  const uint16_t* emb_scale_ = nullptr;
+  int emb_dim_ = spec::kHiddenSize;
+  float* d_final_norm_ = nullptr;
+  uint32_t* d_lm_sign_in_ = nullptr;
+  DevPlain8 lm_head_;
+
+  std::vector<LayerWeights> layers_;
+
+  // Device arena tracking (single free list of allocations)
+  std::vector<void*> dev_allocs_;
+  void* d_alloc(size_t bytes);
+
+  // Device scratch activations
+  float* d_x_ = nullptr;          // [2816]
+  float* d_norm_ = nullptr;       // [2816]
+  float* d_q_raw_ = nullptr;      // [8192]
+  float* d_k_raw_ = nullptr;      // [2048]
+  float* d_v_raw_ = nullptr;      // [2048]
+  float* d_q_rot_ = nullptr;      // [8192]
+  float* d_attn_out_ = nullptr;   // [8192]
+  float* d_o_out_ = nullptr;      // [2816]
+  float* d_mlp_gate_ = nullptr;   // [2112]
+  float* d_mlp_up_ = nullptr;     // [2112]
+  float* d_mlp_act_ = nullptr;    // [2112]
+  float* d_mlp_out_ = nullptr;    // [2816]
+  float* d_moe_in_ = nullptr;     // [2816]
+  float* d_moe_sum_ = nullptr;    // [2816]
+  float* d_moe_tmp_ = nullptr;    // [2816]
+  float* d_exp_gu_ = nullptr;     // [1408]
+  float* d_exp_act_ = nullptr;    // [704]
+  float* d_rot_f32_ = nullptr;    // [8192]
+  float* d_y_rot_ = nullptr;      // [8192]
+  int8_t* d_x_i8_ = nullptr;      // [8192]
+  float* d_x_sc_ = nullptr;       // [1]
+  int32_t* d_x_sum_ = nullptr;    // [1]
+  float* d_dn_rot_f32_ = nullptr; // [704] dedicated expert down rotation buffer
+  int8_t* d_dn_x_i8_ = nullptr;   // [704]
+  float* d_dn_x_sc_ = nullptr;    // [1]
+  int32_t* d_dn_x_sum_ = nullptr; // [1]
+  int32_t* d_top_ids_ = nullptr;  // [8]
+  float* d_top_w_ = nullptr;      // [8]
+  float* d_lm_blk_val_ = nullptr;
+  int32_t* d_lm_blk_idx_ = nullptr;
+  float* d_lm_out_val_ = nullptr;
+  int32_t* d_lm_out_idx_ = nullptr;
+
+  // Pinned host buffers for low-latency hybrid GPU<->CPU exchange
+  int32_t* h_top_ids_ = nullptr;
+  float* h_top_w_ = nullptr;
+  float* h_moe_in_ = nullptr;       // [2816]
+  float* h_cpu_moe_sum_ = nullptr;  // [2816]
+  bool cpu_sum_inflight_ = false;
+  float* h_embed_row_ = nullptr;    // [2816]
+  int32_t* h_next_tok_ = nullptr;
+  float* h_max_logit_ = nullptr;
+
+  // CPU scratch buffers (per-expert)
+  std::vector<float> cpu_x_rot_;
+  std::vector<int8_t> cpu_x_i8_;
+  std::vector<float> cpu_gu_out_;
+  std::vector<float> cpu_act_;
+  std::vector<float> cpu_dn_out_;
+};
+
+}  // namespace g4x
