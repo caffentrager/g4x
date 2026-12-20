@@ -45,6 +45,14 @@ struct LayerProfile {
   int64_t exp_misses = 0;
 };
 
+struct SamplingParams {
+  float temperature = 0.0f;      // <= 0 = greedy argmax (supports lossless MTP!)
+  int top_k = 64;                // <= 0 = disabled
+  float top_p = 0.95f;           // >= 1.0 = disabled
+  float repeat_penalty = 1.0f;   // 1.0 = disabled
+  int repeat_last_n = 64;
+};
+
 struct EngineStats {
   int total_experts = spec::kNumLayers * spec::kNumExperts;
   int vram_experts = 0;
@@ -73,11 +81,17 @@ class Gemma4Engine {
   // Reset KV cache / position for a new conversation
   void reset_kv() { cur_pos_ = 0; }
 
-  // Forward one token at `pos`, returning next greedy token ID (and optional argmax logit).
-  // If `compute_logits` is false (prompt prefill tokens before the last), skips lm_head.
+  // Compute full softcapped logits[V] from the last token's post-final-norm quantized hidden state
+  // (already prepared in d_x_i8_/d_x_sc_/d_x_sum_ by step_token / prefill_tokens) and sample 1 token!
+  int32_t sample_last_logits(const SamplingParams& sp, uint64_t& rng_state,
+                             const std::vector<int32_t>& recent_tokens);
+
+  // Forward one token at `pos`, returning next greedy token ID (or sampling via `sp` if temperature > 0).
   bool step_token(int32_t token_id, int pos, bool compute_logits,
                   int32_t* next_token_out, float* max_logit_out = nullptr,
-                  std::string* err = nullptr);
+                  std::string* err = nullptr,
+                  const SamplingParams* sp = nullptr, uint64_t* rng_state = nullptr,
+                  const std::vector<int32_t>* recent_tokens = nullptr);
 
   // Forward a causal batch of R tokens (1 <= R <= kMaxPrefillChunk) at positions [pos0 .. pos0+R-1].
   // - `n_logits_tail` in [0..min(R, 8)]: computes final norm (saved in d_tap_rows()) & LM-head argmax
@@ -383,6 +397,7 @@ class Gemma4Engine {
   float* h_embed_row_ = nullptr;    // [2816]
   int32_t* h_next_tok_ = nullptr;
   float* h_max_logit_ = nullptr;
+  float* h_logits_ = nullptr;       // [262144] pinned host buffer for temp/top-k/top-p sampling (1 MiB)
   uint8_t* h_promote_bounce_ = nullptr;  // 4 MiB pinned host bounce buffer for truly async H2D promote
 
   // CPU scratch buffers (per-expert)

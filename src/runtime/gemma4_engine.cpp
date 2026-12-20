@@ -256,6 +256,7 @@ void Gemma4Engine::unload() {
   if (h_embed_row_) { cudaFreeHost(h_embed_row_); h_embed_row_ = nullptr; }
   if (h_next_tok_) { cudaFreeHost(h_next_tok_); h_next_tok_ = nullptr; }
   if (h_max_logit_) { cudaFreeHost(h_max_logit_); h_max_logit_ = nullptr; }
+  if (h_logits_) { cudaFreeHost(h_logits_); h_logits_ = nullptr; }
   if (h_promote_bounce_) { cudaFreeHost(h_promote_bounce_); h_promote_bounce_ = nullptr; }
   for (int i = 0; i < 2; ++i) {
     if (h_stage_[i]) { cudaFreeHost(h_stage_[i]); h_stage_[i] = nullptr; }
@@ -617,6 +618,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   cuda_chk(cudaMallocHost(&h_embed_row_, kR * spec::kHiddenSize * sizeof(float)), "pin h_embed_row");
   cuda_chk(cudaMallocHost(&h_next_tok_, kVR * sizeof(int32_t)), "pin h_next_tok");
   cuda_chk(cudaMallocHost(&h_max_logit_, kVR * sizeof(float)), "pin h_max_logit");
+  cuda_chk(cudaMallocHost(&h_logits_, spec::kVocabSize * sizeof(float)), "pin h_logits");
   cuda_chk(cudaMallocHost(&h_promote_bounce_, 4ULL << 20), "pin h_promote_bounce");
   cuda_chk(cudaMallocHost(&h_stage_[0], stage_cap_bytes_), "pin h_stage0");
   cuda_chk(cudaMallocHost(&h_stage_[1], stage_cap_bytes_), "pin h_stage1");
@@ -1005,9 +1007,100 @@ void Gemma4Engine::run_cpu_expert_batch(int layer, const int32_t* ids, const flo
   }
 }
 
+int32_t Gemma4Engine::sample_last_logits(const SamplingParams& sp, uint64_t& rng_state,
+                                         const std::vector<int32_t>& recent_tokens) {
+  // Reuse d_qkv_raw_ (18 MiB in Union Arena A, 100% free after layer 29!) -> ZERO extra VRAM!
+  float* d_logits = d_qkv_raw_;
+  ops::launch_plain8_lm_head_logits(
+      lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K,
+      d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap, d_logits, stream_main_);
+  cuda_chk(cudaMemcpyAsync(h_logits_, d_logits, static_cast<size_t>(lm_head_.M) * sizeof(float),
+                           cudaMemcpyDeviceToHost, stream_main_), "D2H sample logits");
+  cuda_chk(cudaStreamSynchronize(stream_main_), "sync sample logits");
+  cpu_sum_inflight_ = false;
+
+  const int V = lm_head_.M;
+  // Apply repetition penalty in-place on recent tokens
+  if (sp.repeat_penalty > 1.0f && !recent_tokens.empty()) {
+    const size_t start = (recent_tokens.size() > static_cast<size_t>(sp.repeat_last_n))
+                             ? (recent_tokens.size() - static_cast<size_t>(sp.repeat_last_n))
+                             : 0;
+    for (size_t i = start; i < recent_tokens.size(); ++i) {
+      const int32_t tid = recent_tokens[i];
+      if (tid >= 0 && tid < V) {
+        float& lg = h_logits_[tid];
+        lg = (lg > 0.0f) ? (lg / sp.repeat_penalty) : (lg * sp.repeat_penalty);
+      }
+    }
+  }
+
+  // Greedy fast path (after optional repeat penalty)
+  if (sp.temperature <= 0.0f) {
+    int32_t best_i = 0;
+    float best_v = h_logits_[0];
+    for (int i = 1; i < V; ++i) {
+      if (h_logits_[i] > best_v) { best_v = h_logits_[i]; best_i = i; }
+    }
+    return best_i;
+  }
+
+  // Fast top-K candidate selection (default top_k = 64, capped to 256 for sub-250us latency!)
+  const int K = std::clamp(sp.top_k > 0 ? sp.top_k : 128, 1, std::min(V, 256));
+  float max_v = -1e30f;
+  for (int i = 0; i < V; ++i) {
+    if (h_logits_[i] > max_v) max_v = h_logits_[i];
+  }
+  const float inv_t = 1.0f / std::max(1e-5f, sp.temperature);
+  // Pre-filter logits within 18.0 * temp of max_v (exp(-18) < 1.5e-8) so partial_sort only touches a few hundred elems!
+  const float cutoff = max_v - 18.0f * std::max(0.05f, sp.temperature);
+  std::vector<std::pair<float, int32_t>> cands;
+  cands.reserve(512);
+  for (int i = 0; i < V; ++i) {
+    if (h_logits_[i] >= cutoff) cands.push_back({h_logits_[i], i});
+  }
+  if (cands.empty()) return 0;
+  const size_t keep = std::min<size_t>(static_cast<size_t>(K), cands.size());
+  std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(keep), cands.end(),
+                    [](const auto& a, const auto& b) { return a.first > b.first; });
+  cands.resize(keep);
+
+  // Softmax + top-p nucleus truncation
+  double sum = 0.0;
+  std::vector<float> probs(keep);
+  for (size_t i = 0; i < keep; ++i) {
+    probs[i] = std::exp((cands[i].first - cands[0].first) * inv_t);
+    sum += probs[i];
+  }
+  const double inv_s = (sum > 0.0) ? (1.0 / sum) : 0.0;
+  double cum = 0.0;
+  size_t n_p = 0;
+  for (size_t i = 0; i < keep; ++i) {
+    probs[i] = static_cast<float>(probs[i] * inv_s);
+    cum += probs[i];
+    ++n_p;
+    if (sp.top_p < 1.0f && cum >= static_cast<double>(sp.top_p)) break;
+  }
+
+  // SplitMix64 PRNG sample
+  rng_state += 0x9e3779b97f4a7c15ULL;
+  uint64_t z = rng_state;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  z = z ^ (z >> 31);
+  const double u = static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0) * cum;
+  double acc = 0.0;
+  for (size_t i = 0; i < n_p; ++i) {
+    acc += probs[i];
+    if (u <= acc) return cands[i].second;
+  }
+  return cands[n_p - 1].second;
+}
+
 bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
                               int32_t* next_token_out, float* max_logit_out,
-                              std::string* err) {
+                              std::string* err,
+                              const SamplingParams* sp, uint64_t* rng_state,
+                              const std::vector<int32_t>* recent_tokens) {
   if (pos < 0 || pos >= cfg_.max_ctx) {
     if (err) *err = "position exceeds max_ctx";
     return false;
@@ -1354,6 +1447,16 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
       ops::launch_plain8_lm_head_f32_argmax(
           lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, d_rot_f32_,
           spec::kFinalLogitSoftcap, d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
+    } else if (sp != nullptr && (sp->temperature > 0.0f || sp->repeat_penalty > 1.0f) && rng_state != nullptr) {
+      // Single-pass LM head logits + exact top-k/top-p/temperature/repeat_penalty sampling!
+      static const std::vector<int32_t> empty_recent;
+      const int32_t sampled = sample_last_logits(*sp, *rng_state, recent_tokens ? *recent_tokens : empty_recent);
+      if (prof) stats_.prof.lm_head_ms += ms_since(tl);
+      if (next_token_out) *next_token_out = sampled;
+      if (max_logit_out) *max_logit_out = h_logits_[sampled];
+      ++stats_.prof.tokens;
+      cur_pos_ = pos + 1;
+      return true;
     } else {
       // d_x_i8_/sc/sum already computed inside layer 29's ffn_combine_next_fused!
       ops::launch_plain8_lm_head_argmax(

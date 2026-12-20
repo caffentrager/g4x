@@ -1,0 +1,729 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "loader/json_min.h"
+#include "runtime/gemma4_engine.h"
+#include "runtime/mtp_drafter.h"
+#include "runtime/tokenizer.h"
+
+namespace {
+
+std::atomic<bool> g_stop_server{false};
+
+void handle_signal(int) {
+  g_stop_server.store(true, std::memory_order_relaxed);
+}
+
+std::string json_escape(std::string_view s) {
+  std::string out;
+  out.reserve(s.size() + 16);
+  for (unsigned char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (c < 0x20u) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+          out += buf;
+        } else {
+          out.push_back(static_cast<char>(c));
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+// Return prefix length of `s` that ends on a complete UTF-8 codepoint boundary.
+size_t utf8_complete_len(std::string_view s) {
+  size_t n = s.size();
+  if (n == 0) return 0;
+  // Walk back at most 3 continuation bytes (10xxxxxx)
+  size_t back = 0;
+  while (back < 3 && back < n && (static_cast<unsigned char>(s[n - 1 - back]) & 0xC0u) == 0x80u) {
+    ++back;
+  }
+  if (back == n) return n;
+  const size_t lead_pos = n - 1 - back;
+  const unsigned char lead = static_cast<unsigned char>(s[lead_pos]);
+  size_t need = 1;
+  if ((lead & 0x80u) == 0x00u) need = 1;
+  else if ((lead & 0xE0u) == 0xC0u) need = 2;
+  else if ((lead & 0xF0u) == 0xE0u) need = 3;
+  else if ((lead & 0xF8u) == 0xF0u) need = 4;
+  else return n;  // invalid byte, flush as-is
+  const size_t have = n - lead_pos;
+  return (have < need) ? lead_pos : n;
+}
+
+bool send_all(int fd, std::string_view data) {
+  const char* p = data.data();
+  size_t rem = data.size();
+  while (rem > 0) {
+    const ssize_t w = ::send(fd, p, rem, MSG_NOSIGNAL);
+    if (w <= 0) return false;
+    p += w;
+    rem -= static_cast<size_t>(w);
+  }
+  return true;
+}
+
+void send_json_response(int fd, int status, const char* status_text, std::string_view body) {
+  std::string hdr;
+  hdr.reserve(512 + body.size());
+  char head[512];
+  std::snprintf(head, sizeof(head),
+                "HTTP/1.1 %d %s\r\n"
+                "Content-Type: application/json; charset=utf-8\r\n"
+                "Content-Length: %zu\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                "Connection: close\r\n\r\n",
+                status, status_text, body.size());
+  hdr += head;
+  hdr += body;
+  send_all(fd, hdr);
+}
+
+struct HttpRequest {
+  std::string method;
+  std::string path;
+  std::string body;
+};
+
+bool read_http_request(int fd, HttpRequest& req) {
+  std::string buf;
+  buf.reserve(4096);
+  char tmp[4096];
+  size_t hdr_end = std::string::npos;
+
+  // Read until \r\n\r\n (cap header at 64 KiB)
+  while (hdr_end == std::string::npos) {
+    if (buf.size() > 65536) return false;
+    const ssize_t r = ::recv(fd, tmp, sizeof(tmp), 0);
+    if (r <= 0) return false;
+    buf.append(tmp, static_cast<size_t>(r));
+    hdr_end = buf.find("\r\n\r\n");
+  }
+
+  // Parse request line
+  const size_t line_end = buf.find("\r\n");
+  if (line_end == std::string::npos) return false;
+  const std::string_view line(buf.data(), line_end);
+  const size_t sp1 = line.find(' ');
+  if (sp1 == std::string_view::npos) return false;
+  const size_t sp2 = line.find(' ', sp1 + 1);
+  if (sp2 == std::string_view::npos) return false;
+  req.method = std::string(line.substr(0, sp1));
+  req.path = std::string(line.substr(sp1 + 1, sp2 - sp1 - 1));
+  // Strip query string from path
+  const size_t qm = req.path.find('?');
+  if (qm != std::string::npos) req.path.resize(qm);
+
+  // Parse Content-Length header (case-insensitive)
+  size_t content_len = 0;
+  size_t pos = line_end + 2;
+  while (pos < hdr_end) {
+    const size_t next = buf.find("\r\n", pos);
+    if (next == std::string::npos || next > hdr_end) break;
+    const std::string_view hline(buf.data() + pos, next - pos);
+    const size_t colon = hline.find(':');
+    if (colon != std::string_view::npos) {
+      std::string key(hline.substr(0, colon));
+      for (char& c : key) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (key == "content-length") {
+        std::string_view val = hline.substr(colon + 1);
+        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) val.remove_prefix(1);
+        content_len = static_cast<size_t>(std::strtoull(std::string(val).c_str(), nullptr, 10));
+      }
+    }
+    pos = next + 2;
+  }
+
+  if (content_len > (32ULL << 20)) return false;  // 32 MiB body safety cap
+  const size_t body_start = hdr_end + 4;
+  req.body = buf.substr(body_start);
+  while (req.body.size() < content_len) {
+    const size_t want = std::min(sizeof(tmp), content_len - req.body.size());
+    const ssize_t r = ::recv(fd, tmp, want, 0);
+    if (r <= 0) return false;
+    req.body.append(tmp, static_cast<size_t>(r));
+  }
+  if (req.body.size() > content_len) req.body.resize(content_len);
+  return true;
+}
+
+// Render OpenAI messages[] into Gemma 4 chat template
+std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable_thinking) {
+  std::string out = "<bos>";
+  std::string sys_text;
+  bool first_user = true;
+
+  for (const auto& m : msgs.arr_val) {
+    if (!m.is_object()) continue;
+    const auto* r_v = m.find("role");
+    const auto* c_v = m.find("content");
+    if (!r_v || !r_v->is_string()) continue;
+    const std::string& role = r_v->str_val;
+
+    // Extract text from string content or OpenAI content-part array
+    std::string content;
+    if (c_v && c_v->is_string()) {
+      content = c_v->str_val;
+    } else if (c_v && c_v->is_array()) {
+      for (const auto& part : c_v->arr_val) {
+        if (!part.is_object()) continue;
+        const auto* tv = part.find("text");
+        if (tv && tv->is_string()) {
+          if (!content.empty()) content += "\n";
+          content += tv->str_val;
+        }
+      }
+    }
+
+    if (role == "system" || role == "developer") {
+      if (!sys_text.empty()) sys_text += "\n";
+      sys_text += content;
+    } else if (role == "user") {
+      out += "<|turn>user\n";
+      if (first_user && !sys_text.empty()) {
+        out += sys_text;
+        out += "\n\n";
+      }
+      first_user = false;
+      out += content;
+      out += "<turn|>\n";
+    } else if (role == "assistant") {
+      out += "<|turn>model\n<|channel>thought\n<channel|>";
+      out += content;
+      out += "<turn|>\n";
+    }
+  }
+  out += "<|turn>model\n";
+  if (enable_thinking) {
+    out += "<|channel>thought\n";
+  } else {
+    out += "<|channel>thought\n<channel|>";
+  }
+  return out;
+}
+
+// Check if `text` ends with or contains any stop sequence; returns earliest cut position or npos.
+size_t find_stop_seq(const std::string& text, const std::vector<std::string>& stops) {
+  size_t best = std::string::npos;
+  for (const auto& st : stops) {
+    if (st.empty()) continue;
+    const size_t p = text.find(st);
+    if (p != std::string::npos && (best == std::string::npos || p < best)) {
+      best = p;
+    }
+  }
+  return best;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  g4x::EngineConfig cfg;
+  cfg.model_dir = "/home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw";
+  std::string mtp_path;
+  std::string host = "127.0.0.1";
+  std::string model_name = "gemma-4-26b-a4b-it-heretic-fitq-4.5bpw";
+  int port = 8080;
+  int spec_k = 5;
+  float spec_pmin = 0.55f;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    if (a == "--model" && i + 1 < argc) cfg.model_dir = argv[++i];
+    else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+    else if (a == "--host" && i + 1 < argc) host = argv[++i];
+    else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
+    else if (a == "--ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);
+    else if (a == "--vram-budget" && i + 1 < argc) cfg.vram_budget_mib = std::atoi(argv[++i]);
+    else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
+    else if (a == "--spec-pmin" && i + 1 < argc) spec_pmin = std::atof(argv[++i]);
+    else if (a == "--model-name" && i + 1 < argc) model_name = argv[++i];
+    else if (a == "--all-cpu") cfg.all_cpu_experts = true;
+    else if (a == "--help" || a == "-h") {
+      std::printf(
+          "Usage: g4x-serve [options]\n"
+          "  --model <dir>        FITQ 1.0 model directory\n"
+          "  --mtp <gguf>         Optional Gemma 4 MTP assistant drafter GGUF\n"
+          "  --host <ip>          Bind address (default 127.0.0.1)\n"
+          "  --port <port>        Listen port (default 8080)\n"
+          "  --ctx <tokens>       Max context length (default 16384)\n"
+          "  --vram-budget <MiB>  VRAM budget cap (default 7650)\n"
+          "  --spec-k <N>         MTP max draft length (default 5)\n"
+          "  --spec-pmin <F>      MTP cumulative confidence threshold (default 0.55)\n"
+          "  --model-name <id>    Reported OpenAI model id\n");
+      return 0;
+    }
+  }
+  if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;
+
+  ::signal(SIGPIPE, SIG_IGN);
+  ::signal(SIGINT, handle_signal);
+  ::signal(SIGTERM, handle_signal);
+
+  g4x::Tokenizer tok;
+  std::string err;
+  if (!tok.load((cfg.model_dir + "/tokenizer.json").c_str(), &err)) {
+    std::fprintf(stderr, "[g4x-serve] Tokenizer load failed: %s\n", err.c_str());
+    return 1;
+  }
+
+  g4x::Gemma4Engine engine;
+  if (!engine.load(cfg, &err)) {
+    std::fprintf(stderr, "[g4x-serve] Engine load failed: %s\n", err.c_str());
+    return 1;
+  }
+
+  g4x::MtpDrafter mtp;
+  if (!mtp_path.empty()) {
+    if (!mtp.load(mtp_path.c_str(), &err)) {
+      std::fprintf(stderr, "[g4x-serve] MTP drafter load failed: %s\n", err.c_str());
+      return 1;
+    }
+  }
+
+  // Create listening TCP socket
+  const int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (lfd < 0) {
+    std::perror("[g4x-serve] socket");
+    return 1;
+  }
+  int yes = 1;
+  ::setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) <= 0) {
+    std::fprintf(stderr, "[g4x-serve] Invalid host IP: %s\n", host.c_str());
+    ::close(lfd);
+    return 1;
+  }
+  if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+    std::perror("[g4x-serve] bind");
+    ::close(lfd);
+    return 1;
+  }
+  if (::listen(lfd, 16) < 0) {
+    std::perror("[g4x-serve] listen");
+    ::close(lfd);
+    return 1;
+  }
+
+  std::printf("[g4x-serve] Listening on http://%s:%d | model=%s | ctx=%d | mtp=%s\n",
+              host.c_str(), port, model_name.c_str(), cfg.max_ctx,
+              mtp.is_loaded() ? "ON" : "OFF");
+  std::fflush(stdout);
+
+  // Persistent KV prefix cache state across multi-turn requests
+  std::vector<int32_t> cached_tokens;
+  size_t kv_written_max = 0;
+  uint64_t req_seq = 0;
+
+  while (!g_stop_server.load(std::memory_order_relaxed)) {
+    pollfd pfd{};
+    pfd.fd = lfd;
+    pfd.events = POLLIN;
+    const int pr = ::poll(&pfd, 1, 200);
+    if (pr <= 0) continue;
+
+    sockaddr_in caddr{};
+    socklen_t clen = sizeof(caddr);
+    const int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&caddr), &clen);
+    if (cfd < 0) continue;
+    ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+    timeval tv{30, 0};
+    ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    HttpRequest req;
+    if (!read_http_request(cfd, req)) {
+      ::close(cfd);
+      continue;
+    }
+
+    if (req.method == "OPTIONS") {
+      send_json_response(cfd, 204, "No Content", "");
+      ::close(cfd);
+      continue;
+    }
+
+    if (req.method == "GET" && req.path == "/health") {
+      char buf[512];
+      std::snprintf(
+          buf, sizeof(buf),
+          "{\"status\":\"ok\",\"engine\":\"g4x\",\"model\":\"%s\",\"max_ctx\":%d,"
+          "\"vram_experts\":%d,\"total_experts\":%d,\"mtp\":%s,\"cached_tokens\":%zu}",
+          json_escape(model_name).c_str(), cfg.max_ctx,
+          engine.stats().vram_experts, engine.stats().total_experts,
+          mtp.is_loaded() ? "true" : "false", cached_tokens.size());
+      send_json_response(cfd, 200, "OK", buf);
+      ::close(cfd);
+      continue;
+    }
+
+    if (req.method == "GET" && req.path == "/v1/models") {
+      const long long now_ts = static_cast<long long>(std::time(nullptr));
+      char buf[512];
+      std::snprintf(
+          buf, sizeof(buf),
+          "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
+          "\"created\":%lld,\"owned_by\":\"g4x\"}]}",
+          json_escape(model_name).c_str(), now_ts);
+      send_json_response(cfd, 200, "OK", buf);
+      ::close(cfd);
+      continue;
+    }
+
+    if (req.method == "POST" && req.path == "/v1/chat/completions") {
+      g4x::json_min::Value root;
+      std::string jerr;
+      g4x::json_min::Parser parser(req.body);
+      if (!parser.parse(root, &jerr) || !root.is_object()) {
+        send_json_response(cfd, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"Invalid JSON: " + json_escape(jerr) + "\"}}");
+        ::close(cfd);
+        continue;
+      }
+
+      const auto* msgs = root.find("messages");
+      if (!msgs || !msgs->is_array() || msgs->arr_val.empty()) {
+        send_json_response(cfd, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"Missing non-empty messages array\"}}");
+        ::close(cfd);
+        continue;
+      }
+
+      int max_tokens = 512;
+      if (const auto* v = root.find("max_tokens"); v && v->is_number())
+        max_tokens = std::max(1, static_cast<int>(v->as_double()));
+      else if (const auto* v2 = root.find("max_completion_tokens"); v2 && v2->is_number())
+        max_tokens = std::max(1, static_cast<int>(v2->as_double()));
+
+      g4x::SamplingParams sp;
+      if (const auto* v = root.find("temperature"); v && v->is_number())
+        sp.temperature = static_cast<float>(v->as_double());
+      if (const auto* v = root.find("top_p"); v && v->is_number())
+        sp.top_p = static_cast<float>(v->as_double());
+      if (const auto* v = root.find("top_k"); v && v->is_number())
+        sp.top_k = static_cast<int>(v->as_double());
+      if (const auto* v = root.find("repeat_penalty"); v && v->is_number())
+        sp.repeat_penalty = static_cast<float>(v->as_double());
+
+      bool stream = false;
+      if (const auto* v = root.find("stream"); v && v->is_bool()) stream = v->bool_val;
+      bool enable_thinking = false;
+      if (const auto* v = root.find("enable_thinking"); v && v->is_bool()) enable_thinking = v->bool_val;
+
+      uint64_t rng = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+      if (const auto* v = root.find("seed"); v && v->is_number())
+        rng = static_cast<uint64_t>(v->int_val);
+
+      std::vector<std::string> stop_seqs;
+      if (const auto* v = root.find("stop")) {
+        if (v->is_string() && !v->str_val.empty()) stop_seqs.push_back(v->str_val);
+        else if (v->is_array()) {
+          for (const auto& sv : v->arr_val) {
+            if (sv.is_string() && !sv.str_val.empty()) stop_seqs.push_back(sv.str_val);
+          }
+        }
+      }
+
+      const std::string prompt_str = render_gemma4_messages(*msgs, enable_thinking);
+      const std::vector<int32_t> prompt_ids = tok.encode(prompt_str, false);
+      if (prompt_ids.empty() || static_cast<int>(prompt_ids.size()) >= cfg.max_ctx) {
+        send_json_response(cfd, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"Prompt exceeds max_ctx\"}}");
+        ::close(cfd);
+        continue;
+      }
+      max_tokens = std::min(max_tokens, cfg.max_ctx - static_cast<int>(prompt_ids.size()) - 1);
+
+      // SWA-safe KV prefix cache reuse!
+      // Ring buffer preserves positions [kv_written_max - kSwaKvCap .. kv_written_max - 1];
+      // reuse prefix `lcp` iff all SWA window slots [lcp - kSwaWindow .. lcp - 1] remain intact!
+      size_t lcp = 0;
+      const size_t lim = std::min(cached_tokens.size(), prompt_ids.size());
+      while (lcp < lim && cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
+      if (lcp > 0) {
+        const bool swa_safe = (kv_written_max <= static_cast<size_t>(g4x::spec::kSwaKvCap)) ||
+                              (kv_written_max - lcp <= static_cast<size_t>(g4x::spec::kSwaKvCap - g4x::spec::kSwaWindow));
+        if (!swa_safe) lcp = 0;
+      }
+      // Always re-evaluate at least the final prompt token so next_tok & d_tap_rows() are fresh!
+      if (lcp >= prompt_ids.size()) lcp = prompt_ids.size() - 1;
+      if (lcp == 0) {
+        engine.reset_kv();
+        kv_written_max = 0;
+      }
+
+      const auto tp0 = std::chrono::steady_clock::now();
+      int32_t next_tok = 0;
+      const int n_eval = static_cast<int>(prompt_ids.size() - lcp);
+      if (!engine.prefill_tokens(prompt_ids.data() + lcp, n_eval, static_cast<int>(lcp),
+                                 &next_tok, nullptr, &err)) {
+        cached_tokens.clear();
+        kv_written_max = 0;
+        send_json_response(cfd, 500, "Internal Server Error",
+                           "{\"error\":{\"message\":\"Prefill failed: " + json_escape(err) + "\"}}");
+        ::close(cfd);
+        continue;
+      }
+      cached_tokens = prompt_ids;
+      kv_written_max = std::max(kv_written_max, prompt_ids.size());
+      const bool stochastic = (sp.temperature > 0.0f || sp.repeat_penalty > 1.0f);
+      if (stochastic) {
+        next_tok = engine.sample_last_logits(sp, rng, prompt_ids);
+      }
+      const double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+
+      const std::string comp_id = "chatcmpl-g4x-" + std::to_string(++req_seq);
+      const long long created_ts = static_cast<long long>(std::time(nullptr));
+      const std::string esc_model = json_escape(model_name);
+
+      if (stream) {
+        const std::string sse_hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Access-Control-Allow-Origin: *\r\n"
+            "Connection: close\r\n\r\n";
+        send_all(cfd, sse_hdr);
+        // Role delta chunk
+        char role_chunk[1024];
+        std::snprintf(
+            role_chunk, sizeof(role_chunk),
+            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,"
+            "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},"
+            "\"finish_reason\":null}]}\n\n",
+            comp_id.c_str(), created_ts, esc_model.c_str());
+        send_all(cfd, role_chunk);
+      }
+
+      const auto td0 = std::chrono::steady_clock::now();
+      std::vector<int32_t> gen_ids;
+      std::vector<int32_t> all_ids = prompt_ids;
+      gen_ids.reserve(static_cast<size_t>(max_tokens));
+      all_ids.reserve(prompt_ids.size() + static_cast<size_t>(max_tokens));
+
+      std::string full_text;
+      size_t emitted_bytes = 0;
+      const char* finish_reason = "length";
+      bool client_alive = true;
+      int64_t total_drafted = 0, total_accepted = 0;
+
+      auto emit_token = [&](int32_t tid) -> bool {
+        if (tid == tok.eos_id() || tid == tok.turn_end_id()) {
+          finish_reason = "stop";
+          return false;
+        }
+        gen_ids.push_back(tid);
+        all_ids.push_back(tid);
+        const std::string piece = tok.decode_token(tid);
+        full_text += piece;
+
+        if (!stop_seqs.empty()) {
+          const size_t cut = find_stop_seq(full_text, stop_seqs);
+          if (cut != std::string::npos) {
+            full_text.resize(cut);
+            finish_reason = "stop";
+            if (stream && cut > emitted_bytes && client_alive) {
+              std::string tail = full_text.substr(emitted_bytes);
+              emitted_bytes = cut;
+              std::string chunk =
+                  "data: {\"id\":\"" + comp_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                  std::to_string(created_ts) + ",\"model\":\"" + esc_model +
+                  "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + json_escape(tail) +
+                  "\"},\"finish_reason\":null}]}\n\n";
+              client_alive = send_all(cfd, chunk);
+            }
+            return false;
+          }
+        }
+
+        if (stream && client_alive) {
+          // Hold back up to max_stop_len - 1 bytes if custom stops exist, plus incomplete UTF-8 sequences
+          size_t hold = 0;
+          for (const auto& st : stop_seqs) hold = std::max(hold, st.size() > 1 ? st.size() - 1 : 0);
+          if (full_text.size() > emitted_bytes + hold) {
+            const size_t avail = full_text.size() - hold - emitted_bytes;
+            const std::string_view window(full_text.data() + emitted_bytes, avail);
+            const size_t ok_len = utf8_complete_len(window);
+            if (ok_len > 0) {
+              const std::string_view delta = window.substr(0, ok_len);
+              emitted_bytes += ok_len;
+              std::string chunk =
+                  "data: {\"id\":\"" + comp_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                  std::to_string(created_ts) + ",\"model\":\"" + esc_model +
+                  "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + json_escape(delta) +
+                  "\"},\"finish_reason\":null}]}\n\n";
+              client_alive = send_all(cfd, chunk);
+            }
+          }
+        }
+        return client_alive && static_cast<int>(gen_ids.size()) < max_tokens;
+      };
+
+      int pos = static_cast<int>(prompt_ids.size());
+      const bool use_mtp = mtp.is_loaded() && !stochastic;
+
+      if (!use_mtp) {
+        while (static_cast<int>(gen_ids.size()) < max_tokens && client_alive) {
+          if (!emit_token(next_tok)) break;
+          const int32_t fed_tok = next_tok;
+          if (!engine.step_token(fed_tok, pos++, true, &next_tok, nullptr, &err,
+                                 stochastic ? &sp : nullptr, stochastic ? &rng : nullptr,
+                                 stochastic ? &all_ids : nullptr)) {
+            cached_tokens.clear();
+            kv_written_max = 0;
+            break;
+          }
+          cached_tokens.push_back(fed_tok);
+          kv_written_max = std::max(kv_written_max, static_cast<size_t>(pos));
+        }
+      } else {
+        int tap_row_idx = 0;
+        std::vector<int32_t> drafts;
+        std::vector<int32_t> verify_in;
+        std::vector<int32_t> verify_pred;
+        while (static_cast<int>(gen_ids.size()) < max_tokens && client_alive) {
+          if (!emit_token(next_tok)) break;
+          const int rem = max_tokens - static_cast<int>(gen_ids.size());
+          if (rem <= 0) break;
+          const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
+          const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
+          const int n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, nullptr);
+          total_drafted += n_dft;
+
+          const int R = 1 + n_dft;
+          verify_in.resize(static_cast<size_t>(R));
+          verify_in[0] = next_tok;
+          for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+          verify_pred.resize(static_cast<size_t>(R));
+          if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
+            cached_tokens.clear();
+            kv_written_max = 0;
+            break;
+          }
+          kv_written_max = std::max(kv_written_max, static_cast<size_t>(pos + R));
+          cached_tokens.push_back(verify_in[0]);
+
+          int acc = 0;
+          bool keep_going = true;
+          while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
+            const int32_t dtok = drafts[static_cast<size_t>(acc)];
+            ++acc;
+            cached_tokens.push_back(dtok);
+            if (!emit_token(dtok)) {
+              keep_going = false;
+              break;
+            }
+          }
+          total_accepted += acc;
+          pos += (acc + 1);
+          if (!keep_going) break;
+          next_tok = verify_pred[static_cast<size_t>(acc)];
+          tap_row_idx = acc;
+        }
+      }
+
+      const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+
+      if (stream) {
+        if (client_alive && full_text.size() > emitted_bytes) {
+          const std::string_view rem_txt(full_text.data() + emitted_bytes, full_text.size() - emitted_bytes);
+          std::string chunk =
+              "data: {\"id\":\"" + comp_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+              std::to_string(created_ts) + ",\"model\":\"" + esc_model +
+              "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + json_escape(rem_txt) +
+              "\"},\"finish_reason\":null}]}\n\n";
+          client_alive = send_all(cfd, chunk);
+        }
+        if (client_alive) {
+          char fin[1024];
+          std::snprintf(
+              fin, sizeof(fin),
+              "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,"
+              "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
+              "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu}}\n\n"
+              "data: [DONE]\n\n",
+              comp_id.c_str(), created_ts, esc_model.c_str(), finish_reason,
+              prompt_ids.size(), gen_ids.size(), prompt_ids.size() + gen_ids.size());
+          send_all(cfd, fin);
+        }
+      } else {
+        const double pp_tps = (pp_ms > 0.0) ? (n_eval * 1000.0 / pp_ms) : 0.0;
+        const double dec_tps = (dec_ms > 0.0) ? (gen_ids.size() * 1000.0 / dec_ms) : 0.0;
+        std::string body;
+        body.reserve(full_text.size() + 1024);
+        char head[1024];
+        std::snprintf(
+            head, sizeof(head),
+            "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%lld,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"",
+            comp_id.c_str(), created_ts, esc_model.c_str());
+        body += head;
+        body += json_escape(full_text);
+        char tail[1024];
+        std::snprintf(
+            tail, sizeof(tail),
+            "\"},\"finish_reason\":\"%s\"}],"
+            "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu},"
+            "\"timings\":{\"prompt_ms\":%.1f,\"prompt_eval_tokens\":%d,\"kv_prefix_hit\":%zu,"
+            "\"prompt_per_second\":%.1f,\"predicted_ms\":%.1f,\"predicted_per_second\":%.2f,"
+            "\"mtp_accepted\":%lld,\"mtp_drafted\":%lld}}",
+            finish_reason, prompt_ids.size(), gen_ids.size(), prompt_ids.size() + gen_ids.size(),
+            pp_ms, n_eval, lcp, pp_tps, dec_ms, dec_tps,
+            static_cast<long long>(total_accepted), static_cast<long long>(total_drafted));
+        body += tail;
+        send_json_response(cfd, 200, "OK", body);
+      }
+
+      const double dec_tps = (dec_ms > 0.0) ? (gen_ids.size() * 1000.0 / dec_ms) : 0.0;
+      std::printf("[g4x-serve] #%llu %s pt=%zu (hit=%zu eval=%d %.1fms) gen=%zu (%.2f tok/s) %s\n",
+                  static_cast<unsigned long long>(req_seq),
+                  stream ? "SSE" : "JSON", prompt_ids.size(), lcp, n_eval, pp_ms,
+                  gen_ids.size(), dec_tps, use_mtp ? "MTP" : (stochastic ? "SAMPLE" : "GREEDY"));
+      std::fflush(stdout);
+      ::close(cfd);
+      continue;
+    }
+
+    send_json_response(cfd, 404, "Not Found", "{\"error\":{\"message\":\"Not found\"}}");
+    ::close(cfd);
+  }
+
+  std::printf("\n[g4x-serve] Shutting down cleanly and releasing VRAM...\n");
+  ::close(lfd);
+  mtp.unload();
+  engine.unload();
+  return 0;
+}

@@ -164,6 +164,12 @@ void launch_plain8_lm_head_f32_argmax(const uint8_t* d_u8, const uint16_t* d_s_r
                                       float* d_out_val, int32_t* d_out_idx,
                                       cudaStream_t s);
 
+// Coalesced Plain8 LM Head [V, K] + Softcap writing full FP32 logits[V] (for temp/top-k/top-p sampling).
+void launch_plain8_lm_head_logits(const uint8_t* d_u8, const uint16_t* d_s_row,
+                                  int V, int K,
+                                  const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                                  float softcap, float* d_logits_out, cudaStream_t s);
+
 // Helper: weighted accumulate y_acc[i] += weight * y_exp[i]
 void launch_weighted_add(float* d_acc, const float* d_src, float weight, int n, cudaStream_t s);
 

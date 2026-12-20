@@ -2202,6 +2202,40 @@ __global__ void plain8_lm_tc_batch_argmax_s1_kernel(const uint8_t* __restrict__ 
   }
 }
 
+__global__ void plain8_lm_logits_softcap_kernel(const uint8_t* __restrict__ u8,
+                                                const uint16_t* __restrict__ s_row,
+                                                int V, int K,
+                                                const int8_t* __restrict__ x_i8,
+                                                const float* __restrict__ x_scale,
+                                                const int32_t* __restrict__ x_sum,
+                                                float softcap,
+                                                float* __restrict__ logits_out) {
+  constexpr int kWarps = 8;
+  const int r = blockIdx.x * kWarps + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (r >= V) return;
+  const int k16 = K >> 4;
+  const uint4* wrow = reinterpret_cast<const uint4*>(u8 + static_cast<size_t>(r) * K);
+  const int4* xrow = reinterpret_cast<const int4*>(x_i8);
+  int32_t acc = 0;
+#pragma unroll 4
+  for (int c = lane; c < k16; c += 32) {
+    const uint4 wv = __ldg(wrow + c);
+    const int4 xv = __ldg(xrow + c);
+    acc = dp4a_u8_s8(wv.x, xv.x, acc);
+    acc = dp4a_u8_s8(wv.y, xv.y, acc);
+    acc = dp4a_u8_s8(wv.z, xv.z, acc);
+    acc = dp4a_u8_s8(wv.w, xv.w, acc);
+  }
+  acc = __reduce_add_sync(0xffffffffu, acc);
+  if (lane == 0) {
+    const float sr = __half2float(__ushort_as_half(__ldg(s_row + r)));
+    float v = static_cast<float>(static_cast<int64_t>(acc) - 128LL * static_cast<int64_t>(*x_sum)) * (*x_scale) * sr;
+    if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+    logits_out[r] = v;
+  }
+}
+
 __global__ void argmax_s2_batch_kernel(const float* __restrict__ blk_val,
                                        const int32_t* __restrict__ blk_idx,
                                        int n, float softcap,
@@ -2506,6 +2540,15 @@ void launch_plain8_lm_head_f32_argmax(const uint8_t* d_u8, const uint16_t* d_s_r
   plain8_lm_f32_argmax_s1_kernel<<<nblk, 256, 0, s>>>(
       d_u8, d_s_row, V, K, d_x_rot, softcap, d_blk_val, d_blk_idx);
   argmax_s2_kernel<<<1, 256, 0, s>>>(d_blk_val, d_blk_idx, nblk, softcap, d_out_val, d_out_idx);
+}
+
+void launch_plain8_lm_head_logits(const uint8_t* d_u8, const uint16_t* d_s_row,
+                                  int V, int K,
+                                  const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                                  float softcap, float* d_logits_out, cudaStream_t s) {
+  const int blocks = (V + 7) / 8;
+  plain8_lm_logits_softcap_kernel<<<blocks, 256, 0, s>>>(
+      d_u8, d_s_row, V, K, d_x_i8, d_x_scale, d_x_sum, softcap, d_logits_out);
 }
 
 }  // namespace g4x::ops

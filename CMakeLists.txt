@@ -72,6 +72,10 @@ add_executable(g4x-cli src/runtime/main_cli.cpp)
 target_compile_options(g4x-cli PRIVATE -O3 -march=znver3 -mtune=znver3 -fno-exceptions -Wall -Wextra)
 target_link_libraries(g4x-cli PRIVATE g4x_runtime)
 
+add_executable(g4x-serve src/runtime/server.cpp)
+target_compile_options(g4x-serve PRIVATE -O3 -march=znver3 -mtune=znver3 -fno-exceptions -Wall -Wextra)
+target_link_libraries(g4x-serve PRIVATE g4x_runtime)
+
 add_executable(g4x-bench tests/bench_e2e.cpp)
 target_compile_options(g4x-bench PRIVATE -O3 -march=znver3 -mtune=znver3 -fno-exceptions -Wall -Wextra)
 target_link_libraries(g4x-bench PRIVATE g4x_runtime)

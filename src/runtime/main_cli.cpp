@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -6,27 +7,44 @@
 #include <vector>
 
 #include "runtime/gemma4_engine.h"
+#include "runtime/mtp_drafter.h"
 #include "runtime/tokenizer.h"
 
 int main(int argc, char** argv) {
   g4x::EngineConfig cfg;
   cfg.model_dir = "/home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw";
+  std::string mtp_path;
   std::string prompt = "Write a concise Python binary_search function.";
   int max_tokens = 128;
+  int spec_k = 5;
+  float spec_pmin = 0.55f;
   bool raw_prompt = false;
+  bool enable_thinking = false;
+  g4x::SamplingParams sp;
+  uint64_t seed = 42;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--model" && i + 1 < argc) cfg.model_dir = argv[++i];
+    else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+    else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
+    else if (a == "--spec-pmin" && i + 1 < argc) spec_pmin = std::atof(argv[++i]);
     else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
     else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     else if (a == "--ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);
     else if (a == "--vram-budget" && i + 1 < argc) cfg.vram_budget_mib = std::atoi(argv[++i]);
+    else if (a == "--temp" && i + 1 < argc) sp.temperature = std::atof(argv[++i]);
+    else if (a == "--top-k" && i + 1 < argc) sp.top_k = std::atoi(argv[++i]);
+    else if (a == "--top-p" && i + 1 < argc) sp.top_p = std::atof(argv[++i]);
+    else if (a == "--repeat-penalty" && i + 1 < argc) sp.repeat_penalty = std::atof(argv[++i]);
+    else if (a == "--seed" && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 10);
+    else if (a == "--think") enable_thinking = true;
     else if (a == "--exact") cfg.exact_f32 = true;
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--profile") cfg.profile = true;
     else if (a == "--raw") raw_prompt = true;
   }
+  if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;
 
   g4x::Tokenizer tok;
   std::string err;
@@ -42,38 +60,101 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  g4x::MtpDrafter mtp;
+  if (!mtp_path.empty()) {
+    if (!mtp.load(mtp_path.c_str(), &err)) {
+      std::fprintf(stderr, "MTP load error: %s\n", err.c_str());
+      return 1;
+    }
+  }
+
   std::string full_prompt = raw_prompt
       ? prompt
-      : ("<bos><|turn>user\n" + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+      : (enable_thinking
+             ? ("<bos><|turn>user\n" + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n")
+             : ("<bos><|turn>user\n" + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"));
   std::vector<int32_t> ids = tok.encode(full_prompt, false);
-  std::printf("[g4x-cli] Prompt tokens: %zu | mode=%s\n", ids.size(), cfg.exact_f32 ? "EXACT-F32" : "FAST-A8");
+  const bool stochastic = (sp.temperature > 0.0f || sp.repeat_penalty > 1.0f);
+  const bool use_mtp = mtp.is_loaded() && !stochastic && !cfg.exact_f32;
+  std::printf("[g4x-cli] Prompt tokens: %zu | mode=%s%s\n",
+              ids.size(), cfg.exact_f32 ? "EXACT-F32" : "FAST-A8",
+              use_mtp ? " + MTP" : (stochastic ? " + SAMPLE" : ""));
 
   const auto tp0 = std::chrono::steady_clock::now();
   int32_t next_tok = 0;
   float max_logit = 0.0f;
-  for (size_t i = 0; i < ids.size(); ++i) {
-    const bool last = (i + 1 == ids.size());
-    if (!engine.step_token(ids[i], static_cast<int>(i), last, &next_tok, &max_logit, &err)) {
-      std::fprintf(stderr, "Prefill error: %s\n", err.c_str());
-      return 1;
-    }
+  if (!engine.prefill_tokens(ids.data(), static_cast<int>(ids.size()), 0, &next_tok, &max_logit, &err)) {
+    std::fprintf(stderr, "Prefill error: %s\n", err.c_str());
+    return 1;
   }
+  if (stochastic) next_tok = engine.sample_last_logits(sp, seed, ids);
   const double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
   std::printf("[g4x-cli] TTFT: %.1f ms (%.1f tok/s)\n---\n", pp_ms, ids.size() * 1000.0 / pp_ms);
 
   engine.reset_profile();
   const auto td0 = std::chrono::steady_clock::now();
   std::vector<int32_t> out_ids;
+  std::vector<int32_t> all_ids = ids;
   int pos = static_cast<int>(ids.size());
-  for (int g = 0; g < max_tokens; ++g) {
-    if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
-    out_ids.push_back(next_tok);
-    const std::string piece = tok.decode_token(next_tok);
+  int64_t total_drafted = 0, total_accepted = 0, total_steps = 0;
+
+  auto print_tok = [&](int32_t tid) {
+    out_ids.push_back(tid);
+    all_ids.push_back(tid);
+    const std::string piece = tok.decode_token(tid);
     std::fwrite(piece.data(), 1, piece.size(), stdout);
     std::fflush(stdout);
-    if (!engine.step_token(next_tok, pos++, true, &next_tok, &max_logit, &err)) {
-      std::fprintf(stderr, "\nDecode error: %s\n", err.c_str());
-      return 1;
+  };
+
+  if (!use_mtp) {
+    for (int g = 0; g < max_tokens; ++g) {
+      if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+      print_tok(next_tok);
+      if (!engine.step_token(next_tok, pos++, true, &next_tok, &max_logit, &err,
+                             stochastic ? &sp : nullptr, stochastic ? &seed : nullptr,
+                             stochastic ? &all_ids : nullptr)) {
+        std::fprintf(stderr, "\nDecode error: %s\n", err.c_str());
+        return 1;
+      }
+    }
+  } else {
+    int tap_row_idx = 0;
+    std::vector<int32_t> drafts, verify_in, verify_pred;
+    while (static_cast<int>(out_ids.size()) < max_tokens) {
+      if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+      print_tok(next_tok);
+      const int rem = max_tokens - static_cast<int>(out_ids.size());
+      if (rem <= 0) break;
+      const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
+      const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
+      const int n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, nullptr);
+      total_drafted += n_dft;
+
+      const int R = 1 + n_dft;
+      verify_in.resize(static_cast<size_t>(R));
+      verify_in[0] = next_tok;
+      for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+      verify_pred.resize(static_cast<size_t>(R));
+      if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
+        std::fprintf(stderr, "\nVerify error: %s\n", err.c_str());
+        return 1;
+      }
+      ++total_steps;
+
+      int acc = 0;
+      bool hit_eos = false;
+      while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
+        const int32_t tid = drafts[static_cast<size_t>(acc)];
+        if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+        print_tok(tid);
+        ++acc;
+        if (static_cast<int>(out_ids.size()) >= max_tokens) break;
+      }
+      total_accepted += acc;
+      if (hit_eos || static_cast<int>(out_ids.size()) >= max_tokens) break;
+      next_tok = verify_pred[static_cast<size_t>(acc)];
+      tap_row_idx = acc;
+      pos += (acc + 1);
     }
   }
   const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
@@ -81,18 +162,15 @@ int main(int argc, char** argv) {
 
   const auto& p = engine.stats().prof;
   const int64_t tot_exp = p.exp_hits + p.exp_misses;
-  std::printf("[g4x-cli] Generated %zu tokens in %.1f ms (%.2f tok/s) | VRAM expert hit=%.1f%% (%lld/%lld)\n",
+  std::printf("[g4x-cli] Generated %zu tokens in %.1f ms (%.2f tok/s) | VRAM expert hit=%.1f%% (%lld/%lld)",
               out_ids.size(), dec_ms, out_ids.size() * 1000.0 / dec_ms,
               tot_exp ? 100.0 * p.exp_hits / tot_exp : 0.0,
               static_cast<long long>(p.exp_hits), static_cast<long long>(tot_exp));
-
-  if (cfg.profile && p.tokens > 0) {
-    const double d = static_cast<double>(p.tokens);
-    std::printf(
-        "[PROF ms/tok] attn_proj=%.2f attn_kv=%.2f router=%.2f shared_mlp=%.2f "
-        "gpu_exp_tot=%.2f cpu_exp_wall=%.2f combine=%.2f lm_head=%.2f\n",
-        p.attn_proj_ms / d, p.attn_kv_ms / d, p.router_ms / d, p.shared_mlp_ms / d,
-        p.gpu_exp_ms / d, p.cpu_exp_wall_ms / d, p.combine_ms / d, p.lm_head_ms / d);
+  if (use_mtp) {
+    std::printf(" | MTP(acc=%.1f%% tok/st=%.2f)",
+                total_drafted ? 100.0 * total_accepted / total_drafted : 0.0,
+                total_steps ? static_cast<double>(out_ids.size()) / total_steps : 0.0);
   }
+  std::printf("\n");
   return 0;
 }
