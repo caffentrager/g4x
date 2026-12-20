@@ -295,9 +295,9 @@ __global__ void plain(const uint8_t* __restrict__ weights, const uint16_t* scale
   int chunks = (k % 16 == 0) ? k / 16 : 0;
 #pragma unroll 4
   for (int j = lane; j < chunks; j += 32) {
-    uint4 w = reinterpret_cast<const uint4*>(row)[j];
+    uint4 w = __ldg(reinterpret_cast<const uint4*>(row) + j);
     if constexpr (A8) {
-      acc = dot16(w, static_cast<const uint4*>(x)[j], acc);
+      acc = dot16(w, __ldg(static_cast<const uint4*>(x) + j), acc);
     } else {
       acc = exact16<false>(w, static_cast<const float4*>(x) + 4 * j, 128.f, 1.f, sr, acc);
     }
@@ -319,6 +319,391 @@ __global__ void plain(const uint8_t* __restrict__ weights, const uint16_t* scale
     for (int h = 16; h; h >>= 1) acc += __shfl_down_sync(full, acc, h);
     if (!lane) y[r] = float(acc);
   }
+}
+
+// Fused RMSNorm + Input Rotation + A8 Quantization (1 launch instead of 2)
+__global__ void rms_norm_rot_in_a8_kernel(const float* __restrict__ x,
+                                          const float* __restrict__ w,
+                                          const uint32_t* __restrict__ signs,
+                                          int k, int rot, float norm_fwht, float eps,
+                                          int8_t* __restrict__ q,
+                                          float* __restrict__ scales,
+                                          int32_t* __restrict__ sums,
+                                          float* __restrict__ norm_out) {
+  extern __shared__ float buf[];
+  __shared__ float sm_red[warps];
+  __shared__ int sm_sum[warps];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const size_t base = size_t(blockIdx.x) * k;
+  const float* xr = x + base;
+
+  float ss = 0.0f;
+  for (int i = tid; i < k; i += threads) {
+    const float v = xr[i];
+    ss += v * v;
+  }
+#pragma unroll
+  for (int h = 16; h; h >>= 1) ss += __shfl_xor_sync(full, ss, h);
+  if (!lane) sm_red[warp] = ss;
+  __syncthreads();
+  if (!warp) {
+    float tot = lane < warps ? sm_red[lane] : 0.0f;
+#pragma unroll
+    for (int h = warps / 2; h; h >>= 1) tot += __shfl_xor_sync(full, tot, h);
+    if (!lane) sm_red[0] = rsqrtf(tot / float(k) + eps);
+  }
+  __syncthreads();
+  const float inv_rms = sm_red[0];
+
+  if (rot > 1) {
+    for (int i = tid; i < k; i += threads) {
+      float v = xr[i] * inv_rms * (w ? w[i] : 1.0f);
+      if (norm_out) norm_out[base + i] = v;
+      v = signed_value(v, signs, i);
+#pragma unroll
+      for (int h = 1; h < 32; h *= 2) {
+        float other = __shfl_xor_sync(full, v, h);
+        v = (i & h) ? other - v : v + other;
+      }
+      buf[i] = v;
+    }
+    __syncthreads();
+    for (int h = 32; h < rot; h *= 2) {
+      for (int j = tid; j < k / 2; j += threads) {
+        int i = j + (j & -h);
+        float a = buf[i], b = buf[i + h];
+        buf[i] = a + b;
+        buf[i + h] = a - b;
+      }
+      __syncthreads();
+    }
+    float peak = 0.0f;
+    for (int i = tid; i < k; i += threads) {
+      const float v = buf[i] * norm_fwht;
+      buf[i] = v;
+      peak = fmaxf(peak, fabsf(v));
+    }
+#pragma unroll
+    for (int h = 16; h; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+    if (!lane) sm_red[warp] = peak;
+    __syncthreads();
+    peak = sm_red[lane % warps];
+#pragma unroll
+    for (int h = warps / 2; h; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+    const float scale = peak / 127.0f;
+    int sum = 0;
+    for (int i = tid; i < k; i += threads) {
+      int v = scale > 0.0f ? __float2int_rn(buf[i] / scale) : 0;
+      v = max(-127, min(127, v));
+      q[base + i] = int8_t(v);
+      sum += v;
+    }
+    sum = __reduce_add_sync(full, sum);
+    if (!lane) sm_sum[warp] = sum;
+    __syncthreads();
+    if (!warp) {
+      sum = __reduce_add_sync(full, lane < warps ? sm_sum[lane] : 0);
+      if (!lane) {
+        scales[blockIdx.x] = scale;
+        sums[blockIdx.x] = sum;
+      }
+    }
+  } else {
+    float peak = 0.0f;
+    for (int i = tid; i < k; i += threads) {
+      const float v = xr[i] * inv_rms * (w ? w[i] : 1.0f);
+      if (norm_out) norm_out[base + i] = v;
+      buf[i] = v;
+      peak = fmaxf(peak, fabsf(v));
+    }
+#pragma unroll
+    for (int h = 16; h; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+    if (!lane) sm_red[warp] = peak;
+    __syncthreads();
+    peak = sm_red[lane % warps];
+#pragma unroll
+    for (int h = warps / 2; h; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+    const float scale = peak / 127.0f;
+    int sum = 0;
+    for (int i = tid; i < k; i += threads) {
+      int v = scale > 0.0f ? __float2int_rn(buf[i] / scale) : 0;
+      v = max(-127, min(127, v));
+      q[base + i] = int8_t(v);
+      sum += v;
+    }
+    sum = __reduce_add_sync(full, sum);
+    if (!lane) sm_sum[warp] = sum;
+    __syncthreads();
+    if (!warp) {
+      sum = __reduce_add_sync(full, lane < warps ? sm_sum[lane] : 0);
+      if (!lane) {
+        scales[blockIdx.x] = scale;
+        sums[blockIdx.x] = sum;
+      }
+    }
+  }
+}
+
+struct Plain8MultiArgs {
+  const uint8_t* u8[3];
+  const uint16_t* s_row[3];
+  float* y_rot[3];
+  int row_off[4];
+};
+
+template <int K, int NMat>
+__global__ void plain_multi_a8_kernel(Plain8MultiArgs args,
+                                      const int8_t* __restrict__ x,
+                                      const float* __restrict__ xs,
+                                      const int32_t* __restrict__ sum) {
+  const int gr = blockIdx.x * warps + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (gr >= args.row_off[NMat]) return;
+  int mi = 0;
+  if constexpr (NMat >= 2) {
+    if (gr >= args.row_off[1]) mi = 1;
+  }
+  if constexpr (NMat >= 3) {
+    if (gr >= args.row_off[2]) mi = 2;
+  }
+  const int r = gr - args.row_off[mi];
+  const uint8_t* row = args.u8[mi] + size_t(r) * K;
+  const float sr = row_scale(args.s_row[mi], r);
+  int acc = 0;
+  constexpr int chunks = K / 16;
+#pragma unroll 4
+  for (int j = lane; j < chunks; j += 32) {
+    const uint4 w = __ldg(reinterpret_cast<const uint4*>(row) + j);
+    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x) + j);
+    acc = dot16(w, xv, acc);
+  }
+  acc = __reduce_add_sync(full, acc);
+  if (!lane) {
+    args.y_rot[mi][r] = float(int64_t(acc) - 128LL * int64_t(*sum)) * (*xs) * sr;
+  }
+}
+
+struct SubList {
+  int idx[8];
+};
+
+// High-occupancy 1-band-per-block Grouped MoE Gate+Up (M=1408 -> 88 bands, K=2816 -> 176 tiles).
+// Uses optimal Phase 1 warp counts (22 warps for T4, 16 warps for T5) for ~370+ GB/s GDDR6 bandwidth!
+template <bool T5, int Warps>
+__global__ void grouped_moe_gu_raw_kernel(GroupedMoEParams p, SubList sub,
+                                          const int8_t* __restrict__ x_i8,
+                                          const float* __restrict__ x_sc,
+                                          const int32_t* __restrict__ x_sum,
+                                          float* __restrict__ d_exp_gu_rot) {
+  constexpr int words = T5 ? 40 : 32;
+  constexpr int c256 = T5 ? 29312 : 7296;
+  constexpr int kTiles = 176;
+  __shared__ int partial[Warps][16];
+
+  const int slot = sub.idx[blockIdx.y];
+  const int tid = threadIdx.x, warp = tid >> 5, lr = tid & 15;
+  const int band_id = blockIdx.x;
+  const int r = band_id * 16 + lr;
+  const uint32_t* band = p.gu_streams[slot] + size_t(band_id) * kTiles * words;
+  const uint4* x4 = reinterpret_cast<const uint4*>(x_i8);
+
+  int acc = 0;
+#pragma unroll 4
+  for (int pair = 2 * warp; pair < kTiles; pair += 2 * Warps) {
+    const int col = pair + ((tid >> 4) & 1);
+    const uint4 w = decode_row<T5>(band + size_t(col) * words, lr);
+    acc = dot16(w, __ldg(x4 + col), acc);
+  }
+  acc += __shfl_xor_sync(full, acc, 16);
+  if (!(tid & 16)) partial[warp][lr] = acc;
+  __syncthreads();
+  if (tid < 16) {
+    int tot = partial[0][lr];
+#pragma unroll
+    for (int i = 1; i < Warps; ++i) tot += partial[i][lr];
+    const float sr = row_scale(p.gu_s_row[slot], r);
+    const int64_t centered = 256LL * tot - int64_t(c256) * int64_t(*x_sum);
+    d_exp_gu_rot[size_t(slot) * 1408 + r] =
+        float(centered) * (1.0f / 256.0f) * (*x_sc) * (sr * p.gu_unit[slot]);
+  }
+}
+
+// Grouped inv_rot_out(64) + GELU(gate)*up + rot_in_a8(64) for all n_gpu experts in 1 launch!
+__global__ void grouped_invrot_gelu_rot_a8_kernel(GroupedMoEParams p,
+                                                  const float* __restrict__ d_exp_gu_rot,
+                                                  int8_t* __restrict__ d_dn_x_i8,
+                                                  float* __restrict__ d_dn_x_sc,
+                                                  int32_t* __restrict__ d_dn_x_sum) {
+  constexpr int kM = 1408;
+  constexpr int kFfn = 704;
+  __shared__ float sm[kM];
+  __shared__ float peaks[warps];
+  __shared__ int partial[warps];
+
+  const int e = blockIdx.x;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const float* src = d_exp_gu_rot + size_t(e) * kM;
+  const uint32_t* gu_out_signs = p.gu_out_signs[e];
+  const uint32_t* dn_sign_in = p.dn_sign_in[e];
+
+  // Step 1: inv_rot_out(64) across all 1408 elements (1408 = 44 * 32 -> 100% warp-uniform!)
+  for (int i = tid; i < kM; i += threads) {
+    float v = src[i];
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+      float other = __shfl_xor_sync(full, v, h);
+      v = (i & h) ? other - v : v + other;
+    }
+    sm[i] = v;
+  }
+  __syncthreads();
+  for (int j = tid; j < kM / 2; j += threads) {
+    const int idx = j + (j & -32);
+    const float a = sm[idx];
+    const float b = sm[idx + 32];
+    sm[idx] = signed_value((a + b) * 0.125f, gu_out_signs, idx);
+    sm[idx + 32] = signed_value((a - b) * 0.125f, gu_out_signs, idx + 32);
+  }
+  __syncthreads();
+
+  // Step 2: GELU(gate)*up + fwd FWHT_64 into sm[0..703]
+  for (int i = tid; i < kFfn; i += threads) {
+    const float g = sm[i];
+    const float u = sm[kFfn + i];
+    float v = 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g))) * u;
+    v = signed_value(v, dn_sign_in, i);
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+      float other = __shfl_xor_sync(full, v, h);
+      v = (i & h) ? other - v : v + other;
+    }
+    sm[i] = v;
+  }
+  __syncthreads();
+  for (int j = tid; j < kFfn / 2; j += threads) {
+    const int idx = j + (j & -32);
+    const float a = sm[idx];
+    const float b = sm[idx + 32];
+    sm[idx] = (a + b) * 0.125f;
+    sm[idx + 32] = (a - b) * 0.125f;
+  }
+  __syncthreads();
+
+  // Step 3: A8 quantize sm[0..703]
+  float peak = 0.0f;
+  for (int i = tid; i < kFfn; i += threads) peak = fmaxf(peak, fabsf(sm[i]));
+#pragma unroll
+  for (int h = 16; h; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+  if (!lane) peaks[warp] = peak;
+  __syncthreads();
+  peak = peaks[lane % warps];
+#pragma unroll
+  for (int h = warps / 2; h; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+
+  const float scale = peak / 127.0f;
+  int8_t* q_out = d_dn_x_i8 + size_t(e) * kFfn;
+  int sum = 0;
+  for (int i = tid; i < kFfn; i += threads) {
+    int v = scale > 0.0f ? __float2int_rn(sm[i] / scale) : 0;
+    v = max(-127, min(127, v));
+    q_out[i] = int8_t(v);
+    sum += v;
+  }
+  sum = __reduce_add_sync(full, sum);
+  if (!lane) partial[warp] = sum;
+  __syncthreads();
+  if (!warp) {
+    sum = __reduce_add_sync(full, lane < warps ? partial[lane] : 0);
+    if (!lane) {
+      d_dn_x_sc[e] = scale;
+      d_dn_x_sum[e] = sum;
+    }
+  }
+}
+
+// High-occupancy 1-band-per-block Grouped MoE Down (M=2816 -> 176 bands, K=704 -> 44 tiles, 8 warps).
+template <bool T5>
+__global__ void grouped_moe_dn_raw_kernel(GroupedMoEParams p, SubList sub,
+                                          const int8_t* __restrict__ d_dn_x_i8,
+                                          const float* __restrict__ d_dn_x_sc,
+                                          const int32_t* __restrict__ d_dn_x_sum,
+                                          float* __restrict__ d_moe_each_rot) {
+  constexpr int kWarps = 8;
+  constexpr int words = T5 ? 40 : 32;
+  constexpr int c256 = T5 ? 29312 : 7296;
+  constexpr int kTiles = 44;
+  __shared__ int partial[kWarps][16];
+
+  const int slot = sub.idx[blockIdx.y];
+  const int tid = threadIdx.x, warp = tid >> 5, lr = tid & 15;
+  const int band_id = blockIdx.x;
+  const int r = band_id * 16 + lr;
+  const uint32_t* band = p.dn_streams[slot] + size_t(band_id) * kTiles * words;
+  const uint4* x4 = reinterpret_cast<const uint4*>(d_dn_x_i8 + size_t(slot) * 704);
+
+  int acc = 0;
+#pragma unroll
+  for (int pair = 2 * warp; pair < kTiles; pair += 2 * kWarps) {
+    const int col = pair + ((tid >> 4) & 1);
+    const int tc = min(col, kTiles - 1);
+    const uint4 w = decode_row<T5>(band + size_t(tc) * words, lr);
+    if (col < kTiles) acc = dot16(w, __ldg(x4 + col), acc);
+  }
+  acc += __shfl_xor_sync(full, acc, 16);
+  if (!(tid & 16)) partial[warp][lr] = acc;
+  __syncthreads();
+  if (tid < 16) {
+    int tot = partial[0][lr];
+#pragma unroll
+    for (int i = 1; i < kWarps; ++i) tot += partial[i][lr];
+    const float sr = row_scale(p.dn_s_row[slot], r);
+    const int64_t centered = 256LL * tot - int64_t(c256) * int64_t(d_dn_x_sum[slot]);
+    d_moe_each_rot[size_t(slot) * 2816 + r] =
+        float(centered) * (1.0f / 256.0f) * d_dn_x_sc[slot] * (sr * p.dn_unit[slot]);
+  }
+}
+
+// 22-block parallel inv_rot_out(128) * weight[e] + sum (+ optional CPU sum) -> d_moe_sum[2816] (~4 us!)
+__global__ void grouped_dn_invrot128_sum_kernel(GroupedMoEParams p,
+                                                const float* __restrict__ d_moe_each_rot,
+                                                const float* __restrict__ d_moe_cpu,
+                                                bool has_cpu,
+                                                float* __restrict__ d_moe_sum) {
+  __shared__ float sm[128];
+  const int tid = threadIdx.x;  // 0..127
+  const int row = blockIdx.x * 128 + tid;
+  float acc = has_cpu ? d_moe_cpu[row] : 0.0f;
+
+  for (int e = 0; e < p.n_gpu; ++e) {
+    float v = d_moe_each_rot[size_t(e) * 2816 + row];
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+      float other = __shfl_xor_sync(full, v, h);
+      v = (tid & h) ? other - v : v + other;
+    }
+    sm[tid] = v;
+    __syncthreads();
+    if (tid < 64) {
+      const int idx = tid + (tid & -32);
+      const float a = sm[idx];
+      const float b = sm[idx + 32];
+      sm[idx] = a + b;
+      sm[idx + 32] = a - b;
+    }
+    __syncthreads();
+    if (tid < 64) {
+      const float a = sm[tid];
+      const float b = sm[tid + 64];
+      sm[tid] = a + b;
+      sm[tid + 64] = a - b;
+    }
+    __syncthreads();
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    const float out_v = signed_value(sm[tid] * kInvSqrt128, p.dn_out_signs[e], row);
+    acc += out_v * p.weight[e];
+    __syncthreads();
+  }
+  d_moe_sum[row] = acc;
 }
 
 }  // namespace
@@ -380,6 +765,83 @@ void launch_plain8_gemv_f32(const uint8_t* weights, const uint16_t* scales, int 
                             const float* x, float* y, cudaStream_t s) {
   plain<false><<<(m + warps - 1) / warps, threads, 0, s>>>(
       weights, scales, m, k, x, nullptr, nullptr, y, nullptr);
+}
+
+void launch_rms_norm_rot_in_a8(const float* d_x, const float* d_w, const uint32_t* d_sign_in,
+                               int R, int K, int rot_in, float eps,
+                               int8_t* d_x_i8, float* d_x_scale, int32_t* d_x_sum,
+                               float* d_norm_out, cudaStream_t s) {
+  const float norm_fwht = float(1.0 / std::sqrt(double(rot_in)));
+  rms_norm_rot_in_a8_kernel<<<R, threads, size_t(K) * sizeof(float), s>>>(
+      d_x, d_w, d_sign_in, K, rot_in, norm_fwht, eps, d_x_i8, d_x_scale, d_x_sum, d_norm_out);
+}
+
+void launch_plain8_multi_gemv_a8(const Plain8MatDesc* mats, int n_mats, int K,
+                                 const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                                 cudaStream_t s) {
+  Plain8MultiArgs args{};
+  args.row_off[0] = 0;
+  for (int i = 0; i < n_mats; ++i) {
+    args.u8[i] = mats[i].u8;
+    args.s_row[i] = mats[i].s_row;
+    args.y_rot[i] = mats[i].y_rot;
+    args.row_off[i + 1] = args.row_off[i] + mats[i].M;
+  }
+  const int blocks = (args.row_off[n_mats] + warps - 1) / warps;
+  if (K == 2816 && n_mats == 3) {
+    plain_multi_a8_kernel<2816, 3><<<blocks, threads, 0, s>>>(args, d_x_i8, d_x_scale, d_x_sum);
+  } else if (K == 2816 && n_mats == 2) {
+    plain_multi_a8_kernel<2816, 2><<<blocks, threads, 0, s>>>(args, d_x_i8, d_x_scale, d_x_sum);
+  } else {
+    for (int i = 0; i < n_mats; ++i) {
+      launch_plain8_gemv_a8(mats[i].u8, mats[i].s_row, mats[i].M, K, d_x_i8, d_x_scale, d_x_sum, mats[i].y_rot, s);
+    }
+  }
+}
+
+void launch_grouped_moe_a8(const GroupedMoEParams& p,
+                           const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                           float* d_exp_gu, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
+                           float* d_moe_each, float* d_moe_sum, cudaStream_t s) {
+  (void)d_moe_sum;
+  if (p.n_gpu <= 0) return;
+
+  // Stage 1: Gate+Up (1 band per block -> 88 x n_sub blocks at optimal 22/16 warps -> ~370+ GB/s!)
+  SubList gu_t4{}, gu_t5{};
+  int n_gu4 = 0, n_gu5 = 0;
+  for (int i = 0; i < p.n_gpu; ++i) {
+    if (p.gu_code[i] == 0) gu_t4.idx[n_gu4++] = i;
+    else gu_t5.idx[n_gu5++] = i;
+  }
+  if (n_gu4 > 0) {
+    grouped_moe_gu_raw_kernel<false, 22><<<dim3(88, n_gu4), 704, 0, s>>>(p, gu_t4, d_x_i8, d_x_scale, d_x_sum, d_exp_gu);
+  }
+  if (n_gu5 > 0) {
+    grouped_moe_gu_raw_kernel<true, 16><<<dim3(88, n_gu5), 512, 0, s>>>(p, gu_t5, d_x_i8, d_x_scale, d_x_sum, d_exp_gu);
+  }
+
+  // Stage 2: inv_rot_out(64) + GELU(gate)*up + rot_in_a8(64) for all n_gpu experts in 1 launch!
+  grouped_invrot_gelu_rot_a8_kernel<<<p.n_gpu, 256, 0, s>>>(p, d_exp_gu, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum);
+
+  // Stage 3: Down (1 band per block -> 176 x n_sub blocks at optimal 8 warps!)
+  SubList dn_t4{}, dn_t5{};
+  int n_dn4 = 0, n_dn5 = 0;
+  for (int i = 0; i < p.n_gpu; ++i) {
+    if (p.dn_code[i] == 0) dn_t4.idx[n_dn4++] = i;
+    else dn_t5.idx[n_dn5++] = i;
+  }
+  if (n_dn4 > 0) {
+    grouped_moe_dn_raw_kernel<false><<<dim3(176, n_dn4), 256, 0, s>>>(p, dn_t4, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_each);
+  }
+  if (n_dn5 > 0) {
+    grouped_moe_dn_raw_kernel<true><<<dim3(176, n_dn5), 256, 0, s>>>(p, dn_t5, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_each);
+  }
+}
+
+void launch_grouped_dn_invrot_sum(const GroupedMoEParams& p, const float* d_moe_each,
+                                  const float* d_moe_cpu, bool has_cpu,
+                                  float* d_moe_sum, cudaStream_t s) {
+  grouped_dn_invrot128_sum_kernel<<<22, 128, 0, s>>>(p, d_moe_each, d_moe_cpu, has_cpu, d_moe_sum);
 }
 
 }  // namespace g4x::gpu

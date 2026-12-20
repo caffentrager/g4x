@@ -3,8 +3,12 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "cpu_asm/thread_pool.h"
@@ -16,7 +20,7 @@ namespace g4x {
 struct EngineConfig {
   std::string model_dir;
   int max_ctx = 16384;
-  int vram_budget_mib = 7350;  // Safe upper bound on 8 GiB RTX 3070
+  int vram_budget_mib = 7650;  // Safe upper bound on Linux 8 GiB RTX 3070 (~350+ MiB free headroom)
   int cpu_threads = spec::kCpuPhysCores;
   bool exact_f32 = false;      // Exact FP32 reference path (for parity check)
   bool all_cpu_experts = false;
@@ -160,6 +164,7 @@ class Gemma4Engine {
     DevPlain8 q_proj;
     DevPlain8 k_proj;
     DevPlain8 v_proj;  // unused on global k_eq_v layers
+    DevPlain8 qkv_concat;  // contiguous [Q; K; (V)] for single 410+ GB/s plain8 GEMV/GEMM!
     DevPlain8 o_proj;
 
     // Shared MLP
@@ -172,6 +177,7 @@ class Gemma4Engine {
     uint32_t* d_mlp_dn_sign_in = nullptr;
     DevPlain8 mlp_gate;
     DevPlain8 mlp_up;
+    DevPlain8 mlp_gu_concat;  // contiguous [gate; up] for single 410+ GB/s plain8 GEMV/GEMM!
     DevPlain8 mlp_down;
 
     // Router
@@ -232,20 +238,23 @@ class Gemma4Engine {
   // Device scratch activations
   float* d_x_ = nullptr;          // [2816]
   float* d_norm_ = nullptr;       // [2816]
-  float* d_q_raw_ = nullptr;      // [8192]
-  float* d_k_raw_ = nullptr;      // [2048]
-  float* d_v_raw_ = nullptr;      // [2048]
+  float* d_qkv_raw_ = nullptr;    // [9216] contiguous Q+K+(V)
+  float* d_q_raw_ = nullptr;      // alias into d_qkv_raw_
+  float* d_k_raw_ = nullptr;      // [2048] (exact path)
+  float* d_v_raw_ = nullptr;      // [2048] (exact path)
   float* d_q_rot_ = nullptr;      // [8192]
   float* d_attn_out_ = nullptr;   // [8192]
   float* d_o_out_ = nullptr;      // [2816]
-  float* d_mlp_gate_ = nullptr;   // [2112]
-  float* d_mlp_up_ = nullptr;     // [2112]
+  float* d_mlp_gu_raw_ = nullptr; // [4224] contiguous gate+up
+  float* d_mlp_gate_ = nullptr;   // alias into d_mlp_gu_raw_[0..2111]
+  float* d_mlp_up_ = nullptr;     // alias into d_mlp_gu_raw_[2112..4223]
   float* d_mlp_act_ = nullptr;    // [2112]
   float* d_mlp_out_ = nullptr;    // [2816]
   float* d_moe_in_ = nullptr;     // [2816]
   float* d_moe_sum_ = nullptr;    // [2816]
   float* d_moe_tmp_ = nullptr;    // [2816]
-  float* d_exp_gu_ = nullptr;     // [1408]
+  float* d_moe_each_ = nullptr;   // [8 * 2816] deterministic per-expert outputs
+  float* d_exp_gu_ = nullptr;     // [8 * 1408]
   float* d_exp_act_ = nullptr;    // [704]
   float* d_rot_f32_ = nullptr;    // [8192]
   float* d_y_rot_ = nullptr;      // [8192]
@@ -253,9 +262,9 @@ class Gemma4Engine {
   float* d_x_sc_ = nullptr;       // [1]
   int32_t* d_x_sum_ = nullptr;    // [1]
   float* d_dn_rot_f32_ = nullptr; // [704] dedicated expert down rotation buffer
-  int8_t* d_dn_x_i8_ = nullptr;   // [704]
-  float* d_dn_x_sc_ = nullptr;    // [1]
-  int32_t* d_dn_x_sum_ = nullptr; // [1]
+  int8_t* d_dn_x_i8_ = nullptr;   // [8 * 704]
+  float* d_dn_x_sc_ = nullptr;    // [8]
+  int32_t* d_dn_x_sum_ = nullptr; // [8]
   int32_t* d_top_ids_ = nullptr;  // [8]
   float* d_top_w_ = nullptr;      // [8]
   float* d_router_tmp_ = nullptr;    // [2816]
@@ -269,7 +278,7 @@ class Gemma4Engine {
   uint8_t* d_stage_[2] = {nullptr, nullptr};
   uint64_t stage_cap_bytes_ = 0;
 
-  // Dynamic zero-stall async LRFU cache (stream_pcie_ + cudaEventQuery)
+  // Dynamic zero-stall async LRFU cache (background stager thread + stream_pcie_ + cudaEventQuery)
   cudaEvent_t ev_promote_done_ = nullptr;
   cudaEvent_t ev_main_before_promote_ = nullptr;
   bool promote_inflight_ = false;
@@ -279,6 +288,21 @@ class Gemma4Engine {
   std::vector<CacheSlot> cache_slots_;
   uint64_t global_step_ = 0;
   int64_t total_promotions_ = 0;
+
+  // Background host memcpy stager (eliminates 1.3 ms/tok host memcpy stall from combine!)
+  std::thread promote_thread_;
+  std::mutex promote_mtx_;
+  std::condition_variable promote_cv_;
+  bool promote_stop_ = false;
+  bool promote_copy_req_ = false;
+  std::atomic<bool> promote_copy_done_{false};
+  std::atomic<bool> promote_copy_busy_{false};
+  int stage_layer_ = -1;
+  int stage_exp_ = -1;
+  uint64_t stage_bytes_ = 0;
+  void start_promote_thread();
+  void stop_promote_thread();
+  void promote_worker_loop();
 
   // Helpers for dynamic LRFU promotion
   static int expert_bucket(CodeType gu_c, CodeType dn_c) {

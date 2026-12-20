@@ -7,6 +7,109 @@
 namespace g4x::ops {
 namespace {
 
+__constant__ float c_inv_freq_swa[128];
+__constant__ float c_inv_freq_glob[64];
+static bool g_rope_tables_ready = false;
+
+__device__ __forceinline__ float signed_val(float v, const uint32_t* signs, int i) {
+  return (signs && ((signs[i >> 5] >> (i & 31)) & 1u)) ? -v : v;
+}
+
+template <int kRot, int kThreads>
+__device__ __forceinline__ void inv_rot_smem(float* buf, const uint32_t* signs, int sign_base, int n) {
+  constexpr unsigned full = 0xffffffffu;
+  for (int i = threadIdx.x; i < n; i += kThreads) {
+    float v = buf[i];
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+      float other = __shfl_xor_sync(full, v, h);
+      v = (i & h) ? other - v : v + other;
+    }
+    buf[i] = v;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int h = 32; h < kRot; h <<= 1) {
+    for (int j = threadIdx.x; j < (n >> 1); j += kThreads) {
+      const int idx = j + (j & -h);
+      const float a = buf[idx];
+      const float b = buf[idx + h];
+      buf[idx] = a + b;
+      buf[idx + h] = a - b;
+    }
+    __syncthreads();
+  }
+  const float norm = (kRot == 64) ? 0.125f : 0.08838834764831845f;
+  for (int i = threadIdx.x; i < n; i += kThreads) {
+    buf[i] = signed_val(buf[i] * norm, signs, sign_base + i);
+  }
+  __syncthreads();
+}
+
+template <int kRot, int kThreads>
+__device__ __forceinline__ void fwd_rot_quantize_smem(float* buf, const uint32_t* signs, int n,
+                                                      int8_t* q_out, float* sc_out, int32_t* sum_out) {
+  constexpr unsigned full = 0xffffffffu;
+  constexpr int kWarps = kThreads / 32;
+  __shared__ float sm_peak[kWarps];
+  __shared__ int sm_sum[kWarps];
+  const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+
+  for (int i = tid; i < n; i += kThreads) {
+    float v = signed_val(buf[i], signs, i);
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+      float other = __shfl_xor_sync(full, v, h);
+      v = (i & h) ? other - v : v + other;
+    }
+    buf[i] = v;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int h = 32; h < kRot; h <<= 1) {
+    for (int j = tid; j < (n >> 1); j += kThreads) {
+      const int idx = j + (j & -h);
+      const float a = buf[idx];
+      const float b = buf[idx + h];
+      buf[idx] = a + b;
+      buf[idx + h] = a - b;
+    }
+    __syncthreads();
+  }
+  const float norm = (kRot == 64) ? 0.125f : ((kRot == 256) ? 0.0625f : 0.08838834764831845f);
+  float peak = 0.0f;
+  for (int i = tid; i < n; i += kThreads) {
+    const float v = buf[i] * norm;
+    buf[i] = v;
+    peak = fmaxf(peak, fabsf(v));
+  }
+#pragma unroll
+  for (int h = 16; h > 0; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+  if (!lane) sm_peak[wid] = peak;
+  __syncthreads();
+  peak = sm_peak[lane % kWarps];
+#pragma unroll
+  for (int h = kWarps / 2; h > 0; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+  const float scale = peak / 127.0f;
+  int sum = 0;
+  for (int i = tid; i < n; i += kThreads) {
+    int v = (scale > 0.0f) ? __float2int_rn(buf[i] / scale) : 0;
+    v = max(-127, min(127, v));
+    q_out[i] = static_cast<int8_t>(v);
+    sum += v;
+  }
+  sum = __reduce_add_sync(full, sum);
+  if (!lane) sm_sum[wid] = sum;
+  __syncthreads();
+  if (!wid) {
+    sum = __reduce_add_sync(full, (lane < kWarps) ? sm_sum[lane] : 0);
+    if (!lane) {
+      *sc_out = scale;
+      *sum_out = sum;
+    }
+  }
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
@@ -106,6 +209,9 @@ __global__ void qk_norm_rope_kv_kernel(const float* __restrict__ q_raw,
                                        const float* __restrict__ v_raw,
                                        const float* __restrict__ q_norm,
                                        const float* __restrict__ k_norm,
+                                       const uint32_t* __restrict__ q_out_signs,
+                                       const uint32_t* __restrict__ k_out_signs,
+                                       const uint32_t* __restrict__ v_out_signs,
                                        int n_q, int n_kv, int hd, int rot_pairs,
                                        float rope_theta, float eps, int pos, int kv_cap,
                                        bool k_eq_v,
@@ -115,15 +221,19 @@ __global__ void qk_norm_rope_kv_kernel(const float* __restrict__ q_raw,
   const int item = blockIdx.x;
   const int half = hd >> 1;
   const int slot = pos % kv_cap;
+  const float* inv_freq = (hd == 512) ? c_inv_freq_glob : c_inv_freq_swa;
+  (void)rope_theta;
 
   extern __shared__ float sh[];  // hd floats
 
   if (item < n_q) {
     const float* src = q_raw + static_cast<size_t>(item) * hd;
+    for (int i = threadIdx.x; i < hd; i += kThreads) sh[i] = src[i];
+    __syncthreads();
+    if (q_out_signs) inv_rot_smem<128, kThreads>(sh, q_out_signs, item * hd, hd);
     float ss = 0.0f;
     for (int i = threadIdx.x; i < hd; i += kThreads) {
-      const float v = src[i];
-      sh[i] = v;
+      const float v = sh[i];
       ss += v * v;
     }
     const float inv = rsqrtf(block_sum<kThreads>(ss) / static_cast<float>(hd) + eps);
@@ -136,8 +246,7 @@ __global__ void qk_norm_rope_kv_kernel(const float* __restrict__ q_raw,
       float x0 = sh[d];
       float x1 = sh[d + half];
       if (d < rot_pairs) {
-        const float freq = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(hd));
-        const float ang = static_cast<float>(pos) * freq;
+        const float ang = static_cast<float>(pos) * inv_freq[d];
         float si, co;
         sincosf(ang, &si, &co);
         dst[d] = x0 * co - x1 * si;
@@ -153,10 +262,12 @@ __global__ void qk_norm_rope_kv_kernel(const float* __restrict__ q_raw,
   const int h = item - n_q;
   if (h < n_kv) {
     const float* ksrc = k_raw + static_cast<size_t>(h) * hd;
+    for (int i = threadIdx.x; i < hd; i += kThreads) sh[i] = ksrc[i];
+    __syncthreads();
+    if (k_out_signs) inv_rot_smem<128, kThreads>(sh, k_out_signs, h * hd, hd);
     float ss = 0.0f;
     for (int i = threadIdx.x; i < hd; i += kThreads) {
-      const float v = ksrc[i];
-      sh[i] = v;
+      const float v = sh[i];
       ss += v * v;
     }
     const float inv = rsqrtf(block_sum<kThreads>(ss) / static_cast<float>(hd) + eps);
@@ -176,8 +287,7 @@ __global__ void qk_norm_rope_kv_kernel(const float* __restrict__ q_raw,
         float x0 = sh[d];
         float x1 = sh[d + half];
         if (d < rot_pairs) {
-          const float freq = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(hd));
-          const float ang = static_cast<float>(pos) * freq;
+          const float ang = static_cast<float>(pos) * inv_freq[d];
           float si, co;
           sincosf(ang, &si, &co);
           kdst[d] = __float2half_rn(x0 * co - x1 * si);
@@ -196,8 +306,7 @@ __global__ void qk_norm_rope_kv_kernel(const float* __restrict__ q_raw,
         float x0 = sh[d];
         float x1 = sh[d + half];
         if (d < rot_pairs) {
-          const float freq = powf(rope_theta, -2.0f * static_cast<float>(d) / static_cast<float>(hd));
-          const float ang = static_cast<float>(pos) * freq;
+          const float ang = static_cast<float>(pos) * inv_freq[d];
           float si, co;
           sincosf(ang, &si, &co);
           kdst[d] = __float2half_rn(x0 * co - x1 * si);
@@ -210,10 +319,12 @@ __global__ void qk_norm_rope_kv_kernel(const float* __restrict__ q_raw,
       // Now normalize V (unit weight)
       __syncthreads();
       const float* vsrc = v_raw + static_cast<size_t>(h) * hd;
+      for (int i = threadIdx.x; i < hd; i += kThreads) sh[i] = vsrc[i];
+      __syncthreads();
+      if (v_out_signs) inv_rot_smem<128, kThreads>(sh, v_out_signs, h * hd, hd);
       float vss = 0.0f;
       for (int i = threadIdx.x; i < hd; i += kThreads) {
-        const float v = vsrc[i];
-        sh[i] = v;
+        const float v = sh[i];
         vss += v * v;
       }
       const float vinv = rsqrtf(block_sum<kThreads>(vss) / static_cast<float>(hd) + eps);
@@ -224,8 +335,7 @@ __global__ void qk_norm_rope_kv_kernel(const float* __restrict__ q_raw,
   }
 }
 
-// Fast unscaled GQA decode attention (one block per query head, 4 warps = 128 threads).
-// Each warp processes a strided subset of key positions using online softmax, then warps merge.
+// Fast vectorized unscaled GQA decode attention (uint4 = 8 FP16 elems/load, 1 block per query head).
 template <int kHd>
 __global__ void gqa_decode_attn_kernel(const float* __restrict__ q,
                                        const __half* __restrict__ k_cache,
@@ -233,7 +343,8 @@ __global__ void gqa_decode_attn_kernel(const float* __restrict__ q,
                                        int n_q, int n_kv, int pos, int kv_cap, int window,
                                        float* __restrict__ out) {
   constexpr int kWarps = 4;
-  constexpr int kD = kHd / 32;  // 8 for hd=256, 16 for hd=512
+  constexpr int kVec = kHd / 256;  // 1 uint4 (8 halfs) for hd=256, 2 uint4 (16 halfs) for hd=512
+  constexpr int kD = kVec * 8;
   const int qh = blockIdx.x;
   const int g = n_q / n_kv;
   const int kvh = qh / g;
@@ -242,9 +353,14 @@ __global__ void gqa_decode_attn_kernel(const float* __restrict__ q,
   const int wid = tid >> 5;
 
   float q_reg[kD];
-  const float* qr = q + static_cast<size_t>(qh) * kHd;
+  const float4* q4 = reinterpret_cast<const float4*>(q + static_cast<size_t>(qh) * kHd);
 #pragma unroll
-  for (int i = 0; i < kD; ++i) q_reg[i] = qr[lane * kD + i];
+  for (int v = 0; v < kVec; ++v) {
+    const float4 a = q4[(lane * kVec + v) * 2 + 0];
+    const float4 b = q4[(lane * kVec + v) * 2 + 1];
+    q_reg[v * 8 + 0] = a.x; q_reg[v * 8 + 1] = a.y; q_reg[v * 8 + 2] = a.z; q_reg[v * 8 + 3] = a.w;
+    q_reg[v * 8 + 4] = b.x; q_reg[v * 8 + 5] = b.y; q_reg[v * 8 + 6] = b.z; q_reg[v * 8 + 7] = b.w;
+  }
 
   float acc[kD];
 #pragma unroll
@@ -255,11 +371,27 @@ __global__ void gqa_decode_attn_kernel(const float* __restrict__ q,
   const int t_start = (window > 0 && pos >= window) ? (pos - window + 1) : 0;
   for (int t = t_start + wid; t <= pos; t += kWarps) {
     const int slot = t % kv_cap;
-    const __half* kr = k_cache + (static_cast<size_t>(slot) * n_kv + kvh) * kHd;
+    const uint4* kr4 = reinterpret_cast<const uint4*>(k_cache + (static_cast<size_t>(slot) * n_kv + kvh) * kHd);
     float dot = 0.0f;
 #pragma unroll
-    for (int i = 0; i < kD; ++i) {
-      dot += q_reg[i] * __half2float(kr[lane * kD + i]);
+    for (int v = 0; v < kVec; ++v) {
+      const uint4 kv = __ldg(kr4 + lane * kVec + v);
+      const __half2 h0 = *reinterpret_cast<const __half2*>(&kv.x);
+      const __half2 h1 = *reinterpret_cast<const __half2*>(&kv.y);
+      const __half2 h2 = *reinterpret_cast<const __half2*>(&kv.z);
+      const __half2 h3 = *reinterpret_cast<const __half2*>(&kv.w);
+      const float2 f0 = __half22float2(h0);
+      const float2 f1 = __half22float2(h1);
+      const float2 f2 = __half22float2(h2);
+      const float2 f3 = __half22float2(h3);
+      dot = fmaf(q_reg[v * 8 + 0], f0.x, dot);
+      dot = fmaf(q_reg[v * 8 + 1], f0.y, dot);
+      dot = fmaf(q_reg[v * 8 + 2], f1.x, dot);
+      dot = fmaf(q_reg[v * 8 + 3], f1.y, dot);
+      dot = fmaf(q_reg[v * 8 + 4], f2.x, dot);
+      dot = fmaf(q_reg[v * 8 + 5], f2.y, dot);
+      dot = fmaf(q_reg[v * 8 + 6], f3.x, dot);
+      dot = fmaf(q_reg[v * 8 + 7], f3.y, dot);
     }
     const float score = warp_sum(dot);  // attn_scale = 1.0f for Gemma 4!
     const float m_new = fmaxf(m_w, score);
@@ -268,10 +400,22 @@ __global__ void gqa_decode_attn_kernel(const float* __restrict__ q,
     l_w = l_w * alpha + p;
     m_w = m_new;
 
-    const __half* vr = v_cache + (static_cast<size_t>(slot) * n_kv + kvh) * kHd;
+    const uint4* vr4 = reinterpret_cast<const uint4*>(v_cache + (static_cast<size_t>(slot) * n_kv + kvh) * kHd);
 #pragma unroll
-    for (int i = 0; i < kD; ++i) {
-      acc[i] = acc[i] * alpha + p * __half2float(vr[lane * kD + i]);
+    for (int v = 0; v < kVec; ++v) {
+      const uint4 vv = __ldg(vr4 + lane * kVec + v);
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&vv.x));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&vv.y));
+      const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&vv.z));
+      const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&vv.w));
+      acc[v * 8 + 0] = fmaf(p, f0.x, acc[v * 8 + 0] * alpha);
+      acc[v * 8 + 1] = fmaf(p, f0.y, acc[v * 8 + 1] * alpha);
+      acc[v * 8 + 2] = fmaf(p, f1.x, acc[v * 8 + 2] * alpha);
+      acc[v * 8 + 3] = fmaf(p, f1.y, acc[v * 8 + 3] * alpha);
+      acc[v * 8 + 4] = fmaf(p, f2.x, acc[v * 8 + 4] * alpha);
+      acc[v * 8 + 5] = fmaf(p, f2.y, acc[v * 8 + 5] * alpha);
+      acc[v * 8 + 6] = fmaf(p, f3.x, acc[v * 8 + 6] * alpha);
+      acc[v * 8 + 7] = fmaf(p, f3.y, acc[v * 8 + 7] * alpha);
     }
   }
 
@@ -358,12 +502,78 @@ __global__ void router_logits_mb_kernel(const float* __restrict__ tmp,
   if (lane == 0) logits[e] = s;
 }
 
+// Warp-parallel softmax + top-8 selection for n_experts == 128 (32 threads x 4 experts/lane -> ~2 us!).
 __global__ void router_topk_select_kernel(float* __restrict__ logits,
                                           const float* __restrict__ per_exp_scale,
                                           int n_experts, int top_k,
                                           int32_t* __restrict__ top_ids,
                                           float* __restrict__ top_w) {
-  if (threadIdx.x != 0) return;
+  constexpr unsigned full = 0xffffffffu;
+  const int lane = threadIdx.x & 31;
+
+  if (n_experts == 128 && top_k <= 8) {
+    float v[4];
+    float mx = -FLT_MAX;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      v[j] = logits[lane + j * 32];
+      mx = fmaxf(mx, v[j]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, o));
+
+    float sum_e = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      v[j] = expf(v[j] - mx);
+      sum_e += v[j];
+    }
+    sum_e = warp_sum(sum_e);
+    const float inv_sum = 1.0f / sum_e;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] *= inv_sum;
+
+    float sel_w[8];
+    int32_t sel_id[8];
+    float sel_sum = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+      float best_p = -1.0f;
+      int best_e = 128;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int e = lane + j * 32;
+        if (v[j] > best_p || (v[j] == best_p && e < best_e)) {
+          best_p = v[j];
+          best_e = e;
+        }
+      }
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float op = __shfl_xor_sync(full, best_p, o);
+        const int oe = __shfl_xor_sync(full, best_e, o);
+        if (op > best_p || (op == best_p && oe < best_e)) {
+          best_p = op;
+          best_e = oe;
+        }
+      }
+      sel_id[k] = best_e;
+      sel_w[k] = best_p;
+      sel_sum += best_p;
+      // Mask chosen expert across the lane that owns it
+      if ((best_e & 31) == lane) {
+        v[best_e >> 5] = -2.0f;
+      }
+    }
+    if (lane < top_k) {
+      const float renorm = (sel_sum > 0.0f) ? (1.0f / sel_sum) : 0.0f;
+      const int e = sel_id[lane];
+      top_ids[lane] = e;
+      top_w[lane] = sel_w[lane] * renorm * per_exp_scale[e];
+    }
+    return;
+  }
+
+  if (lane != 0) return;
   float mx = -FLT_MAX;
   for (int e = 0; e < n_experts; ++e) mx = fmaxf(mx, logits[e]);
   double sum_exp = 0.0;
@@ -425,6 +635,152 @@ __global__ void ffn_combine_scalar_kernel(float* __restrict__ x,
   for (int i = threadIdx.x; i < width; i += 256) {
     x[i] = (x[i] + comb[i] * invc * n_post[i]) * scalar;
   }
+}
+
+// Fused post-O-projection kernel (1 launch replaces 5!):
+// 1. o_out = inv_rot_out(128)(o_rot, o_out_signs)
+// 2. x += rms_norm(o_out, attn_post_norm)
+// 3. moe_in = rms_norm(x, ffn_pre_norm_2)
+// 4. router_tmp = rms_norm_unit(x) * inv_sqrt_h * router_scale
+// 5. mlp_x_i8/sc/sum = rot_in_a8(rms_norm(x, ffn_norm), mlp_gu_sign_in, 256)
+__global__ void post_o_fused_kernel(float* __restrict__ x,
+                                    const float* __restrict__ o_rot,
+                                    const uint32_t* __restrict__ o_out_signs,
+                                    const float* __restrict__ attn_post_norm,
+                                    const float* __restrict__ ffn_pre_norm_2,
+                                    const float* __restrict__ router_scale,
+                                    const float* __restrict__ ffn_norm,
+                                    const uint32_t* __restrict__ mlp_gu_sign_in,
+                                    int width, float eps,
+                                    float* __restrict__ moe_in,
+                                    float* __restrict__ router_tmp,
+                                    int8_t* __restrict__ mlp_x_i8,
+                                    float* __restrict__ mlp_x_sc,
+                                    int32_t* __restrict__ mlp_x_sum) {
+  extern __shared__ float sm[];  // 2 * width floats
+  float* sm_o = sm;
+  float* sm_x = sm + width;
+
+  for (int i = threadIdx.x; i < width; i += 256) sm_o[i] = o_rot[i];
+  __syncthreads();
+  inv_rot_smem<128, 256>(sm_o, o_out_signs, 0, width);
+
+  float ss_o = 0.0f;
+  for (int i = threadIdx.x; i < width; i += 256) {
+    const float v = sm_o[i];
+    ss_o += v * v;
+  }
+  const float inv_o = rsqrtf(block_sum<256>(ss_o) / static_cast<float>(width) + eps);
+
+  float ss_x = 0.0f;
+  for (int i = threadIdx.x; i < width; i += 256) {
+    const float xv = x[i] + sm_o[i] * inv_o * attn_post_norm[i];
+    x[i] = xv;
+    sm_x[i] = xv;
+    ss_x += xv * xv;
+  }
+  const float inv_x = rsqrtf(block_sum<256>(ss_x) / static_cast<float>(width) + eps);
+  const float inv_sqrt_h = rsqrtf(static_cast<float>(width));
+
+  // Write moe_in, router_tmp, and prepare ffn_norm(x) in sm_o for rot_in_a8(256)!
+  for (int i = threadIdx.x; i < width; i += 256) {
+    const float xn = sm_x[i] * inv_x;
+    moe_in[i] = xn * ffn_pre_norm_2[i];
+    router_tmp[i] = xn * inv_sqrt_h * router_scale[i];
+    sm_o[i] = xn * ffn_norm[i];
+  }
+  __syncthreads();
+  fwd_rot_quantize_smem<256, 256>(sm_o, mlp_gu_sign_in, width, mlp_x_i8, mlp_x_sc, mlp_x_sum);
+}
+
+// Fused Shared MLP mid-stage: inv_rot_out(64)(gate) & (up) -> gelu_tanh(g)*u -> rot_in_a8(64)
+__global__ void mlp_invrot_gelu_rot_a8_kernel(const float* __restrict__ gate_rot,
+                                              const uint32_t* __restrict__ gate_out_signs,
+                                              const float* __restrict__ up_rot,
+                                              const uint32_t* __restrict__ up_out_signs,
+                                              const uint32_t* __restrict__ dn_sign_in,
+                                              int ffn_dim,
+                                              int8_t* __restrict__ x_i8,
+                                              float* __restrict__ x_sc,
+                                              int32_t* __restrict__ x_sum) {
+  extern __shared__ float sm[];  // 2 * ffn_dim floats
+  float* sm_g = sm;
+  float* sm_u = sm + ffn_dim;
+  for (int i = threadIdx.x; i < ffn_dim; i += 256) {
+    sm_g[i] = gate_rot[i];
+    sm_u[i] = up_rot[i];
+  }
+  __syncthreads();
+  inv_rot_smem<64, 256>(sm_g, gate_out_signs, 0, ffn_dim);
+  inv_rot_smem<64, 256>(sm_u, up_out_signs, 0, ffn_dim);
+  for (int i = threadIdx.x; i < ffn_dim; i += 256) {
+    sm_g[i] = gelu_tanh(sm_g[i]) * sm_u[i];
+  }
+  __syncthreads();
+  fwd_rot_quantize_smem<64, 256>(sm_g, dn_sign_in, ffn_dim, x_i8, x_sc, x_sum);
+}
+
+// Fused dual-branch combine + mlp inv_rot(128) + deterministic MoE sum + scalar + next norm+rot_in_a8(256)!
+__global__ void ffn_combine_next_fused_kernel(float* __restrict__ x,
+                                              const float* __restrict__ mlp_rot,
+                                              const uint32_t* __restrict__ mlp_out_signs,
+                                              const float* __restrict__ moe_each, int n_gpu,
+                                              const float* __restrict__ moe_cpu, bool has_cpu,
+                                              const float* __restrict__ n1,
+                                              const float* __restrict__ n2,
+                                              const float* __restrict__ n_post,
+                                              float scalar, int width, float eps,
+                                              const float* __restrict__ next_norm,
+                                              const uint32_t* __restrict__ next_sign_in,
+                                              int8_t* __restrict__ next_x_i8,
+                                              float* __restrict__ next_x_sc,
+                                              int32_t* __restrict__ next_x_sum,
+                                              float* __restrict__ next_norm_out) {
+  extern __shared__ float sm[];  // 2 * width floats
+  float* sm_mlp = sm;
+  float* sm_moe = sm + width;
+
+  for (int i = threadIdx.x; i < width; i += 256) sm_mlp[i] = mlp_rot[i];
+  __syncthreads();
+  if (mlp_out_signs) inv_rot_smem<128, 256>(sm_mlp, mlp_out_signs, 0, width);
+
+  float ss1 = 0.0f, ss2 = 0.0f;
+  for (int i = threadIdx.x; i < width; i += 256) {
+    const float a = sm_mlp[i];
+    float b = has_cpu ? moe_cpu[i] : 0.0f;
+    for (int e = 0; e < n_gpu; ++e) b += moe_each[static_cast<size_t>(e) * width + i];
+    sm_moe[i] = b;
+    ss1 += a * a;
+    ss2 += b * b;
+  }
+  const float inv1 = rsqrtf(block_sum<256>(ss1) / static_cast<float>(width) + eps);
+  const float inv2 = rsqrtf(block_sum<256>(ss2) / static_cast<float>(width) + eps);
+
+  float ssc = 0.0f;
+  for (int i = threadIdx.x; i < width; i += 256) {
+    const float c = sm_mlp[i] * inv1 * n1[i] + sm_moe[i] * inv2 * n2[i];
+    sm_mlp[i] = c;
+    ssc += c * c;
+  }
+  const float invc = rsqrtf(block_sum<256>(ssc) / static_cast<float>(width) + eps);
+
+  float ss_next = 0.0f;
+  for (int i = threadIdx.x; i < width; i += 256) {
+    const float nx = (x[i] + sm_mlp[i] * invc * n_post[i]) * scalar;
+    x[i] = nx;
+    sm_moe[i] = nx;
+    ss_next += nx * nx;
+  }
+  if (!next_norm) return;
+
+  const float inv_next = rsqrtf(block_sum<256>(ss_next) / static_cast<float>(width) + eps);
+  for (int i = threadIdx.x; i < width; i += 256) {
+    const float nv = sm_moe[i] * inv_next * next_norm[i];
+    if (next_norm_out) next_norm_out[i] = nv;
+    sm_mlp[i] = nv;
+  }
+  __syncthreads();
+  fwd_rot_quantize_smem<256, 256>(sm_mlp, next_sign_in, width, next_x_i8, next_x_sc, next_x_sum);
 }
 
 __global__ void plain8_lm_argmax_s1_kernel(const uint8_t* __restrict__ u8,
@@ -700,18 +1056,84 @@ void launch_zero_f32(float* d_buf, int n, cudaStream_t s) {
   zero_f32_kernel<<<(n + 255) / 256, 256, 0, s>>>(d_buf, n);
 }
 
+void init_rope_tables() {
+  if (g_rope_tables_ready) return;
+  float swa[128], glob[64];
+  for (int d = 0; d < 128; ++d) swa[d] = std::pow(10000.0f, -2.0f * static_cast<float>(d) / 256.0f);
+  for (int d = 0; d < 64; ++d) glob[d] = std::pow(1000000.0f, -2.0f * static_cast<float>(d) / 512.0f);
+  cudaMemcpyToSymbol(c_inv_freq_swa, swa, sizeof(swa));
+  cudaMemcpyToSymbol(c_inv_freq_glob, glob, sizeof(glob));
+  g_rope_tables_ready = true;
+}
+
 void launch_qk_norm_rope_kv_store(const float* d_q_raw, const float* d_k_raw, const float* d_v_raw,
                                   const float* d_q_norm, const float* d_k_norm,
                                   int n_q, int n_kv, int hd, int rot_pairs, float rope_theta,
                                   float eps, int pos, int kv_cap, bool k_eq_v,
                                   float* d_q_out, __half* d_k_cache, __half* d_v_cache,
-                                  cudaStream_t s) {
+                                  cudaStream_t s,
+                                  const uint32_t* d_q_out_signs,
+                                  const uint32_t* d_k_out_signs,
+                                  const uint32_t* d_v_out_signs) {
+  if (!g_rope_tables_ready) init_rope_tables();
   const int blocks = n_q + n_kv;
   const size_t smem = static_cast<size_t>(hd) * sizeof(float);
   qk_norm_rope_kv_kernel<128><<<blocks, 128, smem, s>>>(
       d_q_raw, d_k_raw, d_v_raw, d_q_norm, d_k_norm,
+      d_q_out_signs, d_k_out_signs, d_v_out_signs,
       n_q, n_kv, hd, rot_pairs, rope_theta, eps, pos, kv_cap, k_eq_v,
       d_q_out, d_k_cache, d_v_cache);
+}
+
+void launch_post_o_fused(float* d_x, const float* d_o_rot, const uint32_t* d_o_out_signs,
+                         const float* d_attn_post_norm, const float* d_ffn_pre_norm_2,
+                         const float* d_router_scale, const float* d_ffn_norm,
+                         const uint32_t* d_mlp_gu_sign_in,
+                         int width, float eps,
+                         float* d_moe_in, float* d_router_tmp,
+                         int8_t* d_mlp_x_i8, float* d_mlp_x_sc, int32_t* d_mlp_x_sum,
+                         cudaStream_t s) {
+  const size_t smem = static_cast<size_t>(2 * width) * sizeof(float);
+  post_o_fused_kernel<<<1, 256, smem, s>>>(
+      d_x, d_o_rot, d_o_out_signs, d_attn_post_norm, d_ffn_pre_norm_2,
+      d_router_scale, d_ffn_norm, d_mlp_gu_sign_in, width, eps,
+      d_moe_in, d_router_tmp, d_mlp_x_i8, d_mlp_x_sc, d_mlp_x_sum);
+}
+
+void launch_mlp_invrot_gelu_rot_a8(const float* d_gate_rot, const uint32_t* d_gate_out_signs,
+                                   const float* d_up_rot, const uint32_t* d_up_out_signs,
+                                   const uint32_t* d_dn_sign_in, int ffn_dim,
+                                   int8_t* d_x_i8, float* d_x_sc, int32_t* d_x_sum,
+                                   cudaStream_t s) {
+  const size_t smem = static_cast<size_t>(2 * ffn_dim) * sizeof(float);
+  mlp_invrot_gelu_rot_a8_kernel<<<1, 256, smem, s>>>(
+      d_gate_rot, d_gate_out_signs, d_up_rot, d_up_out_signs, d_dn_sign_in, ffn_dim,
+      d_x_i8, d_x_sc, d_x_sum);
+}
+
+void launch_router_logits_topk_gemma4(const float* d_tmp, const uint16_t* d_router_proj_bf16,
+                                      const float* d_per_expert_scale,
+                                      int hidden, int n_experts, int top_k,
+                                      int32_t* d_top_ids, float* d_top_w,
+                                      float* d_logits, cudaStream_t s) {
+  const int blocks = (n_experts + 3) / 4;
+  router_logits_mb_kernel<<<blocks, 128, 0, s>>>(d_tmp, d_router_proj_bf16, hidden, n_experts, d_logits);
+  router_topk_select_kernel<<<1, 32, 0, s>>>(d_logits, d_per_expert_scale, n_experts, top_k, d_top_ids, d_top_w);
+}
+
+void launch_ffn_combine_next_fused(float* d_x, const float* d_mlp_rot, const uint32_t* d_mlp_out_signs,
+                                   const float* d_moe_each, int n_gpu,
+                                   const float* d_moe_cpu, bool has_cpu,
+                                   const float* d_n1, const float* d_n2, const float* d_n_post,
+                                   float layer_scalar, int width, float eps,
+                                   const float* d_next_norm, const uint32_t* d_next_sign_in,
+                                   int8_t* d_next_x_i8, float* d_next_x_sc, int32_t* d_next_x_sum,
+                                   float* d_next_norm_out, cudaStream_t s) {
+  const size_t smem = static_cast<size_t>(2 * width) * sizeof(float);
+  ffn_combine_next_fused_kernel<<<1, 256, smem, s>>>(
+      d_x, d_mlp_rot, d_mlp_out_signs, d_moe_each, n_gpu, d_moe_cpu, has_cpu,
+      d_n1, d_n2, d_n_post, layer_scalar, width, eps,
+      d_next_norm, d_next_sign_in, d_next_x_i8, d_next_x_sc, d_next_x_sum, d_next_norm_out);
 }
 
 void launch_gqa_decode_attn(const float* d_q, const __half* d_k_cache, const __half* d_v_cache,

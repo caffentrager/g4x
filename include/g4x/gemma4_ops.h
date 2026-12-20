@@ -22,20 +22,67 @@ void launch_gelu_mul(const float* d_gate, const float* d_up, int n, float* d_out
 // Vector add: dst[i] += src[i]
 void launch_vec_add(float* d_dst, const float* d_src, int n, cudaStream_t s);
 
+// Initialize precomputed RoPE inverse-frequency tables in GPU __constant__ memory (call once at load).
+void init_rope_tables();
+
 // Prepare Q, K, V for a single decode step at `pos`:
-// - Q: [n_q, hd] -> RMSNorm(q_norm) -> RoPE(pos) in-place into d_q_out [n_q, hd]
+// - If q/k/v_out_signs != nullptr, applies fused inv_rot_out(128) in SMEM before RMSNorm + RoPE!
+// - Q: [n_q, hd] -> (opt inv_rot_out(128)) -> RMSNorm(q_norm) -> RoPE(pos) into d_q_out [n_q, hd]
 // - If k_eq_v == false (SWA layer):
-//     K: [n_kv, hd] -> RMSNorm(k_norm) -> RoPE(pos) -> store FP16 to d_k_cache[slot, n_kv, hd]
-//     V: [n_kv, hd] -> RMSNorm(unit) -> store FP16 to d_v_cache[slot, n_kv, hd]
+//     K: [n_kv, hd] -> (opt inv_rot_out(128)) -> RMSNorm(k_norm) -> RoPE(pos) -> store FP16 d_k_cache
+//     V: [n_kv, hd] -> (opt inv_rot_out(128)) -> RMSNorm(unit) -> store FP16 d_v_cache
 // - If k_eq_v == true (Global layer):
-//     d_v_raw is ignored; V = RMSNorm(unit)(K_raw) -> store FP16 to d_v_cache[slot, n_kv, hd]
-//     K = RoPE(V * k_norm, pos) -> store FP16 to d_k_cache[slot, n_kv, hd]
+//     d_v_raw is ignored; V = RMSNorm(unit)(K_raw) -> store FP16 d_v_cache
+//     K = RoPE(V * k_norm, pos) -> store FP16 d_k_cache
 void launch_qk_norm_rope_kv_store(const float* d_q_raw, const float* d_k_raw, const float* d_v_raw,
                                   const float* d_q_norm, const float* d_k_norm,
                                   int n_q, int n_kv, int hd, int rot_pairs, float rope_theta,
                                   float eps, int pos, int kv_cap, bool k_eq_v,
                                   float* d_q_out, __half* d_k_cache, __half* d_v_cache,
-                                  cudaStream_t s);
+                                  cudaStream_t s,
+                                  const uint32_t* d_q_out_signs = nullptr,
+                                  const uint32_t* d_k_out_signs = nullptr,
+                                  const uint32_t* d_v_out_signs = nullptr);
+
+// Fused post-O-projection kernel (1 launch replaces 5!):
+// 1. o_out = inv_rot_out(128)(d_o_rot, d_o_out_signs)
+// 2. d_x += rms_norm(o_out, d_attn_post_norm)
+// 3. d_moe_in = rms_norm(d_x, d_ffn_pre_norm_2)
+// 4. d_router_tmp = rms_norm_unit(d_x) * (1/sqrt(width)) * d_router_scale
+// 5. d_mlp_x_i8/sc/sum = rot_in_a8(rms_norm(d_x, d_ffn_norm), d_mlp_gu_sign_in, 256)
+void launch_post_o_fused(float* d_x, const float* d_o_rot, const uint32_t* d_o_out_signs,
+                         const float* d_attn_post_norm, const float* d_ffn_pre_norm_2,
+                         const float* d_router_scale, const float* d_ffn_norm,
+                         const uint32_t* d_mlp_gu_sign_in,
+                         int width, float eps,
+                         float* d_moe_in, float* d_router_tmp,
+                         int8_t* d_mlp_x_i8, float* d_mlp_x_sc, int32_t* d_mlp_x_sum,
+                         cudaStream_t s);
+
+// Fused Shared MLP mid-stage (1 launch replaces 4!):
+// inv_rot_out(64)(gate), inv_rot_out(64)(up) -> gelu_tanh(g)*u -> rot_in_a8(64)(dn_sign_in)
+void launch_mlp_invrot_gelu_rot_a8(const float* d_gate_rot, const uint32_t* d_gate_out_signs,
+                                   const float* d_up_rot, const uint32_t* d_up_out_signs,
+                                   const uint32_t* d_dn_sign_in, int ffn_dim,
+                                   int8_t* d_x_i8, float* d_x_sc, int32_t* d_x_sum,
+                                   cudaStream_t s);
+
+// Router logits + top-8 select when d_router_tmp is already computed by launch_post_o_fused
+void launch_router_logits_topk_gemma4(const float* d_tmp, const uint16_t* d_router_proj_bf16,
+                                      const float* d_per_expert_scale,
+                                      int hidden, int n_experts, int top_k,
+                                      int32_t* d_top_ids, float* d_top_w,
+                                      float* d_logits, cudaStream_t s);
+
+// Fused dual-branch combine + mlp inv_rot(128) + deterministic MoE sum + layer_scalar + next layer norm/rot!
+void launch_ffn_combine_next_fused(float* d_x, const float* d_mlp_rot, const uint32_t* d_mlp_out_signs,
+                                   const float* d_moe_each, int n_gpu,
+                                   const float* d_moe_cpu, bool has_cpu,
+                                   const float* d_n1, const float* d_n2, const float* d_n_post,
+                                   float layer_scalar, int width, float eps,
+                                   const float* d_next_norm, const uint32_t* d_next_sign_in,
+                                   int8_t* d_next_x_i8, float* d_next_x_sc, int32_t* d_next_x_sum,
+                                   float* d_next_norm_out, cudaStream_t s);
 
 // Unscaled GQA decode attention (Gemma 4 attn_scale = 1.0f!).
 // Attends over ring positions [max(0, pos - window + 1) .. pos] (if window > 0) or [0 .. pos] (if window == 0).

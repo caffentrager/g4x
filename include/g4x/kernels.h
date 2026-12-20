@@ -105,4 +105,55 @@ void launch_plain8_gemv_a8(const uint8_t* d_u8, const uint16_t* d_s_row, int M, 
 void launch_plain8_gemv_f32(const uint8_t* d_u8, const uint16_t* d_s_row, int M, int K,
                             const float* d_x_rot, float* d_y_rot, cudaStream_t s);
 
+// Fused RMSNorm + Input Rotation + A8 quantization (1 launch instead of 2).
+// If d_norm_out != nullptr, also writes RMSNorm(d_x, d_w) before rotation (e.g. for MTP tap).
+void launch_rms_norm_rot_in_a8(const float* d_x, const float* d_w, const uint32_t* d_sign_in,
+                               int R, int K, int rot_in, float eps,
+                               int8_t* d_x_i8, float* d_x_scale, int32_t* d_x_sum,
+                               float* d_norm_out, cudaStream_t s);
+
+// Multi-matrix Plain8 GEMV sharing one A8 input vector (1 launch for Q+K+V or Gate+Up).
+struct Plain8MatDesc {
+  const uint8_t* u8 = nullptr;
+  const uint16_t* s_row = nullptr;
+  float* y_rot = nullptr;
+  int M = 0;
+};
+void launch_plain8_multi_gemv_a8(const Plain8MatDesc* mats, int n_mats, int K,
+                                 const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                                 cudaStream_t s);
+
+// Grouped GPU MoE parameters passed by value in CUDA constant parameter bank (zero H2D latency).
+struct GroupedMoEParams {
+  static constexpr int kMaxExp = 8;
+  const uint32_t* gu_streams[kMaxExp] = {};
+  const uint16_t* gu_s_row[kMaxExp] = {};
+  const uint32_t* gu_out_signs[kMaxExp] = {};
+  const uint32_t* dn_streams[kMaxExp] = {};
+  const uint16_t* dn_s_row[kMaxExp] = {};
+  const uint32_t* dn_out_signs[kMaxExp] = {};
+  const uint32_t* dn_sign_in[kMaxExp] = {};
+  float gu_unit[kMaxExp] = {};
+  float dn_unit[kMaxExp] = {};
+  float weight[kMaxExp] = {};
+  uint8_t gu_code[kMaxExp] = {};  // 0 = T4, 1 = T5
+  uint8_t dn_code[kMaxExp] = {};  // 0 = T4, 1 = T5
+  int n_gpu = 0;
+};
+
+// Grouped 4-stage GPU MoE for 1 token (full-SM occupancy 1-band-per-block + fused inv_rot/gelu/rot/sum!):
+// Stage 1: gate_up packed GEMV (88 x n_sub blocks, optimal 22/16 warps) -> d_exp_gu[n_gpu, 1408] (rotated)
+// Stage 2: inv_rot_out(64) + gelu_tanh(gate)*up + rot_in_a8(64) -> d_dn_x_i8[n_gpu, 704], sc[n_gpu], sum[n_gpu]
+// Stage 3: down packed GEMV (176 x n_sub blocks, optimal 8 warps) -> d_moe_each[n_gpu, 2816] (rotated)
+// Stage 4: 22-block parallel inv_rot_out(128) * weight[e] + sum (+ optional d_moe_cpu) -> d_moe_sum[2816]
+void launch_grouped_moe_a8(const GroupedMoEParams& p,
+                           const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                           float* d_exp_gu, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
+                           float* d_moe_each, float* d_moe_sum, cudaStream_t s);
+
+// Reduce grouped rotated down outputs + optional CPU sum into d_moe_sum[2816] across 22 parallel blocks.
+void launch_grouped_dn_invrot_sum(const GroupedMoEParams& p, const float* d_moe_each,
+                                  const float* d_moe_cpu, bool has_cpu,
+                                  float* d_moe_sum, cudaStream_t s);
+
 }  // namespace g4x::gpu
