@@ -78,6 +78,41 @@ class Gemma4Engine {
                   int32_t* next_token_out, float* max_logit_out = nullptr,
                   std::string* err = nullptr);
 
+  // Forward a causal batch of R tokens (1 <= R <= kMaxPrefillChunk) at positions [pos0 .. pos0+R-1].
+  // - `n_logits_tail` in [0..min(R, 8)]: computes final norm (saved in d_tap_rows()) & LM-head argmax
+  //   for the last `n_logits_tail` rows of the batch!
+  //   (0 = intermediate prefill chunk, 1 = final prefill chunk, R = speculative verify for R<=8!)
+  bool step_batch(const int32_t* tokens, int R, int pos0, int n_logits_tail,
+                  int32_t* next_tokens_out, float* max_logits_out = nullptr,
+                  std::string* err = nullptr);
+
+  // Fast batched prompt prefill for arbitrary prompt length `n_tokens` starting at `pos0`.
+  // Automatically chunks into kMaxPrefillChunk (128) using Tensor Core plain8 + 3-way MoE!
+  bool prefill_tokens(const int32_t* tokens, int n_tokens, int pos0,
+                      int32_t* next_token_out, float* max_logit_out = nullptr,
+                      std::string* err = nullptr);
+
+  // Device pointer to post-final-norm hidden states [n_logits_tail, 2816] from last step_token/step_batch.
+  const float* d_tap_rows() const { return d_norm_; }
+
+  // Accessors for MTP Assistant Drafter (shares target's embed_tokens and last SWA/Global KV caches!)
+  const uint8_t* emb_u8() const { return emb_u8_; }
+  const uint16_t* emb_scale() const { return emb_scale_; }
+  cudaStream_t main_stream() const { return stream_main_; }
+  struct SharedKvView {
+    const int8_t* k_i8 = nullptr;
+    const __half* k_sc = nullptr;
+    const int8_t* v_i8 = nullptr;
+    const __half* v_sc = nullptr;
+    const float* k_norm = nullptr;
+    int n_kv = 0;
+    int hd = 0;
+    int kv_cap = 0;
+    int window = 0;
+    bool k_eq_v = false;
+  };
+  SharedKvView shared_kv_view(int layer) const;
+
   // Utility: check whether any NaN/Inf appeared in last token residual (debug)
   bool check_finite_residual(bool* is_finite_out, float* l2_out = nullptr);
 
@@ -280,9 +315,24 @@ class Gemma4Engine {
   int32_t* d_lm_out_idx_ = nullptr;
   float* d_attn_split_buf_ = nullptr;  // [16 * kAttnMaxSplits * (512 + 2)] for long-ctx Split-K attention
 
-  // Double-buffered PCIe staging slots (unused when zero-stall async promote active, kept for Phase 3-C)
+  // Double-buffered PCIe staging slots + batched MoE descriptors
   uint8_t* d_stage_[2] = {nullptr, nullptr};
   uint64_t stage_cap_bytes_ = 0;
+  uint8_t* h_stage_[2] = {nullptr, nullptr};
+  void* d_batched_work_ = nullptr;
+  int32_t* d_work_sub_idx_ = nullptr;   // 4 * max_work_items
+  int32_t* d_pair_to_work_ = nullptr;   // max_pairs
+  void* d_row_map_ = nullptr;           // kMaxVerifyRows * sizeof(RowPairMap)
+  int32_t* d_staged_toks_ = nullptr;    // kMaxPrefillChunk
+  float* d_staged_ws_ = nullptr;        // kMaxPrefillChunk
+  void* h_batched_work_ = nullptr;
+  int32_t* h_work_sub_idx_ = nullptr;
+  int32_t* h_pair_to_work_ = nullptr;
+  void* h_row_map_ = nullptr;
+  int32_t* h_staged_toks_ = nullptr;
+  float* h_staged_ws_ = nullptr;
+  static constexpr int kMaxBatchedPairs = 256;
+  static constexpr int kMaxBatchedWork = 256;
 
   // Dynamic zero-stall async LRFU cache (background stager thread + stream_pcie_ + cudaEventQuery)
   cudaEvent_t ev_promote_done_ = nullptr;

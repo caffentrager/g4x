@@ -44,45 +44,48 @@ void launch_qk_norm_rope_kv_store(const float* d_q_raw, const float* d_k_raw, co
                                   const uint32_t* d_k_out_signs = nullptr,
                                   const uint32_t* d_v_out_signs = nullptr);
 
-// Fused post-O-projection kernel (1 launch replaces 5!):
-// 1. o_out = inv_rot_out(128)(d_o_rot, d_o_out_signs)
-// 2. d_x += rms_norm(o_out, d_attn_post_norm)
-// 3. d_moe_in = rms_norm(d_x, d_ffn_pre_norm_2)
-// 4. d_router_tmp = rms_norm_unit(d_x) * (1/sqrt(width)) * d_router_scale
-// 5. d_mlp_x_i8/sc/sum = rot_in_a8(rms_norm(d_x, d_ffn_norm), d_mlp_gu_sign_in, 256)
+// Fused post-O-projection kernel (supports R >= 1 rows; 1 block per row):
 void launch_post_o_fused(float* d_x, const float* d_o_rot, const uint32_t* d_o_out_signs,
                          const float* d_attn_post_norm, const float* d_ffn_pre_norm_2,
                          const float* d_router_scale, const float* d_ffn_norm,
                          const uint32_t* d_mlp_gu_sign_in,
-                         int width, float eps,
+                         int R, int width, float eps,
                          float* d_moe_in, float* d_router_tmp,
                          int8_t* d_mlp_x_i8, float* d_mlp_x_sc, int32_t* d_mlp_x_sum,
                          cudaStream_t s);
 
-// Fused Shared MLP mid-stage (1 launch replaces 4!):
-// inv_rot_out(64)(gate), inv_rot_out(64)(up) -> gelu_tanh(g)*u -> rot_in_a8(64)(dn_sign_in)
+// Fused Shared MLP mid-stage (supports R >= 1 rows; gate_stride = 2*ffn_dim when contiguous [gate;up] per row):
 void launch_mlp_invrot_gelu_rot_a8(const float* d_gate_rot, const uint32_t* d_gate_out_signs,
                                    const float* d_up_rot, const uint32_t* d_up_out_signs,
-                                   const uint32_t* d_dn_sign_in, int ffn_dim,
+                                   const uint32_t* d_dn_sign_in, int R, int ffn_dim, int row_stride,
                                    int8_t* d_x_i8, float* d_x_sc, int32_t* d_x_sum,
                                    cudaStream_t s);
 
-// Router logits + top-8 select when d_router_tmp is already computed by launch_post_o_fused
+// Router logits + top-8 select (supports R >= 1 rows) when d_router_tmp[R, hidden] is ready
 void launch_router_logits_topk_gemma4(const float* d_tmp, const uint16_t* d_router_proj_bf16,
                                       const float* d_per_expert_scale,
-                                      int hidden, int n_experts, int top_k,
+                                      int R, int hidden, int n_experts, int top_k,
                                       int32_t* d_top_ids, float* d_top_w,
                                       float* d_logits, cudaStream_t s);
 
-// Fused dual-branch combine + mlp inv_rot(128) + deterministic MoE sum + layer_scalar + next layer norm/rot!
+// Fused dual-branch combine + mlp inv_rot(128) + scalar + next layer norm/rot (supports R >= 1 rows)!
 void launch_ffn_combine_next_fused(float* d_x, const float* d_mlp_rot, const uint32_t* d_mlp_out_signs,
                                    const float* d_moe_each, int n_gpu,
                                    const float* d_moe_cpu, bool has_cpu,
                                    const float* d_n1, const float* d_n2, const float* d_n_post,
-                                   float layer_scalar, int width, float eps,
+                                   float layer_scalar, int R, int width, float eps,
                                    const float* d_next_norm, const uint32_t* d_next_sign_in,
                                    int8_t* d_next_x_i8, float* d_next_x_sc, int32_t* d_next_x_sum,
                                    float* d_next_norm_out, cudaStream_t s);
+
+// Batched Plain8 LM Head [V, K] + Softcap + Argmax for R rows (1 <= R <= 8): reads 738 MB ONCE!
+void launch_plain8_lm_head_batch_argmax(const uint8_t* d_u8, const uint16_t* d_s_row,
+                                        int V, int K, int R,
+                                        const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                                        float softcap,
+                                        float* d_blk_val, int32_t* d_blk_idx,
+                                        float* d_out_val, int32_t* d_out_idx,
+                                        cudaStream_t s);
 
 // Legacy FP16 KV decode attention (kept for --kv-fp16 A/B parity comparison)
 void launch_gqa_decode_attn(const float* d_q, const __half* d_k_cache, const __half* d_v_cache,

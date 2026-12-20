@@ -66,11 +66,9 @@ int main(int argc, char** argv) {
 
     const auto tp0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
-    for (size_t i = 0; i < ids.size(); ++i) {
-      if (!engine.step_token(ids[i], static_cast<int>(i), i + 1 == ids.size(), &next_tok, nullptr, &err)) {
-        std::fprintf(stderr, "Prefill error on %s: %s\n", bp.name, err.c_str());
-        return 1;
-      }
+    if (!engine.prefill_tokens(ids.data(), static_cast<int>(ids.size()), 0, &next_tok, nullptr, &err)) {
+      std::fprintf(stderr, "Prefill error on %s: %s\n", bp.name, err.c_str());
+      return 1;
     }
     const double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
 

@@ -204,4 +204,33 @@ void packed_gemv_mt(SpinPool& pool, CodeType code, const uint32_t* streams, cons
   inv_rot_out(y, out_signs, M, rot_out);
 }
 
+void packed_gemm_a8_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* streams, const uint16_t* s_row,
+                               float unit, int M, int K, int cnt,
+                               const int8_t* const* x_i8_ptrs, const float* x_scales, const int32_t* x_sums,
+                               float* const* y_rot_ptrs) {
+  assert(code == CodeType::T4 || code == CodeType::T5);
+  assert(M % 16 == 0 && K > 0 && K % 16 == 0 && cnt > 0);
+  const CodeSpec* cs = code_spec(code);
+  const size_t stride = static_cast<size_t>(K / 16) * cs->W;
+  const int64_t c256 = static_cast<int64_t>(cs->c256);
+  const auto band = code == CodeType::T4 ? g4x_zen3_t4_band_a8 : g4x_zen3_t5_band_a8;
+  // Each core sweeps its band range; for each band (22-28 KiB, fits in L1D!), reuse weights across all cnt tokens!
+  parallel_bands(pool, M, [=](int b) {
+    alignas(32) int32_t local[16];
+    const int r = 16 * b;
+    const uint32_t* band_ptr = streams + b * stride;
+    float srf[16];
+    for (int i = 0; i < 16; ++i) srf[i] = _cvtsh_ss(s_row[r + i]) * unit;
+    for (int t = 0; t < cnt; ++t) {
+      band(band_ptr, x_i8_ptrs[t], K, local);
+      const int64_t bias = c256 * x_sums[t];
+      const float xsc = x_scales[t] * (1.0f / 256.0f);
+      float* dst = y_rot_ptrs[t] + r;
+      for (int i = 0; i < 16; ++i) {
+        dst[i] = static_cast<float>(256LL * local[i] - bias) * xsc * srf[i];
+      }
+    }
+  });
+}
+
 }  // namespace g4x::cpu

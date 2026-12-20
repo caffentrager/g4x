@@ -243,6 +243,21 @@ void Gemma4Engine::unload() {
   if (h_next_tok_) { cudaFreeHost(h_next_tok_); h_next_tok_ = nullptr; }
   if (h_max_logit_) { cudaFreeHost(h_max_logit_); h_max_logit_ = nullptr; }
   if (h_promote_bounce_) { cudaFreeHost(h_promote_bounce_); h_promote_bounce_ = nullptr; }
+  for (int i = 0; i < 2; ++i) {
+    if (h_stage_[i]) { cudaFreeHost(h_stage_[i]); h_stage_[i] = nullptr; }
+  }
+  if (h_batched_work_) { cudaFreeHost(h_batched_work_); h_batched_work_ = nullptr; }
+  if (h_work_sub_idx_) { cudaFreeHost(h_work_sub_idx_); h_work_sub_idx_ = nullptr; }
+  if (h_pair_to_work_) { cudaFreeHost(h_pair_to_work_); h_pair_to_work_ = nullptr; }
+  if (h_row_map_) { cudaFreeHost(h_row_map_); h_row_map_ = nullptr; }
+  if (h_staged_toks_) { cudaFreeHost(h_staged_toks_); h_staged_toks_ = nullptr; }
+  if (h_staged_ws_) { cudaFreeHost(h_staged_ws_); h_staged_ws_ = nullptr; }
+  d_batched_work_ = nullptr;
+  d_work_sub_idx_ = nullptr;
+  d_pair_to_work_ = nullptr;
+  d_row_map_ = nullptr;
+  d_staged_toks_ = nullptr;
+  d_staged_ws_ = nullptr;
 
   delete pool_;
   pool_ = nullptr;
@@ -499,61 +514,81 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
     return false;
   }
 
-  // Allocate scratch activations
+  // Allocate scratch activations sized for R <= kMaxPrefillChunk (128) prefill & R <= 8 verify!
   auto salloc = [&](size_t bytes) -> void* {
     stats_.scratch_vram_bytes += bytes;
     return d_alloc(bytes);
   };
-  d_x_ = static_cast<float*>(salloc(spec::kHiddenSize * sizeof(float)));
-  d_norm_ = static_cast<float*>(salloc(spec::kHiddenSize * sizeof(float)));
-  d_qkv_raw_ = static_cast<float*>(salloc(9216 * sizeof(float)));
+  constexpr size_t kR = spec::kMaxPrefillChunk;
+  constexpr size_t kVR = spec::kMaxVerifyRows;
+  d_x_ = static_cast<float*>(salloc(kR * spec::kHiddenSize * sizeof(float)));
+  d_norm_ = static_cast<float*>(salloc(kR * spec::kHiddenSize * sizeof(float)));
+  d_qkv_raw_ = static_cast<float*>(salloc(kR * 9216 * sizeof(float)));
   d_q_raw_ = d_qkv_raw_;
   d_k_raw_ = static_cast<float*>(salloc(2048 * sizeof(float)));
   d_v_raw_ = static_cast<float*>(salloc(2048 * sizeof(float)));
-  d_q_rot_ = static_cast<float*>(salloc(8192 * sizeof(float)));
-  d_attn_out_ = static_cast<float*>(salloc(8192 * sizeof(float)));
-  d_o_out_ = static_cast<float*>(salloc(spec::kHiddenSize * sizeof(float)));
-  d_mlp_gu_raw_ = static_cast<float*>(salloc(2 * spec::kSharedFfnSize * sizeof(float)));
+  d_q_rot_ = static_cast<float*>(salloc(kR * 8192 * sizeof(float)));
+  d_attn_out_ = static_cast<float*>(salloc(kR * 8192 * sizeof(float)));
+  d_o_out_ = static_cast<float*>(salloc(kR * spec::kHiddenSize * sizeof(float)));
+  d_mlp_gu_raw_ = static_cast<float*>(salloc(kR * 2 * spec::kSharedFfnSize * sizeof(float)));
   d_mlp_gate_ = d_mlp_gu_raw_;
   d_mlp_up_ = d_mlp_gu_raw_ + spec::kSharedFfnSize;
   d_mlp_act_ = static_cast<float*>(salloc(spec::kSharedFfnSize * sizeof(float)));
-  d_mlp_out_ = static_cast<float*>(salloc(spec::kHiddenSize * sizeof(float)));
-  d_moe_in_ = static_cast<float*>(salloc(spec::kHiddenSize * sizeof(float)));
-  d_moe_sum_ = static_cast<float*>(salloc(spec::kHiddenSize * sizeof(float)));
-  d_moe_tmp_ = static_cast<float*>(salloc(spec::kHiddenSize * sizeof(float)));
-  d_moe_each_ = static_cast<float*>(salloc(spec::kTopK * spec::kHiddenSize * sizeof(float)));
-  d_exp_gu_ = static_cast<float*>(salloc(spec::kTopK * 2 * spec::kExpertFfnSize * sizeof(float)));
+  d_mlp_out_ = static_cast<float*>(salloc(kR * spec::kHiddenSize * sizeof(float)));
+  d_moe_in_ = static_cast<float*>(salloc(kR * spec::kHiddenSize * sizeof(float)));
+  d_moe_sum_ = static_cast<float*>(salloc(kR * spec::kHiddenSize * sizeof(float)));
+  d_moe_tmp_ = static_cast<float*>(salloc(kR * spec::kHiddenSize * sizeof(float)));
+  d_moe_each_ = static_cast<float*>(salloc(kMaxBatchedPairs * spec::kHiddenSize * sizeof(float)));
+  d_exp_gu_ = static_cast<float*>(salloc(kMaxBatchedPairs * 2 * spec::kExpertFfnSize * sizeof(float)));
   d_exp_act_ = static_cast<float*>(salloc(spec::kExpertFfnSize * sizeof(float)));
   d_rot_f32_ = static_cast<float*>(salloc(8192 * sizeof(float)));
   d_y_rot_ = static_cast<float*>(salloc(8192 * sizeof(float)));
-  d_x_i8_ = static_cast<int8_t*>(salloc(8192 * sizeof(int8_t)));
-  d_x_sc_ = static_cast<float*>(salloc(sizeof(float)));
-  d_x_sum_ = static_cast<int32_t*>(salloc(sizeof(int32_t)));
+  d_x_i8_ = static_cast<int8_t*>(salloc(kR * 8192 * sizeof(int8_t)));
+  d_x_sc_ = static_cast<float*>(salloc(kR * sizeof(float)));
+  d_x_sum_ = static_cast<int32_t*>(salloc(kR * sizeof(int32_t)));
   d_dn_rot_f32_ = static_cast<float*>(salloc(spec::kExpertFfnSize * sizeof(float)));
-  d_dn_x_i8_ = static_cast<int8_t*>(salloc(spec::kTopK * spec::kExpertFfnSize * sizeof(int8_t)));
-  d_dn_x_sc_ = static_cast<float*>(salloc(spec::kTopK * sizeof(float)));
-  d_dn_x_sum_ = static_cast<int32_t*>(salloc(spec::kTopK * sizeof(int32_t)));
-  d_top_ids_ = static_cast<int32_t*>(salloc(spec::kTopK * sizeof(int32_t)));
-  d_top_w_ = static_cast<float*>(salloc(spec::kTopK * sizeof(float)));
-  d_router_tmp_ = static_cast<float*>(salloc(spec::kHiddenSize * sizeof(float)));
-  d_router_logits_ = static_cast<float*>(salloc(spec::kNumExperts * sizeof(float)));
-  d_lm_blk_val_ = static_cast<float*>(salloc(ops::kLmArgmaxMaxBlocks * sizeof(float)));
-  d_lm_blk_idx_ = static_cast<int32_t*>(salloc(ops::kLmArgmaxMaxBlocks * sizeof(int32_t)));
-  d_lm_out_val_ = static_cast<float*>(salloc(sizeof(float)));
-  d_lm_out_idx_ = static_cast<int32_t*>(salloc(sizeof(int32_t)));
+  d_dn_x_i8_ = static_cast<int8_t*>(salloc(kMaxBatchedPairs * spec::kExpertFfnSize * sizeof(int8_t)));
+  d_dn_x_sc_ = static_cast<float*>(salloc(kMaxBatchedPairs * sizeof(float)));
+  d_dn_x_sum_ = static_cast<int32_t*>(salloc(kMaxBatchedPairs * sizeof(int32_t)));
+  d_top_ids_ = static_cast<int32_t*>(salloc(kR * spec::kTopK * sizeof(int32_t)));
+  d_top_w_ = static_cast<float*>(salloc(kR * spec::kTopK * sizeof(float)));
+  d_router_tmp_ = static_cast<float*>(salloc(kR * spec::kHiddenSize * sizeof(float)));
+  d_router_logits_ = static_cast<float*>(salloc(kR * spec::kNumExperts * sizeof(float)));
+  d_lm_blk_val_ = static_cast<float*>(salloc(kVR * ops::kLmArgmaxMaxBlocks * sizeof(float)));
+  d_lm_blk_idx_ = static_cast<int32_t*>(salloc(kVR * ops::kLmArgmaxMaxBlocks * sizeof(int32_t)));
+  d_lm_out_val_ = static_cast<float*>(salloc(kVR * sizeof(float)));
+  d_lm_out_idx_ = static_cast<int32_t*>(salloc(kVR * sizeof(int32_t)));
   d_attn_split_buf_ = static_cast<float*>(
       salloc(static_cast<size_t>(spec::kNumHeads) * ops::kAttnMaxSplits * (spec::kGlobalHeadDim + 2) * sizeof(float)));
-  stage_cap_bytes_ = 0;
+
+  // Double-buffered PCIe staging slots (2 x 4 MiB) + batched MoE descriptors
+  stage_cap_bytes_ = 4ULL << 20;
+  d_stage_[0] = static_cast<uint8_t*>(salloc(stage_cap_bytes_));
+  d_stage_[1] = static_cast<uint8_t*>(salloc(stage_cap_bytes_));
+  d_batched_work_ = salloc(kMaxBatchedWork * sizeof(gpu::BatchedExpWork));
+  d_work_sub_idx_ = static_cast<int32_t*>(salloc(4 * kMaxBatchedWork * sizeof(int32_t)));
+  d_pair_to_work_ = static_cast<int32_t*>(salloc(kMaxBatchedPairs * sizeof(int32_t)));
+  d_row_map_ = salloc(kVR * sizeof(gpu::RowPairMap));
+  d_staged_toks_ = static_cast<int32_t*>(salloc(2 * kR * sizeof(int32_t)));
+  d_staged_ws_ = static_cast<float*>(salloc(2 * kR * sizeof(float)));
 
   // Pinned host buffers
-  cuda_chk(cudaMallocHost(&h_top_ids_, spec::kTopK * sizeof(int32_t)), "pin h_top_ids");
-  cuda_chk(cudaMallocHost(&h_top_w_, spec::kTopK * sizeof(float)), "pin h_top_w");
-  cuda_chk(cudaMallocHost(&h_moe_in_, spec::kHiddenSize * sizeof(float)), "pin h_moe_in");
-  cuda_chk(cudaMallocHost(&h_cpu_moe_sum_, spec::kHiddenSize * sizeof(float)), "pin h_cpu_moe_sum");
-  cuda_chk(cudaMallocHost(&h_embed_row_, spec::kHiddenSize * sizeof(float)), "pin h_embed_row");
-  cuda_chk(cudaMallocHost(&h_next_tok_, sizeof(int32_t)), "pin h_next_tok");
-  cuda_chk(cudaMallocHost(&h_max_logit_, sizeof(float)), "pin h_max_logit");
+  cuda_chk(cudaMallocHost(&h_top_ids_, kR * spec::kTopK * sizeof(int32_t)), "pin h_top_ids");
+  cuda_chk(cudaMallocHost(&h_top_w_, kR * spec::kTopK * sizeof(float)), "pin h_top_w");
+  cuda_chk(cudaMallocHost(&h_moe_in_, kR * spec::kHiddenSize * sizeof(float)), "pin h_moe_in");
+  cuda_chk(cudaMallocHost(&h_cpu_moe_sum_, kR * spec::kHiddenSize * sizeof(float)), "pin h_cpu_moe_sum");
+  cuda_chk(cudaMallocHost(&h_embed_row_, kR * spec::kHiddenSize * sizeof(float)), "pin h_embed_row");
+  cuda_chk(cudaMallocHost(&h_next_tok_, kVR * sizeof(int32_t)), "pin h_next_tok");
+  cuda_chk(cudaMallocHost(&h_max_logit_, kVR * sizeof(float)), "pin h_max_logit");
   cuda_chk(cudaMallocHost(&h_promote_bounce_, 4ULL << 20), "pin h_promote_bounce");
+  cuda_chk(cudaMallocHost(&h_stage_[0], stage_cap_bytes_), "pin h_stage0");
+  cuda_chk(cudaMallocHost(&h_stage_[1], stage_cap_bytes_), "pin h_stage1");
+  cuda_chk(cudaMallocHost(&h_batched_work_, kMaxBatchedWork * sizeof(gpu::BatchedExpWork)), "pin h_bwork");
+  cuda_chk(cudaMallocHost(&h_work_sub_idx_, 4 * kMaxBatchedWork * sizeof(int32_t)), "pin h_wsub");
+  cuda_chk(cudaMallocHost(&h_pair_to_work_, kMaxBatchedPairs * sizeof(int32_t)), "pin h_p2w");
+  cuda_chk(cudaMallocHost(&h_row_map_, kVR * sizeof(gpu::RowPairMap)), "pin h_rmap");
+  cuda_chk(cudaMallocHost(&h_staged_toks_, 2 * kR * sizeof(int32_t)), "pin h_stoks");
+  cuda_chk(cudaMallocHost(&h_staged_ws_, 2 * kR * sizeof(float)), "pin h_sws");
 
   cpu_x_rot_.resize(spec::kHiddenSize);
   cpu_x_i8_.resize(spec::kHiddenSize);
@@ -1086,14 +1121,14 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
     ops::launch_post_o_fused(
         d_x_, d_o_out_, lw.o_proj.out_signs,
         lw.d_attn_post_norm, lw.d_ffn_pre_norm_2, lw.d_router_scale, lw.d_ffn_norm, lw.d_mlp_gu_sign_in,
-        spec::kHiddenSize, spec::kRmsNormEps,
+        1, spec::kHiddenSize, spec::kRmsNormEps,
         d_moe_in_, d_router_tmp_, d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
     if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
 
     // 4. Router logits + top-8 + async D2H (overlapped with Shared MLP!)
     ops::launch_router_logits_topk_gemma4(
         d_router_tmp_, lw.d_router_proj_bf16, lw.d_per_expert_scale,
-        spec::kHiddenSize, spec::kNumExperts, spec::kTopK,
+        1, spec::kHiddenSize, spec::kNumExperts, spec::kTopK,
         d_top_ids_, d_top_w_, d_router_logits_, stream_main_);
     cuda_chk(cudaEventRecord(ev_router_done_, stream_main_), "rec router");
     cuda_chk(cudaStreamWaitEvent(stream_d2h_, ev_router_done_, 0), "wait router");
@@ -1110,7 +1145,7 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
                                d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_gu_raw_, stream_main_);
     ops::launch_mlp_invrot_gelu_rot_a8(
         d_mlp_gate_, lw.mlp_gate.out_signs, d_mlp_up_, lw.mlp_up.out_signs,
-        lw.d_mlp_dn_sign_in, spec::kSharedFfnSize, d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
+        lw.d_mlp_dn_sign_in, 1, spec::kSharedFfnSize, 2 * spec::kSharedFfnSize, d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
     gpu::launch_plain8_gemv_a8(lw.mlp_down.u8, lw.mlp_down.s_row, lw.mlp_down.M, lw.mlp_down.K,
                                d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_out_, stream_main_);
     if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.shared_mlp_ms += ms_since(tp); tp = now(); }
@@ -1217,7 +1252,7 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
         d_x_, d_mlp_out_, lw.mlp_down.out_signs,
         nullptr, 0, final_moe_ptr, has_moe_ptr,
         lw.d_ffn_post_norm_1, lw.d_ffn_post_norm_2, lw.d_ffn_post_norm,
-        lw.layer_scalar, spec::kHiddenSize, spec::kRmsNormEps,
+        lw.layer_scalar, 1, spec::kHiddenSize, spec::kRmsNormEps,
         next_norm, next_sign_in, d_x_i8_, d_x_sc_, d_x_sum_, next_norm_out, stream_main_);
 
     // Zero-stall background LRFU trigger (~1 us on host!)
@@ -1264,6 +1299,665 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
 
   ++stats_.prof.tokens;
   cur_pos_ = pos + 1;
+  return true;
+}
+
+Gemma4Engine::SharedKvView Gemma4Engine::shared_kv_view(int layer) const {
+  SharedKvView v;
+  if (layer < 0 || layer >= static_cast<int>(layers_.size())) return v;
+  const LayerWeights& lw = layers_[static_cast<size_t>(layer)];
+  v.k_i8 = lw.d_k_i8;
+  v.k_sc = lw.d_k_sc;
+  v.v_i8 = lw.d_v_i8;
+  v.v_sc = lw.d_v_sc;
+  v.k_norm = lw.d_k_norm;
+  v.n_kv = lw.n_kv;
+  v.hd = lw.hd;
+  v.kv_cap = lw.kv_cap;
+  v.window = lw.window;
+  v.k_eq_v = lw.is_global;
+  return v;
+}
+
+bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logits_tail,
+                              int32_t* next_tokens_out, float* max_logits_out,
+                              std::string* err) {
+  if (R <= 0 || R > spec::kMaxPrefillChunk) {
+    if (err) *err = "step_batch R out of range";
+    return false;
+  }
+  if (pos0 < 0 || pos0 + R > cfg_.max_ctx) {
+    if (err) *err = "step_batch position exceeds max_ctx";
+    return false;
+  }
+  if (n_logits_tail < 0 || n_logits_tail > std::min(R, spec::kMaxVerifyRows)) {
+    if (err) *err = "step_batch n_logits_tail out of range";
+    return false;
+  }
+  // Single-token fallback or exact/fp16 fallback
+  if (R == 1) {
+    return step_token(tokens[0], pos0, n_logits_tail > 0, next_tokens_out, max_logits_out, err);
+  }
+  if (cfg_.exact_f32 || cfg_.kv_fp16) {
+    const int tail_start = R - n_logits_tail;
+    for (int r = 0; r < R; ++r) {
+      const bool need = (r >= tail_start);
+      int32_t* nt = need && next_tokens_out ? (next_tokens_out + (r - tail_start)) : nullptr;
+      float* ml = need && max_logits_out ? (max_logits_out + (r - tail_start)) : nullptr;
+      if (!step_token(tokens[r], pos0 + r, need, nt, ml, err)) return false;
+    }
+    return true;
+  }
+
+  const bool is_verify = (R <= spec::kMaxVerifyRows);
+  // If large prefill will use stream_pcie_ for cold expert staging, wait for any inflight LRFU promote first!
+  if (!is_verify && promote_inflight_) {
+    cuda_chk(cudaEventSynchronize(ev_promote_done_), "sync promote before prefill");
+    poll_async_promote();
+  }
+
+  // 1. Embedding lookup on CPU for R tokens + H2D
+  const float emb_scale = std::sqrt(static_cast<float>(spec::kHiddenSize));
+  for (int r = 0; r < R; ++r) {
+    float* dst = h_embed_row_ + static_cast<size_t>(r) * emb_dim_;
+    int8row_lookup_f32_ref(emb_u8_, emb_scale_, tokens[r], emb_dim_, dst);
+    for (int i = 0; i < emb_dim_; ++i) dst[i] *= emb_scale;
+  }
+  cuda_chk(cudaMemcpyAsync(d_x_, h_embed_row_, static_cast<size_t>(R) * emb_dim_ * sizeof(float),
+                           cudaMemcpyHostToDevice, stream_main_), "H2D batch embed");
+
+  // Prime layer 0 QKV input for all R rows
+  gpu::launch_rms_norm_rot_in_a8(d_x_, layers_[0].d_attn_norm, layers_[0].d_q_sign_in,
+                                 R, spec::kHiddenSize, 256, spec::kRmsNormEps,
+                                 d_x_i8_, d_x_sc_, d_x_sum_, nullptr, stream_main_);
+
+  // Pre-sized host scratch for CPU batched cold experts
+  static thread_local std::vector<int8_t> b_cpu_xi8;
+  static thread_local std::vector<float> b_cpu_xsc;
+  static thread_local std::vector<int32_t> b_cpu_xsum;
+  static thread_local std::vector<float> b_cpu_gu;
+  static thread_local std::vector<float> b_cpu_act;
+  static thread_local std::vector<int8_t> b_cpu_dni8;
+  static thread_local std::vector<float> b_cpu_dnsc;
+  static thread_local std::vector<int32_t> b_cpu_dnsum;
+  static thread_local std::vector<float> b_cpu_dn;
+
+  if (b_cpu_xi8.size() < static_cast<size_t>(R) * spec::kHiddenSize) {
+    b_cpu_xi8.resize(static_cast<size_t>(R) * spec::kHiddenSize);
+    b_cpu_xsc.resize(static_cast<size_t>(R));
+    b_cpu_xsum.resize(static_cast<size_t>(R));
+    b_cpu_gu.resize(static_cast<size_t>(R) * 2 * spec::kExpertFfnSize);
+    b_cpu_act.resize(static_cast<size_t>(R) * spec::kExpertFfnSize);
+    b_cpu_dni8.resize(static_cast<size_t>(R) * spec::kExpertFfnSize);
+    b_cpu_dnsc.resize(static_cast<size_t>(R));
+    b_cpu_dnsum.resize(static_cast<size_t>(R));
+    b_cpu_dn.resize(static_cast<size_t>(R) * spec::kHiddenSize);
+  }
+
+  auto align64 = [](uint64_t x) { return (x + 63ULL) & ~63ULL; };
+
+  // 2. 30 Transformer layers
+  for (int l = 0; l < spec::kNumLayers; ++l) {
+    if (is_verify) poll_async_promote();
+    LayerWeights& lw = layers_[static_cast<size_t>(l)];
+
+    // 2.1 Batched QKV (dp4a weight-reuse for R<=8, Ampere INT8 Tensor Core mma.sync for R>=9!)
+    gpu::launch_plain8_mm_a8(lw.qkv_concat.u8, lw.qkv_concat.s_row, lw.qkv_concat.M, lw.qkv_concat.K, R,
+                             d_x_i8_, d_x_sc_, d_x_sum_, d_qkv_raw_, stream_main_);
+
+    // 2.2 Fused inv_rot(128) + QK norm + RoPE + INT8/k_eq_v KV store + causal GQA attention
+    const float* d_q_ptr = d_qkv_raw_;
+    const float* d_k_ptr = d_qkv_raw_ + lw.q_proj.M;
+    const float* d_v_ptr = lw.is_global ? nullptr : (d_k_ptr + lw.k_proj.M);
+    ops::launch_qk_norm_rope_kv_store_i8(
+        d_q_ptr, d_k_ptr, d_v_ptr, lw.d_q_norm, lw.d_k_norm,
+        R, spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs,
+        spec::kRmsNormEps, pos0, lw.kv_cap, lw.is_global,
+        d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, stream_main_,
+        lw.q_proj.out_signs, lw.k_proj.out_signs, lw.is_global ? nullptr : lw.v_proj.out_signs,
+        lw.qkv_concat.M, lw.qkv_concat.M);
+    ops::launch_gqa_attn_i8(
+        d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
+        R, spec::kNumHeads, lw.n_kv, lw.hd, pos0, lw.kv_cap, lw.window, lw.is_global,
+        d_attn_out_, nullptr, stream_main_);
+
+    // 2.3 Batched O projection + 5-in-1 post_o_fused for all R rows
+    gpu::launch_rot_in_a8(d_attn_out_, lw.d_o_sign_in, R, lw.o_proj.K, lw.o_proj.rot_in,
+                          d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
+    gpu::launch_plain8_mm_a8(lw.o_proj.u8, lw.o_proj.s_row, lw.o_proj.M, lw.o_proj.K, R,
+                             d_x_i8_, d_x_sc_, d_x_sum_, d_o_out_, stream_main_);
+    ops::launch_post_o_fused(
+        d_x_, d_o_out_, lw.o_proj.out_signs,
+        lw.d_attn_post_norm, lw.d_ffn_pre_norm_2, lw.d_router_scale, lw.d_ffn_norm, lw.d_mlp_gu_sign_in,
+        R, spec::kHiddenSize, spec::kRmsNormEps,
+        d_moe_in_, d_router_tmp_, d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
+
+    // 2.4 Batched router + async D2H (overlaps with Shared MLP!)
+    ops::launch_router_logits_topk_gemma4(
+        d_router_tmp_, lw.d_router_proj_bf16, lw.d_per_expert_scale,
+        R, spec::kHiddenSize, spec::kNumExperts, spec::kTopK,
+        d_top_ids_, d_top_w_, d_router_logits_, stream_main_);
+    cuda_chk(cudaEventRecord(ev_router_done_, stream_main_), "rec batch router");
+    cuda_chk(cudaStreamWaitEvent(stream_d2h_, ev_router_done_, 0), "wait batch router");
+    cuda_chk(cudaMemcpyAsync(h_top_ids_, d_top_ids_, static_cast<size_t>(R) * spec::kTopK * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, stream_d2h_), "D2H batch ids");
+    cuda_chk(cudaMemcpyAsync(h_top_w_, d_top_w_, static_cast<size_t>(R) * spec::kTopK * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream_d2h_), "D2H batch w");
+    cuda_chk(cudaMemcpyAsync(h_moe_in_, d_moe_in_, static_cast<size_t>(R) * spec::kHiddenSize * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream_d2h_), "D2H batch moe_in");
+    cuda_chk(cudaEventRecord(ev_moe_in_ready_, stream_d2h_), "rec batch moe_in");
+
+    // 2.5 Batched Shared MLP (Tensor Core for R>=9, weight-reuse dp4a for R<=8!)
+    gpu::launch_plain8_mm_a8(lw.mlp_gu_concat.u8, lw.mlp_gu_concat.s_row, lw.mlp_gu_concat.M, lw.mlp_gu_concat.K, R,
+                             d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_gu_raw_, stream_main_);
+    ops::launch_mlp_invrot_gelu_rot_a8(
+        d_mlp_gu_raw_, lw.mlp_gate.out_signs, d_mlp_gu_raw_ + spec::kSharedFfnSize, lw.mlp_up.out_signs,
+        lw.d_mlp_dn_sign_in, R, spec::kSharedFfnSize, 2 * spec::kSharedFfnSize,
+        d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
+    gpu::launch_plain8_mm_a8(lw.mlp_down.u8, lw.mlp_down.s_row, lw.mlp_down.M, lw.mlp_down.K, R,
+                             d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_out_, stream_main_);
+
+    // 2.6 Sync router D2H and group all R*8 routed pairs by expert ID (0..127)
+    cuda_chk(cudaEventSynchronize(ev_moe_in_ready_), "sync batch moe_in");
+
+    struct TokWeight { int32_t tok; float w; };
+    std::array<std::vector<TokWeight>, spec::kNumExperts> exp_routes;
+    int total_gpu_hits = 0, total_cpu_misses = 0;
+    int first_cold_prom = -1;
+    for (int r = 0; r < R; ++r) {
+      for (int k = 0; k < spec::kTopK; ++k) {
+        const int id = h_top_ids_[r * spec::kTopK + k];
+        const float wt = h_top_w_[r * spec::kTopK + k];
+        exp_routes[static_cast<size_t>(id)].push_back({r, wt});
+        if (!cfg_.all_cpu_experts && lw.dev_exp[id].resident) {
+          ++total_gpu_hits;
+          if (is_verify) {
+            const int si = lw.dev_exp[id].slot_idx;
+            if (si >= 0) {
+              CacheSlot& cs = cache_slots_[static_cast<size_t>(si)];
+              const uint64_t age = (global_step_ > cs.last_step) ? (global_step_ - cs.last_step) : 0;
+              cs.score = cs.score * decay_pow(age) + 1.0f;
+              cs.last_step = global_step_;
+            }
+          }
+        } else {
+          ++total_cpu_misses;
+          if (is_verify) {
+            lw.exp_miss_streak[id] += 1;
+            if (first_cold_prom < 0 && lw.exp_miss_streak[id] >= 2) first_cold_prom = id;
+          }
+        }
+      }
+    }
+    stats_.prof.exp_hits += total_gpu_hits;
+    stats_.prof.exp_misses += total_cpu_misses;
+
+    // Rotate moe_in on GPU for all R rows (shared across all resident + PCIe-staged experts!)
+    gpu::launch_rot_in_a8(d_moe_in_, lw.d_exp_gu_sign_in, R, spec::kHiddenSize, 256,
+                          d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
+
+    // Collect resident GPU experts and cold RAM experts
+    std::vector<int> gpu_exps, cold_exps;
+    gpu_exps.reserve(spec::kNumExperts);
+    cold_exps.reserve(spec::kNumExperts);
+    for (int e = 0; e < spec::kNumExperts; ++e) {
+      if (exp_routes[static_cast<size_t>(e)].empty()) continue;
+      if (!cfg_.all_cpu_experts && lw.dev_exp[e].resident) gpu_exps.push_back(e);
+      else cold_exps.push_back(e);
+    }
+
+    if (is_verify) {
+      // =====================================================================
+      // VERIFY PATH (R <= 8): 100% deterministic GPU reduce + CPU L1-reused ASM!
+      // =====================================================================
+      auto* h_wk = static_cast<gpu::BatchedExpWork*>(h_batched_work_);
+      auto* h_rm = static_cast<gpu::RowPairMap*>(h_row_map_);
+      for (int r = 0; r < R; ++r) h_rm[r].count = 0;
+
+      int n_work = 0, total_pairs = 0;
+      int n_gu4 = 0, n_gu5 = 0, n_dn4 = 0, n_dn5 = 0;
+      int32_t* gu4 = h_work_sub_idx_;
+      int32_t* gu5 = h_work_sub_idx_ + kMaxBatchedWork;
+      int32_t* dn4 = h_work_sub_idx_ + 2 * kMaxBatchedWork;
+      int32_t* dn5 = h_work_sub_idx_ + 3 * kMaxBatchedWork;
+
+      // Map (tok, expert_id) -> pair_idx so RowPairMap follows exact router order k=0..7!
+      std::array<std::array<int32_t, spec::kTopK>, spec::kMaxVerifyRows> pair_of{};
+      for (int r = 0; r < R; ++r) pair_of[static_cast<size_t>(r)].fill(-1);
+
+      for (int e : gpu_exps) {
+        const DevExpert& de = lw.dev_exp[e];
+        const auto& vec = exp_routes[static_cast<size_t>(e)];
+        gpu::BatchedExpWork& wk = h_wk[n_work];
+        wk.gu_streams = de.gu_streams;
+        wk.gu_s_row = de.gu_s_row;
+        wk.gu_out_signs = de.gu_out_signs;
+        wk.dn_streams = de.dn_streams;
+        wk.dn_s_row = de.dn_s_row;
+        wk.dn_out_signs = de.dn_out_signs;
+        wk.dn_sign_in = de.dn_sign_in;
+        wk.gu_unit = de.gu_unit;
+        wk.dn_unit = de.dn_unit;
+        wk.pair_base = total_pairs;
+        wk.cnt = static_cast<int32_t>(vec.size());
+        wk.gu_code = (de.gu_code == CodeType::T5) ? 1 : 0;
+        wk.dn_code = (de.dn_code == CodeType::T5) ? 1 : 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+          wk.tok[i] = vec[i].tok;
+          wk.w[i] = vec[i].w;
+          const int pidx = total_pairs + static_cast<int>(i);
+          h_pair_to_work_[pidx] = n_work;
+          // Record in router slot for deterministic order
+          for (int k = 0; k < spec::kTopK; ++k) {
+            if (h_top_ids_[vec[i].tok * spec::kTopK + k] == e) {
+              pair_of[static_cast<size_t>(vec[i].tok)][static_cast<size_t>(k)] = pidx;
+              break;
+            }
+          }
+        }
+        if (wk.gu_code == 0) gu4[n_gu4++] = n_work; else gu5[n_gu5++] = n_work;
+        if (wk.dn_code == 0) dn4[n_dn4++] = n_work; else dn5[n_dn5++] = n_work;
+        total_pairs += wk.cnt;
+        ++n_work;
+      }
+
+      for (int r = 0; r < R; ++r) {
+        gpu::RowPairMap& rm = h_rm[r];
+        rm.count = 0;
+        for (int k = 0; k < spec::kTopK; ++k) {
+          const int pidx = pair_of[static_cast<size_t>(r)][static_cast<size_t>(k)];
+          if (pidx >= 0) {
+            const int id = h_top_ids_[r * spec::kTopK + k];
+            rm.pair_idx[rm.count] = pidx;
+            rm.dn_out_signs[rm.count] = lw.dev_exp[id].dn_out_signs;
+            rm.weight[rm.count] = h_top_w_[r * spec::kTopK + k];
+            ++rm.count;
+          }
+        }
+      }
+
+      if (total_pairs > 0) {
+        cuda_chk(cudaMemcpyAsync(d_batched_work_, h_batched_work_, n_work * sizeof(gpu::BatchedExpWork),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D bwork");
+        cuda_chk(cudaMemcpyAsync(d_work_sub_idx_, h_work_sub_idx_, 4 * kMaxBatchedWork * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D wsub");
+        cuda_chk(cudaMemcpyAsync(d_pair_to_work_, h_pair_to_work_, total_pairs * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D p2w");
+        cuda_chk(cudaMemcpyAsync(d_row_map_, h_row_map_, R * sizeof(gpu::RowPairMap),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D rmap");
+        gpu::launch_batched_moe_a8(
+            static_cast<const gpu::BatchedExpWork*>(d_batched_work_),
+            d_work_sub_idx_, n_gu4,
+            d_work_sub_idx_ + kMaxBatchedWork, n_gu5,
+            d_work_sub_idx_ + 2 * kMaxBatchedWork, n_dn4,
+            d_work_sub_idx_ + 3 * kMaxBatchedWork, n_dn5,
+            d_pair_to_work_, total_pairs, R,
+            d_x_i8_, d_x_sc_, d_x_sum_,
+            d_exp_gu_, d_dn_x_i8_, d_dn_x_sc_, d_dn_x_sum_,
+            d_moe_each_, static_cast<const gpu::RowPairMap*>(d_row_map_),
+            nullptr, false, d_moe_sum_, stream_main_);
+      } else {
+        ops::launch_zero_f32(d_moe_sum_, R * spec::kHiddenSize, stream_main_);
+      }
+
+      // Run cold experts on Zen 3 ASM concurrently (L1/L2 weight reuse across routed tokens!)
+      if (!cold_exps.empty()) {
+        if (cpu_sum_inflight_) {
+          cuda_chk(cudaEventSynchronize(ev_cpu_sum_sent_), "sync prev batch cpu_sum");
+          cpu_sum_inflight_ = false;
+        }
+        std::memset(h_cpu_moe_sum_, 0, static_cast<size_t>(R) * spec::kHiddenSize * sizeof(float));
+        bool row_rotated[spec::kMaxVerifyRows] = {};
+        const uint32_t* gu_sig = lw.host_exp[0].gu_sign_in;
+        for (int e : cold_exps) {
+          const HostExpert& he = lw.host_exp[e];
+          const auto& vec = exp_routes[static_cast<size_t>(e)];
+          const int cnt = static_cast<int>(vec.size());
+          const int8_t* x_ptrs[spec::kMaxVerifyRows];
+          float x_scs[spec::kMaxVerifyRows];
+          int32_t x_sums[spec::kMaxVerifyRows];
+          float* gu_ptrs[spec::kMaxVerifyRows];
+          const int8_t* dn_x_ptrs[spec::kMaxVerifyRows];
+          float* dn_y_ptrs[spec::kMaxVerifyRows];
+
+          for (int i = 0; i < cnt; ++i) {
+            const int r = vec[static_cast<size_t>(i)].tok;
+            if (!row_rotated[r]) {
+              cpu::rot_in_a8(h_moe_in_ + static_cast<size_t>(r) * spec::kHiddenSize, gu_sig,
+                             spec::kHiddenSize, 256, nullptr,
+                             b_cpu_xi8.data() + static_cast<size_t>(r) * spec::kHiddenSize,
+                             &b_cpu_xsc[static_cast<size_t>(r)], &b_cpu_xsum[static_cast<size_t>(r)]);
+              row_rotated[r] = true;
+            }
+            x_ptrs[i] = b_cpu_xi8.data() + static_cast<size_t>(r) * spec::kHiddenSize;
+            x_scs[i] = b_cpu_xsc[static_cast<size_t>(r)];
+            x_sums[i] = b_cpu_xsum[static_cast<size_t>(r)];
+            gu_ptrs[i] = b_cpu_gu.data() + static_cast<size_t>(i) * 2 * spec::kExpertFfnSize;
+          }
+          cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.gu_code, he.gu_streams, he.gu_s_row,
+                                         he.gu_unit, 2 * spec::kExpertFfnSize, spec::kHiddenSize,
+                                         cnt, x_ptrs, x_scs, x_sums, gu_ptrs);
+          for (int i = 0; i < cnt; ++i) {
+            cpu::inv_rot_out(gu_ptrs[i], he.gu_out_signs, 2 * spec::kExpertFfnSize, 64);
+            float* act = b_cpu_act.data() + static_cast<size_t>(i) * spec::kExpertFfnSize;
+            gelu_mul_avx2(gu_ptrs[i], gu_ptrs[i] + spec::kExpertFfnSize, act, spec::kExpertFfnSize);
+            int8_t* dqx = b_cpu_dni8.data() + static_cast<size_t>(i) * spec::kExpertFfnSize;
+            cpu::rot_in_a8(act, he.dn_sign_in, spec::kExpertFfnSize, 64, nullptr,
+                           dqx, &b_cpu_dnsc[static_cast<size_t>(i)], &b_cpu_dnsum[static_cast<size_t>(i)]);
+            dn_x_ptrs[i] = dqx;
+            dn_y_ptrs[i] = b_cpu_dn.data() + static_cast<size_t>(i) * spec::kHiddenSize;
+          }
+          cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.dn_code, he.dn_streams, he.dn_s_row,
+                                         he.dn_unit, spec::kHiddenSize, spec::kExpertFfnSize,
+                                         cnt, dn_x_ptrs, b_cpu_dnsc.data(), b_cpu_dnsum.data(), dn_y_ptrs);
+          for (int i = 0; i < cnt; ++i) {
+            cpu::inv_rot_out(dn_y_ptrs[i], he.dn_out_signs, spec::kHiddenSize, 128);
+            const int r = vec[static_cast<size_t>(i)].tok;
+            weighted_accum_avx2(h_cpu_moe_sum_ + static_cast<size_t>(r) * spec::kHiddenSize,
+                                dn_y_ptrs[i], vec[static_cast<size_t>(i)].w, spec::kHiddenSize);
+          }
+        }
+        cuda_chk(cudaMemcpyAsync(d_moe_tmp_, h_cpu_moe_sum_,
+                                 static_cast<size_t>(R) * spec::kHiddenSize * sizeof(float),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D batch cpu_moe");
+        cuda_chk(cudaEventRecord(ev_cpu_sum_sent_, stream_main_), "rec batch cpu_sum");
+        cpu_sum_inflight_ = true;
+        ops::launch_vec_add(d_moe_sum_, d_moe_tmp_, R * spec::kHiddenSize, stream_main_);
+      }
+    } else {
+      // =====================================================================
+      // LARGE PREFILL PATH (R >= 9): Wave GPU MoE + 3-Way PCIe Gen4 + CPU ASM!
+      // =====================================================================
+      ops::launch_zero_f32(d_moe_sum_, R * spec::kHiddenSize, stream_main_);
+
+      // A. Resident GPU experts in waves of <= kMaxBatchedPairs (256)
+      auto* h_wk = static_cast<gpu::BatchedExpWork*>(h_batched_work_);
+      int32_t* gu4 = h_work_sub_idx_;
+      int32_t* gu5 = h_work_sub_idx_ + kMaxBatchedWork;
+      int32_t* dn4 = h_work_sub_idx_ + 2 * kMaxBatchedWork;
+      int32_t* dn5 = h_work_sub_idx_ + 3 * kMaxBatchedWork;
+
+      int n_work = 0, total_pairs = 0;
+      int n_gu4 = 0, n_gu5 = 0, n_dn4 = 0, n_dn5 = 0;
+      auto flush_wave = [&]() {
+        if (total_pairs <= 0) return;
+        cuda_chk(cudaMemcpyAsync(d_batched_work_, h_batched_work_, n_work * sizeof(gpu::BatchedExpWork),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D prefill bwork");
+        cuda_chk(cudaMemcpyAsync(d_work_sub_idx_, h_work_sub_idx_, 4 * kMaxBatchedWork * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D prefill wsub");
+        cuda_chk(cudaMemcpyAsync(d_pair_to_work_, h_pair_to_work_, total_pairs * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D prefill p2w");
+        gpu::launch_batched_moe_a8(
+            static_cast<const gpu::BatchedExpWork*>(d_batched_work_),
+            d_work_sub_idx_, n_gu4,
+            d_work_sub_idx_ + kMaxBatchedWork, n_gu5,
+            d_work_sub_idx_ + 2 * kMaxBatchedWork, n_dn4,
+            d_work_sub_idx_ + 3 * kMaxBatchedWork, n_dn5,
+            d_pair_to_work_, total_pairs, R,
+            d_x_i8_, d_x_sc_, d_x_sum_,
+            d_exp_gu_, d_dn_x_i8_, d_dn_x_sc_, d_dn_x_sum_,
+            d_moe_each_, nullptr, nullptr, false, d_moe_sum_, stream_main_);
+        // Sync wave host descriptor reuse cleanly only if multiple waves needed
+        cuda_chk(cudaStreamSynchronize(stream_main_), "sync prefill wave");
+        n_work = total_pairs = n_gu4 = n_gu5 = n_dn4 = n_dn5 = 0;
+      };
+
+      for (int e : gpu_exps) {
+        const DevExpert& de = lw.dev_exp[e];
+        const auto& vec = exp_routes[static_cast<size_t>(e)];
+        for (size_t off = 0; off < vec.size(); off += 8) {
+          const int cnt = static_cast<int>(std::min<size_t>(8, vec.size() - off));
+          if (total_pairs + cnt > kMaxBatchedPairs || n_work >= kMaxBatchedWork) flush_wave();
+          gpu::BatchedExpWork& wk = h_wk[n_work];
+          wk.gu_streams = de.gu_streams;
+          wk.gu_s_row = de.gu_s_row;
+          wk.gu_out_signs = de.gu_out_signs;
+          wk.dn_streams = de.dn_streams;
+          wk.dn_s_row = de.dn_s_row;
+          wk.dn_out_signs = de.dn_out_signs;
+          wk.dn_sign_in = de.dn_sign_in;
+          wk.gu_unit = de.gu_unit;
+          wk.dn_unit = de.dn_unit;
+          wk.pair_base = total_pairs;
+          wk.cnt = cnt;
+          wk.gu_code = (de.gu_code == CodeType::T5) ? 1 : 0;
+          wk.dn_code = (de.dn_code == CodeType::T5) ? 1 : 0;
+          for (int i = 0; i < cnt; ++i) {
+            wk.tok[i] = vec[off + static_cast<size_t>(i)].tok;
+            wk.w[i] = vec[off + static_cast<size_t>(i)].w;
+            h_pair_to_work_[total_pairs + i] = n_work;
+          }
+          if (wk.gu_code == 0) gu4[n_gu4++] = n_work; else gu5[n_gu5++] = n_work;
+          if (wk.dn_code == 0) dn4[n_dn4++] = n_work; else dn5[n_dn5++] = n_work;
+          total_pairs += cnt;
+          ++n_work;
+        }
+      }
+      // Enqueue final GPU resident wave WITHOUT syncing so it overlaps with CPU/PCIe!
+      if (total_pairs > 0) {
+        cuda_chk(cudaMemcpyAsync(d_batched_work_, h_batched_work_, n_work * sizeof(gpu::BatchedExpWork),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D prefill bwork last");
+        cuda_chk(cudaMemcpyAsync(d_work_sub_idx_, h_work_sub_idx_, 4 * kMaxBatchedWork * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D prefill wsub last");
+        cuda_chk(cudaMemcpyAsync(d_pair_to_work_, h_pair_to_work_, total_pairs * sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, stream_main_), "H2D prefill p2w last");
+        gpu::launch_batched_moe_a8(
+            static_cast<const gpu::BatchedExpWork*>(d_batched_work_),
+            d_work_sub_idx_, n_gu4,
+            d_work_sub_idx_ + kMaxBatchedWork, n_gu5,
+            d_work_sub_idx_ + 2 * kMaxBatchedWork, n_dn4,
+            d_work_sub_idx_ + 3 * kMaxBatchedWork, n_dn5,
+            d_pair_to_work_, total_pairs, R,
+            d_x_i8_, d_x_sc_, d_x_sum_,
+            d_exp_gu_, d_dn_x_i8_, d_dn_x_sc_, d_dn_x_sum_,
+            d_moe_each_, nullptr, nullptr, false, d_moe_sum_, stream_main_);
+      }
+
+      // B. Cold RAM experts: stream heavy-cnt experts over PCIe Gen4 (double-buffered GPU compute!)
+      //    and light-cnt experts on CPU Zen 3 ASM!
+      if (!cold_exps.empty()) {
+        std::sort(cold_exps.begin(), cold_exps.end(), [&](int a, int b) {
+          return exp_routes[static_cast<size_t>(a)].size() > exp_routes[static_cast<size_t>(b)].size();
+        });
+        // Split: heavy experts (cnt >= 4, up to 60% of cold experts) -> PCIe Gen4 GPU staging; rest -> CPU ASM!
+        size_t n_pcie = 0;
+        if (!cfg_.all_cpu_experts) {
+          while (n_pcie < cold_exps.size() &&
+                 exp_routes[static_cast<size_t>(cold_exps[n_pcie])].size() >= 3) {
+            ++n_pcie;
+          }
+        }
+        // Run CPU-assigned light cold experts concurrently with resident GPU wave!
+        if (n_pcie < cold_exps.size()) {
+          if (cpu_sum_inflight_) {
+            cuda_chk(cudaEventSynchronize(ev_cpu_sum_sent_), "sync prefill cpu_sum");
+            cpu_sum_inflight_ = false;
+          }
+          std::memset(h_cpu_moe_sum_, 0, static_cast<size_t>(R) * spec::kHiddenSize * sizeof(float));
+          std::vector<uint8_t> row_rot(static_cast<size_t>(R), 0);
+          const uint32_t* gu_sig = lw.host_exp[0].gu_sign_in;
+          std::vector<const int8_t*> x_ptrs;
+          std::vector<float> x_scs;
+          std::vector<int32_t> x_sums;
+          std::vector<float*> gu_ptrs, dn_y_ptrs;
+          std::vector<const int8_t*> dn_x_ptrs;
+
+          for (size_t ci = n_pcie; ci < cold_exps.size(); ++ci) {
+            const int e = cold_exps[ci];
+            const HostExpert& he = lw.host_exp[e];
+            const auto& vec = exp_routes[static_cast<size_t>(e)];
+            const int cnt = static_cast<int>(vec.size());
+            x_ptrs.resize(cnt); x_scs.resize(cnt); x_sums.resize(cnt);
+            gu_ptrs.resize(cnt); dn_x_ptrs.resize(cnt); dn_y_ptrs.resize(cnt);
+            for (int i = 0; i < cnt; ++i) {
+              const int r = vec[static_cast<size_t>(i)].tok;
+              if (!row_rot[static_cast<size_t>(r)]) {
+                cpu::rot_in_a8(h_moe_in_ + static_cast<size_t>(r) * spec::kHiddenSize, gu_sig,
+                               spec::kHiddenSize, 256, nullptr,
+                               b_cpu_xi8.data() + static_cast<size_t>(r) * spec::kHiddenSize,
+                               &b_cpu_xsc[static_cast<size_t>(r)], &b_cpu_xsum[static_cast<size_t>(r)]);
+                row_rot[static_cast<size_t>(r)] = 1;
+              }
+              x_ptrs[i] = b_cpu_xi8.data() + static_cast<size_t>(r) * spec::kHiddenSize;
+              x_scs[i] = b_cpu_xsc[static_cast<size_t>(r)];
+              x_sums[i] = b_cpu_xsum[static_cast<size_t>(r)];
+              gu_ptrs[i] = b_cpu_gu.data() + static_cast<size_t>(i) * 2 * spec::kExpertFfnSize;
+            }
+            cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.gu_code, he.gu_streams, he.gu_s_row,
+                                           he.gu_unit, 2 * spec::kExpertFfnSize, spec::kHiddenSize,
+                                           cnt, x_ptrs.data(), x_scs.data(), x_sums.data(), gu_ptrs.data());
+            for (int i = 0; i < cnt; ++i) {
+              cpu::inv_rot_out(gu_ptrs[i], he.gu_out_signs, 2 * spec::kExpertFfnSize, 64);
+              float* act = b_cpu_act.data() + static_cast<size_t>(i) * spec::kExpertFfnSize;
+              gelu_mul_avx2(gu_ptrs[i], gu_ptrs[i] + spec::kExpertFfnSize, act, spec::kExpertFfnSize);
+              int8_t* dqx = b_cpu_dni8.data() + static_cast<size_t>(i) * spec::kExpertFfnSize;
+              cpu::rot_in_a8(act, he.dn_sign_in, spec::kExpertFfnSize, 64, nullptr,
+                             dqx, &b_cpu_dnsc[static_cast<size_t>(i)], &b_cpu_dnsum[static_cast<size_t>(i)]);
+              dn_x_ptrs[i] = dqx;
+              dn_y_ptrs[i] = b_cpu_dn.data() + static_cast<size_t>(i) * spec::kHiddenSize;
+            }
+            cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.dn_code, he.dn_streams, he.dn_s_row,
+                                           he.dn_unit, spec::kHiddenSize, spec::kExpertFfnSize,
+                                           cnt, dn_x_ptrs.data(), b_cpu_dnsc.data(), b_cpu_dnsum.data(), dn_y_ptrs.data());
+            for (int i = 0; i < cnt; ++i) {
+              cpu::inv_rot_out(dn_y_ptrs[i], he.dn_out_signs, spec::kHiddenSize, 128);
+              const int r = vec[static_cast<size_t>(i)].tok;
+              weighted_accum_avx2(h_cpu_moe_sum_ + static_cast<size_t>(r) * spec::kHiddenSize,
+                                  dn_y_ptrs[i], vec[static_cast<size_t>(i)].w, spec::kHiddenSize);
+            }
+          }
+          cuda_chk(cudaMemcpyAsync(d_moe_tmp_, h_cpu_moe_sum_,
+                                   static_cast<size_t>(R) * spec::kHiddenSize * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream_main_), "H2D prefill cpu_moe");
+          cuda_chk(cudaEventRecord(ev_cpu_sum_sent_, stream_main_), "rec prefill cpu_sum");
+          cpu_sum_inflight_ = true;
+          ops::launch_vec_add(d_moe_sum_, d_moe_tmp_, R * spec::kHiddenSize, stream_main_);
+        }
+
+        // Stream PCIe-assigned heavy cold experts via double-buffered d_stage_[0..1] (25 GB/s Gen4 x16!)
+        bool slot_used[2] = {false, false};
+        for (size_t pi = 0; pi < n_pcie; ++pi) {
+          const int buf = static_cast<int>(pi & 1);
+          if (slot_used[buf]) {
+            cuda_chk(cudaEventSynchronize(ev_gpu_stage_done_[buf]), "sync stage slot");
+          }
+          const int e = cold_exps[pi];
+          const HostExpert& he = lw.host_exp[e];
+          const auto& vec = exp_routes[static_cast<size_t>(e)];
+          const int cnt = static_cast<int>(vec.size());
+
+          // Pack expert into pinned h_stage_[buf]
+          uint64_t loff = 0;
+          auto pack = [&](const void* src, uint64_t nb) -> void* {
+            if (nb == 0 || !src) return nullptr;
+            std::memcpy(h_stage_[buf] + loff, src, static_cast<size_t>(nb));
+            void* dptr = d_stage_[buf] + loff;
+            loff += align64(nb);
+            return dptr;
+          };
+          auto* d_gu_s = static_cast<const uint32_t*>(pack(he.gu_streams, he.gu_stream_bytes));
+          auto* d_gu_sr = static_cast<const uint16_t*>(pack(he.gu_s_row, 2 * spec::kExpertFfnSize * sizeof(uint16_t)));
+          auto* d_gu_os = static_cast<const uint32_t*>(pack(he.gu_out_signs, he.gu_out_sign_bytes));
+          auto* d_dn_s = static_cast<const uint32_t*>(pack(he.dn_streams, he.dn_stream_bytes));
+          auto* d_dn_sr = static_cast<const uint16_t*>(pack(he.dn_s_row, spec::kHiddenSize * sizeof(uint16_t)));
+          auto* d_dn_os = static_cast<const uint32_t*>(pack(he.dn_out_signs, he.dn_out_sign_bytes));
+          auto* d_dn_is = static_cast<const uint32_t*>(pack(he.dn_sign_in, he.dn_in_sign_bytes));
+
+          cuda_chk(cudaMemcpyAsync(d_stage_[buf], h_stage_[buf], static_cast<size_t>(loff),
+                                   cudaMemcpyHostToDevice, stream_pcie_), "H2D stage exp");
+          cuda_chk(cudaEventRecord(ev_pcie_ready_[buf], stream_pcie_), "rec pcie ready");
+          cuda_chk(cudaStreamWaitEvent(stream_main_, ev_pcie_ready_[buf], 0), "wait pcie ready");
+
+          int32_t* h_st = h_staged_toks_ + static_cast<size_t>(buf) * spec::kMaxPrefillChunk;
+          float* h_sw = h_staged_ws_ + static_cast<size_t>(buf) * spec::kMaxPrefillChunk;
+          int32_t* d_st = d_staged_toks_ + static_cast<size_t>(buf) * spec::kMaxPrefillChunk;
+          float* d_sw = d_staged_ws_ + static_cast<size_t>(buf) * spec::kMaxPrefillChunk;
+          for (int i = 0; i < cnt; ++i) {
+            h_st[i] = vec[static_cast<size_t>(i)].tok;
+            h_sw[i] = vec[static_cast<size_t>(i)].w;
+          }
+          cuda_chk(cudaMemcpyAsync(d_st, h_st, cnt * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, stream_main_), "H2D stoks");
+          cuda_chk(cudaMemcpyAsync(d_sw, h_sw, cnt * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream_main_), "H2D sws");
+          gpu::launch_staged_expert_batch_a8(
+              he.gu_code, d_gu_s, d_gu_sr, d_gu_os, he.gu_unit,
+              he.dn_code, d_dn_s, d_dn_sr, d_dn_os, d_dn_is, he.dn_unit,
+              d_st, d_sw, cnt,
+              d_x_i8_, d_x_sc_, d_x_sum_,
+              d_exp_gu_, d_dn_x_i8_, d_dn_x_sc_, d_dn_x_sum_,
+              d_moe_each_, d_moe_sum_, stream_main_);
+          cuda_chk(cudaEventRecord(ev_gpu_stage_done_[buf], stream_main_), "rec gpu stage done");
+          slot_used[buf] = true;
+        }
+      }
+    }
+
+    // 2.7 Fused combine + mlp inv_rot(128) + scalar + NEXT layer norm+rot_in_a8(256) for all R rows!
+    const float* next_norm = (l + 1 < spec::kNumLayers) ? layers_[static_cast<size_t>(l + 1)].d_attn_norm : nullptr;
+    const uint32_t* next_sign_in = (l + 1 < spec::kNumLayers) ? layers_[static_cast<size_t>(l + 1)].d_q_sign_in : nullptr;
+    ops::launch_ffn_combine_next_fused(
+        d_x_, d_mlp_out_, lw.mlp_down.out_signs,
+        nullptr, 0, d_moe_sum_, true,
+        lw.d_ffn_post_norm_1, lw.d_ffn_post_norm_2, lw.d_ffn_post_norm,
+        lw.layer_scalar, R, spec::kHiddenSize, spec::kRmsNormEps,
+        next_norm, next_sign_in, d_x_i8_, d_x_sc_, d_x_sum_, nullptr, stream_main_);
+
+    if (is_verify && !cfg_.all_cpu_experts && first_cold_prom >= 0) {
+      maybe_promote_expert(l, first_cold_prom, nullptr, 0);
+    }
+  }
+  global_step_ += static_cast<uint64_t>(R);
+
+  // 3. Final norm (saving d_norm_ = d_tap_rows() for MTP!) + batched LM head argmax for last `n_logits_tail` rows
+  if (n_logits_tail > 0) {
+    const int tail_off = R - n_logits_tail;
+    gpu::launch_rms_norm_rot_in_a8(
+        d_x_ + static_cast<size_t>(tail_off) * spec::kHiddenSize,
+        d_final_norm_, d_lm_sign_in_,
+        n_logits_tail, spec::kHiddenSize, 256, spec::kRmsNormEps,
+        d_x_i8_, d_x_sc_, d_x_sum_, d_norm_, stream_main_);
+    ops::launch_plain8_lm_head_batch_argmax(
+        lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, n_logits_tail,
+        d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap,
+        d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
+    cuda_chk(cudaMemcpyAsync(h_next_tok_, d_lm_out_idx_, n_logits_tail * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, stream_main_), "D2H batch tok");
+    cuda_chk(cudaMemcpyAsync(h_max_logit_, d_lm_out_val_, n_logits_tail * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream_main_), "D2H batch logit");
+    cuda_chk(cudaStreamSynchronize(stream_main_), "sync batch");
+    cpu_sum_inflight_ = false;
+    if (next_tokens_out) {
+      for (int i = 0; i < n_logits_tail; ++i) next_tokens_out[i] = h_next_tok_[i];
+    }
+    if (max_logits_out) {
+      for (int i = 0; i < n_logits_tail; ++i) max_logits_out[i] = h_max_logit_[i];
+    }
+  } else {
+    cuda_chk(cudaStreamSynchronize(stream_main_), "sync prefill chunk");
+    cpu_sum_inflight_ = false;
+  }
+
+  stats_.prof.tokens += R;
+  cur_pos_ = pos0 + R;
+  return true;
+}
+
+bool Gemma4Engine::prefill_tokens(const int32_t* tokens, int n_tokens, int pos0,
+                                  int32_t* next_token_out, float* max_logit_out,
+                                  std::string* err) {
+  if (n_tokens <= 0) return true;
+  int done = 0;
+  while (done < n_tokens) {
+    const int chunk = std::min(spec::kMaxPrefillChunk, n_tokens - done);
+    const bool is_last = (done + chunk == n_tokens);
+    if (!step_batch(tokens + done, chunk, pos0 + done, is_last ? 1 : 0,
+                    is_last ? next_token_out : nullptr,
+                    is_last ? max_logit_out : nullptr, err)) {
+      return false;
+    }
+    done += chunk;
+  }
   return true;
 }
 

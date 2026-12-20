@@ -706,6 +706,654 @@ __global__ void grouped_dn_invrot128_sum_kernel(GroupedMoEParams p,
   d_moe_sum[row] = acc;
 }
 
+// ============================================================================
+// Phase 4C: Batched Plain8 GEMM (R<=8 dp4a weight-reuse + R>=9 sm_86 INT8 Tensor Core mma.sync!)
+// ============================================================================
+
+template <int kR, int kK = 0>
+__global__ void plain_mm_small_a8_kernel(const uint8_t* __restrict__ weights,
+                                         const uint16_t* __restrict__ scales,
+                                         int m, int k, int R,
+                                         const int8_t* __restrict__ x,
+                                         const float* __restrict__ xs,
+                                         const int32_t* __restrict__ xsum,
+                                         float* __restrict__ y,
+                                         int32_t* __restrict__ raw) {
+  const int r = blockIdx.x * warps + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (r >= m) return;
+  if constexpr (kK) k = kK;
+  const uint4* wrow = reinterpret_cast<const uint4*>(weights + size_t(r) * k);
+  const int chunks = k >> 4;
+  int acc[kR];
+#pragma unroll
+  for (int t = 0; t < kR; ++t) acc[t] = 0;
+
+#pragma unroll 2
+  for (int j = lane; j < chunks; j += 32) {
+    const uint4 w = __ldg(wrow + j);
+#pragma unroll
+    for (int t = 0; t < kR; ++t) {
+      if (t < R) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + size_t(t) * k) + j);
+        acc[t] = dot16(w, xv, acc[t]);
+      }
+    }
+  }
+  const float sr = row_scale(scales, r);
+#pragma unroll
+  for (int t = 0; t < kR; ++t) {
+    if (t < R) {
+      const int tot = __reduce_add_sync(full, acc[t]);
+      if (!lane) {
+        if (raw) raw[size_t(t) * m + r] = tot;
+        y[size_t(t) * m + r] = float(int64_t(tot) - 128LL * int64_t(xsum[t])) * xs[t] * sr;
+      }
+    }
+  }
+}
+
+// Ampere sm_86 INT8 Tensor Core GEMM: mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32
+// Block tile: BM=64 (4 warps x 16 rows), BN=32 (4 n=8 subtiles/warp), BK=32.
+// Bit-exact int32 accumulators vs dp4a, 162 TOPS Tensor Core compute for prefill (R >= 9)!
+__global__ void plain_mm_tc_a8_kernel(const uint8_t* __restrict__ weights,
+                                      const uint16_t* __restrict__ scales,
+                                      int m, int k, int R,
+                                      const int8_t* __restrict__ x,
+                                      const float* __restrict__ xs,
+                                      const int32_t* __restrict__ xsum,
+                                      float* __restrict__ y,
+                                      int32_t* __restrict__ raw) {
+  constexpr int kBN = 32;
+  __shared__ uint32_t sm_x[kBN][9];  // 32 rows x 8 u32 words (32 bytes) + 1 word pad
+
+  const int tid = threadIdx.x;  // 0..127 (4 warps)
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;      // 0..7
+  const int tg = lane & 3;      // 0..3
+
+  const int m0 = blockIdx.x * 64 + wid * 16;
+  const int r0 = blockIdx.y * kBN;
+
+  int d0[4] = {0, 0, 0, 0};
+  int d1[4] = {0, 0, 0, 0};
+  int d2[4] = {0, 0, 0, 0};
+  int d3[4] = {0, 0, 0, 0};
+
+  const bool row0_ok = (m0 + g) < m;
+  const bool row1_ok = (m0 + g + 8) < m;
+  const uint8_t* wptr0 = row0_ok ? (weights + size_t(m0 + g) * k) : nullptr;
+  const uint8_t* wptr1 = row1_ok ? (weights + size_t(m0 + g + 8) * k) : nullptr;
+
+  for (int kk = 0; kk < k; kk += 32) {
+    // Load X[r0..r0+31, kk..kk+31] into sm_x (256 u32 words / 128 threads = 2 words/thread)
+#pragma unroll
+    for (int s = 0; s < 2; ++s) {
+      const int idx = tid + s * 128;
+      const int rr = idx >> 3;  // 0..31
+      const int ww = idx & 7;   // 0..7
+      const int gr = r0 + rr;
+      sm_x[rr][ww] = (gr < R)
+                         ? __ldg(reinterpret_cast<const uint32_t*>(x + size_t(gr) * k + kk) + ww)
+                         : 0u;
+    }
+    __syncthreads();
+
+    uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    if (row0_ok) {
+      a0 = __ldg(reinterpret_cast<const uint32_t*>(wptr0 + kk) + tg);
+      a2 = __ldg(reinterpret_cast<const uint32_t*>(wptr0 + kk) + 4 + tg);
+    }
+    if (row1_ok) {
+      a1 = __ldg(reinterpret_cast<const uint32_t*>(wptr1 + kk) + tg);
+      a3 = __ldg(reinterpret_cast<const uint32_t*>(wptr1 + kk) + 4 + tg);
+    }
+
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+      const uint32_t b0 = sm_x[nt * 8 + g][tg];
+      const uint32_t b1 = sm_x[nt * 8 + g][4 + tg];
+      asm volatile(
+          "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+          "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+          : "+r"(d0[nt]), "+r"(d1[nt]), "+r"(d2[nt]), "+r"(d3[nt])
+          : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    }
+    __syncthreads();
+  }
+
+  const float sr0 = row0_ok ? row_scale(scales, m0 + g) : 0.0f;
+  const float sr1 = row1_ok ? row_scale(scales, m0 + g + 8) : 0.0f;
+#pragma unroll
+  for (int nt = 0; nt < 4; ++nt) {
+    const int c0 = r0 + nt * 8 + tg * 2;
+    const int c1 = c0 + 1;
+    if (c0 < R) {
+      const float xsc = xs[c0];
+      const int64_t bias = 128LL * int64_t(xsum[c0]);
+      if (row0_ok) {
+        if (raw) raw[size_t(c0) * m + (m0 + g)] = d0[nt];
+        y[size_t(c0) * m + (m0 + g)] = float(int64_t(d0[nt]) - bias) * xsc * sr0;
+      }
+      if (row1_ok) {
+        if (raw) raw[size_t(c0) * m + (m0 + g + 8)] = d2[nt];
+        y[size_t(c0) * m + (m0 + g + 8)] = float(int64_t(d2[nt]) - bias) * xsc * sr1;
+      }
+    }
+    if (c1 < R) {
+      const float xsc = xs[c1];
+      const int64_t bias = 128LL * int64_t(xsum[c1]);
+      if (row0_ok) {
+        if (raw) raw[size_t(c1) * m + (m0 + g)] = d1[nt];
+        y[size_t(c1) * m + (m0 + g)] = float(int64_t(d1[nt]) - bias) * xsc * sr0;
+      }
+      if (row1_ok) {
+        if (raw) raw[size_t(c1) * m + (m0 + g + 8)] = d3[nt];
+        y[size_t(c1) * m + (m0 + g + 8)] = float(int64_t(d3[nt]) - bias) * xsc * sr1;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// Phase 4C: Batched Packed MoE (decode each 16x16 FITQ tile ONCE for up to 8 tokens!)
+// ============================================================================
+
+template <bool T5>
+__global__ void batched_moe_gu_raw_kernel(const BatchedExpWork* __restrict__ work,
+                                          const int32_t* __restrict__ sub_idx,
+                                          const int8_t* __restrict__ x_i8,
+                                          const float* __restrict__ x_sc,
+                                          const int32_t* __restrict__ x_sum,
+                                          float* __restrict__ d_exp_gu_rot) {
+  constexpr int kWarps = 8;
+  constexpr int words = T5 ? 40 : 32;
+  constexpr int c256 = T5 ? 29312 : 7296;
+  constexpr int kTiles = 176;
+  __shared__ int partial[kWarps][16];
+
+  const BatchedExpWork wk = work[sub_idx[blockIdx.y]];
+  const int cnt = wk.cnt;
+  const int tid = threadIdx.x, warp = tid >> 5, lr = tid & 15;
+  const int band_id = blockIdx.x;
+  const int r = band_id * 16 + lr;
+  const uint32_t* band = wk.gu_streams + size_t(band_id) * kTiles * words;
+
+  int acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int pair = 2 * warp; pair < kTiles; pair += 2 * kWarps) {
+    const int col = pair + ((tid >> 4) & 1);
+    const uint4 w = decode_row<T5>(band + size_t(col) * words, lr);
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      if (t < cnt) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(x_i8 + size_t(wk.tok[t]) * 2816);
+        acc[t] = dot16(w, __ldg(x4 + col), acc[t]);
+      }
+    }
+  }
+
+  const float sr_u = (tid < 16) ? (row_scale(wk.gu_s_row, r) * wk.gu_unit) : 0.0f;
+  for (int t = 0; t < cnt; ++t) {
+    const int a = acc[t] + __shfl_xor_sync(full, acc[t], 16);
+    if (!(tid & 16)) partial[warp][lr] = a;
+    __syncthreads();
+    if (tid < 16) {
+      int tot = partial[0][lr];
+#pragma unroll
+      for (int i = 1; i < kWarps; ++i) tot += partial[i][lr];
+      const int tok_r = wk.tok[t];
+      const int64_t centered = 256LL * tot - int64_t(c256) * int64_t(x_sum[tok_r]);
+      d_exp_gu_rot[size_t(wk.pair_base + t) * 1408 + r] =
+          float(centered) * (1.0f / 256.0f) * x_sc[tok_r] * sr_u;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void batched_invrot_gelu_rot_a8_kernel(const BatchedExpWork* __restrict__ work,
+                                                  const int32_t* __restrict__ pair_to_work,
+                                                  const float* __restrict__ d_exp_gu_rot,
+                                                  int8_t* __restrict__ d_dn_x_i8,
+                                                  float* __restrict__ d_dn_x_sc,
+                                                  int32_t* __restrict__ d_dn_x_sum) {
+  constexpr int kM = 1408;
+  constexpr int kFfn = 704;
+  __shared__ float sm[kM];
+  __shared__ float peaks[warps];
+  __shared__ int partial[warps];
+
+  const int p = blockIdx.x;
+  const BatchedExpWork& wk = work[pair_to_work[p]];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const float* src = d_exp_gu_rot + size_t(p) * kM;
+  const uint32_t* gu_out_signs = wk.gu_out_signs;
+  const uint32_t* dn_sign_in = wk.dn_sign_in;
+
+  for (int i = tid; i < kM; i += threads) {
+    float v = src[i];
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+      float other = __shfl_xor_sync(full, v, h);
+      v = (i & h) ? other - v : v + other;
+    }
+    sm[i] = v;
+  }
+  __syncthreads();
+  for (int j = tid; j < kM / 2; j += threads) {
+    const int idx = j + (j & -32);
+    const float a = sm[idx];
+    const float b = sm[idx + 32];
+    sm[idx] = signed_value((a + b) * 0.125f, gu_out_signs, idx);
+    sm[idx + 32] = signed_value((a - b) * 0.125f, gu_out_signs, idx + 32);
+  }
+  __syncthreads();
+
+  for (int i = tid; i < kFfn; i += threads) {
+    const float g = sm[i];
+    const float u = sm[kFfn + i];
+    float v = 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g))) * u;
+    v = signed_value(v, dn_sign_in, i);
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+      float other = __shfl_xor_sync(full, v, h);
+      v = (i & h) ? other - v : v + other;
+    }
+    sm[i] = v;
+  }
+  __syncthreads();
+  for (int j = tid; j < kFfn / 2; j += threads) {
+    const int idx = j + (j & -32);
+    const float a = sm[idx];
+    const float b = sm[idx + 32];
+    sm[idx] = (a + b) * 0.125f;
+    sm[idx + 32] = (a - b) * 0.125f;
+  }
+  __syncthreads();
+
+  float peak = 0.0f;
+  for (int i = tid; i < kFfn; i += threads) peak = fmaxf(peak, fabsf(sm[i]));
+#pragma unroll
+  for (int h = 16; h; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+  if (!lane) peaks[warp] = peak;
+  __syncthreads();
+  peak = peaks[lane % warps];
+#pragma unroll
+  for (int h = warps / 2; h; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+
+  const float scale = peak / 127.0f;
+  int8_t* q_out = d_dn_x_i8 + size_t(p) * kFfn;
+  int sum = 0;
+  for (int i = tid; i < kFfn; i += threads) {
+    int v = scale > 0.0f ? __float2int_rn(sm[i] / scale) : 0;
+    v = max(-127, min(127, v));
+    q_out[i] = int8_t(v);
+    sum += v;
+  }
+  sum = __reduce_add_sync(full, sum);
+  if (!lane) partial[warp] = sum;
+  __syncthreads();
+  if (!warp) {
+    sum = __reduce_add_sync(full, lane < warps ? partial[lane] : 0);
+    if (!lane) {
+      d_dn_x_sc[p] = scale;
+      d_dn_x_sum[p] = sum;
+    }
+  }
+}
+
+template <bool T5>
+__global__ void batched_moe_dn_raw_kernel(const BatchedExpWork* __restrict__ work,
+                                          const int32_t* __restrict__ sub_idx,
+                                          const int8_t* __restrict__ d_dn_x_i8,
+                                          const float* __restrict__ d_dn_x_sc,
+                                          const int32_t* __restrict__ d_dn_x_sum,
+                                          float* __restrict__ d_moe_pair_rot) {
+  constexpr int kWarps = 8;
+  constexpr int words = T5 ? 40 : 32;
+  constexpr int c256 = T5 ? 29312 : 7296;
+  constexpr int kTiles = 44;
+  __shared__ int partial[kWarps][16];
+
+  const BatchedExpWork wk = work[sub_idx[blockIdx.y]];
+  const int cnt = wk.cnt;
+  const int tid = threadIdx.x, warp = tid >> 5, lr = tid & 15;
+  const int band_id = blockIdx.x;
+  const int r = band_id * 16 + lr;
+  const uint32_t* band = wk.dn_streams + size_t(band_id) * kTiles * words;
+
+  int acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int pair = 2 * warp; pair < kTiles; pair += 2 * kWarps) {
+    const int col = pair + ((tid >> 4) & 1);
+    const int tc = min(col, kTiles - 1);
+    const uint4 w = decode_row<T5>(band + size_t(tc) * words, lr);
+    if (col < kTiles) {
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        if (t < cnt) {
+          const uint4* x4 = reinterpret_cast<const uint4*>(d_dn_x_i8 + size_t(wk.pair_base + t) * 704);
+          acc[t] = dot16(w, __ldg(x4 + col), acc[t]);
+        }
+      }
+    }
+  }
+
+  const float sr_u = (tid < 16) ? (row_scale(wk.dn_s_row, r) * wk.dn_unit) : 0.0f;
+  for (int t = 0; t < cnt; ++t) {
+    const int a = acc[t] + __shfl_xor_sync(full, acc[t], 16);
+    if (!(tid & 16)) partial[warp][lr] = a;
+    __syncthreads();
+    if (tid < 16) {
+      int tot = partial[0][lr];
+#pragma unroll
+      for (int i = 1; i < kWarps; ++i) tot += partial[i][lr];
+      const int p = wk.pair_base + t;
+      const int64_t centered = 256LL * tot - int64_t(c256) * int64_t(d_dn_x_sum[p]);
+      d_moe_pair_rot[size_t(p) * 2816 + r] =
+          float(centered) * (1.0f / 256.0f) * d_dn_x_sc[p] * sr_u;
+    }
+    __syncthreads();
+  }
+}
+
+// Deterministic per-row inv_rot_out(128) * w + sum (+ optional CPU sum) for R<=8 verify!
+__global__ void batched_dn_invrot128_det_kernel(const RowPairMap* __restrict__ row_map,
+                                                const float* __restrict__ d_moe_pair_rot,
+                                                const float* __restrict__ d_moe_cpu,
+                                                bool has_cpu,
+                                                float* __restrict__ d_moe_sum) {
+  __shared__ float sm[128];
+  const int tid = threadIdx.x;  // 0..127
+  const int row = blockIdx.x * 128 + tid;
+  const int tok = blockIdx.y;
+  const RowPairMap& rm = row_map[tok];
+  float acc = has_cpu ? d_moe_cpu[size_t(tok) * 2816 + row] : 0.0f;
+
+  for (int k = 0; k < rm.count; ++k) {
+    float v = d_moe_pair_rot[size_t(rm.pair_idx[k]) * 2816 + row];
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+      float other = __shfl_xor_sync(full, v, h);
+      v = (tid & h) ? other - v : v + other;
+    }
+    sm[tid] = v;
+    __syncthreads();
+    if (tid < 64) {
+      const int idx = tid + (tid & -32);
+      const float a = sm[idx], b = sm[idx + 32];
+      sm[idx] = a + b;
+      sm[idx + 32] = a - b;
+    }
+    __syncthreads();
+    if (tid < 64) {
+      const float a = sm[tid], b = sm[tid + 64];
+      sm[tid] = a + b;
+      sm[tid + 64] = a - b;
+    }
+    __syncthreads();
+    constexpr float kInvSqrt128 = 0.08838834764831845f;
+    acc += signed_value(sm[tid] * kInvSqrt128, rm.dn_out_signs[k], row) * rm.weight[k];
+    __syncthreads();
+  }
+  d_moe_sum[size_t(tok) * 2816 + row] = acc;
+}
+
+// Scatter inv_rot_out(128) * w via atomicAdd into d_moe_sum[tok, 2816] (for R>=9 prefill & PCIe staged experts!)
+__global__ void batched_dn_invrot128_scatter_kernel(const BatchedExpWork* __restrict__ work,
+                                                    const int32_t* __restrict__ pair_to_work,
+                                                    const float* __restrict__ d_moe_pair_rot,
+                                                    float* __restrict__ d_moe_sum) {
+  __shared__ float sm[128];
+  const int tid = threadIdx.x;
+  const int row = blockIdx.x * 128 + tid;
+  const int p = blockIdx.y;
+  const BatchedExpWork& wk = work[pair_to_work[p]];
+  const int local_t = p - wk.pair_base;
+  const int tok = wk.tok[local_t];
+  const float w = wk.w[local_t];
+
+  float v = d_moe_pair_rot[size_t(p) * 2816 + row];
+#pragma unroll
+  for (int h = 1; h < 32; h *= 2) {
+    float other = __shfl_xor_sync(full, v, h);
+    v = (tid & h) ? other - v : v + other;
+  }
+  sm[tid] = v;
+  __syncthreads();
+  if (tid < 64) {
+    const int idx = tid + (tid & -32);
+    const float a = sm[idx], b = sm[idx + 32];
+    sm[idx] = a + b;
+    sm[idx + 32] = a - b;
+  }
+  __syncthreads();
+  if (tid < 64) {
+    const float a = sm[tid], b = sm[tid + 64];
+    sm[tid] = a + b;
+    sm[tid + 64] = a - b;
+  }
+  __syncthreads();
+  constexpr float kInvSqrt128 = 0.08838834764831845f;
+  const float out_v = signed_value(sm[tid] * kInvSqrt128, wk.dn_out_signs, row) * w;
+  atomicAdd(&d_moe_sum[size_t(tok) * 2816 + row], out_v);
+}
+
+// Single-expert staged kernels (zero work-array H2D needed for PCIe-staged cold prefill experts!)
+template <bool T5>
+__global__ void staged_exp_gu_kernel(const uint32_t* __restrict__ streams, const uint16_t* __restrict__ scales,
+                                     float unit, const int32_t* __restrict__ toks, int cnt,
+                                     const int8_t* __restrict__ x_i8, const float* __restrict__ x_sc,
+                                     const int32_t* __restrict__ x_sum, float* __restrict__ d_exp_gu_rot) {
+  constexpr int kWarps = 8;
+  constexpr int words = T5 ? 40 : 32;
+  constexpr int c256 = T5 ? 29312 : 7296;
+  constexpr int kTiles = 176;
+  __shared__ int partial[kWarps][16];
+
+  const int slice = blockIdx.y;
+  const int off = slice * 8;
+  const int n = min(8, cnt - off);
+  const int tid = threadIdx.x, warp = tid >> 5, lr = tid & 15;
+  const int band_id = blockIdx.x;
+  const int r = band_id * 16 + lr;
+  const uint32_t* band = streams + size_t(band_id) * kTiles * words;
+
+  int acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int ltok[8];
+#pragma unroll
+  for (int t = 0; t < 8; ++t) ltok[t] = (t < n) ? toks[off + t] : 0;
+
+  for (int pair = 2 * warp; pair < kTiles; pair += 2 * kWarps) {
+    const int col = pair + ((tid >> 4) & 1);
+    const uint4 w = decode_row<T5>(band + size_t(col) * words, lr);
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      if (t < n) {
+        const uint4* x4 = reinterpret_cast<const uint4*>(x_i8 + size_t(ltok[t]) * 2816);
+        acc[t] = dot16(w, __ldg(x4 + col), acc[t]);
+      }
+    }
+  }
+  const float sr_u = (tid < 16) ? (row_scale(scales, r) * unit) : 0.0f;
+  for (int t = 0; t < n; ++t) {
+    const int a = acc[t] + __shfl_xor_sync(full, acc[t], 16);
+    if (!(tid & 16)) partial[warp][lr] = a;
+    __syncthreads();
+    if (tid < 16) {
+      int tot = partial[0][lr];
+#pragma unroll
+      for (int i = 1; i < kWarps; ++i) tot += partial[i][lr];
+      const int tok_r = ltok[t];
+      const int64_t centered = 256LL * tot - int64_t(c256) * int64_t(x_sum[tok_r]);
+      d_exp_gu_rot[size_t(off + t) * 1408 + r] =
+          float(centered) * (1.0f / 256.0f) * x_sc[tok_r] * sr_u;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void staged_exp_mid_kernel(const uint32_t* __restrict__ gu_out_signs,
+                                      const uint32_t* __restrict__ dn_sign_in,
+                                      const float* __restrict__ d_exp_gu_rot,
+                                      int8_t* __restrict__ d_dn_x_i8,
+                                      float* __restrict__ d_dn_x_sc,
+                                      int32_t* __restrict__ d_dn_x_sum) {
+  constexpr int kM = 1408, kFfn = 704;
+  __shared__ float sm[kM];
+  __shared__ float peaks[warps];
+  __shared__ int partial[warps];
+  const int p = blockIdx.x;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const float* src = d_exp_gu_rot + size_t(p) * kM;
+
+  for (int i = tid; i < kM; i += threads) {
+    float v = src[i];
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+      float other = __shfl_xor_sync(full, v, h);
+      v = (i & h) ? other - v : v + other;
+    }
+    sm[i] = v;
+  }
+  __syncthreads();
+  for (int j = tid; j < kM / 2; j += threads) {
+    const int idx = j + (j & -32);
+    const float a = sm[idx], b = sm[idx + 32];
+    sm[idx] = signed_value((a + b) * 0.125f, gu_out_signs, idx);
+    sm[idx + 32] = signed_value((a - b) * 0.125f, gu_out_signs, idx + 32);
+  }
+  __syncthreads();
+  for (int i = tid; i < kFfn; i += threads) {
+    const float g = sm[i], u = sm[kFfn + i];
+    float v = 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g))) * u;
+    v = signed_value(v, dn_sign_in, i);
+#pragma unroll
+    for (int h = 1; h < 32; h *= 2) {
+      float other = __shfl_xor_sync(full, v, h);
+      v = (i & h) ? other - v : v + other;
+    }
+    sm[i] = v;
+  }
+  __syncthreads();
+  for (int j = tid; j < kFfn / 2; j += threads) {
+    const int idx = j + (j & -32);
+    const float a = sm[idx], b = sm[idx + 32];
+    sm[idx] = (a + b) * 0.125f;
+    sm[idx + 32] = (a - b) * 0.125f;
+  }
+  __syncthreads();
+  float peak = 0.0f;
+  for (int i = tid; i < kFfn; i += threads) peak = fmaxf(peak, fabsf(sm[i]));
+#pragma unroll
+  for (int h = 16; h; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+  if (!lane) peaks[warp] = peak;
+  __syncthreads();
+  peak = peaks[lane % warps];
+#pragma unroll
+  for (int h = warps / 2; h; h >>= 1) peak = fmaxf(peak, __shfl_xor_sync(full, peak, h));
+  const float scale = peak / 127.0f;
+  int8_t* q_out = d_dn_x_i8 + size_t(p) * kFfn;
+  int sum = 0;
+  for (int i = tid; i < kFfn; i += threads) {
+    int v = scale > 0.0f ? __float2int_rn(sm[i] / scale) : 0;
+    v = max(-127, min(127, v));
+    q_out[i] = int8_t(v);
+    sum += v;
+  }
+  sum = __reduce_add_sync(full, sum);
+  if (!lane) partial[warp] = sum;
+  __syncthreads();
+  if (!warp) {
+    sum = __reduce_add_sync(full, lane < warps ? partial[lane] : 0);
+    if (!lane) { d_dn_x_sc[p] = scale; d_dn_x_sum[p] = sum; }
+  }
+}
+
+template <bool T5>
+__global__ void staged_exp_dn_kernel(const uint32_t* __restrict__ streams, const uint16_t* __restrict__ scales,
+                                     float unit, int cnt,
+                                     const int8_t* __restrict__ d_dn_x_i8, const float* __restrict__ d_dn_x_sc,
+                                     const int32_t* __restrict__ d_dn_x_sum, float* __restrict__ d_moe_pair_rot) {
+  constexpr int kWarps = 8;
+  constexpr int words = T5 ? 40 : 32;
+  constexpr int c256 = T5 ? 29312 : 7296;
+  constexpr int kTiles = 44;
+  __shared__ int partial[kWarps][16];
+
+  const int off = blockIdx.y * 8;
+  const int n = min(8, cnt - off);
+  const int tid = threadIdx.x, warp = tid >> 5, lr = tid & 15;
+  const int band_id = blockIdx.x;
+  const int r = band_id * 16 + lr;
+  const uint32_t* band = streams + size_t(band_id) * kTiles * words;
+
+  int acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int pair = 2 * warp; pair < kTiles; pair += 2 * kWarps) {
+    const int col = pair + ((tid >> 4) & 1);
+    const int tc = min(col, kTiles - 1);
+    const uint4 w = decode_row<T5>(band + size_t(tc) * words, lr);
+    if (col < kTiles) {
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        if (t < n) {
+          const uint4* x4 = reinterpret_cast<const uint4*>(d_dn_x_i8 + size_t(off + t) * 704);
+          acc[t] = dot16(w, __ldg(x4 + col), acc[t]);
+        }
+      }
+    }
+  }
+  const float sr_u = (tid < 16) ? (row_scale(scales, r) * unit) : 0.0f;
+  for (int t = 0; t < n; ++t) {
+    const int a = acc[t] + __shfl_xor_sync(full, acc[t], 16);
+    if (!(tid & 16)) partial[warp][lr] = a;
+    __syncthreads();
+    if (tid < 16) {
+      int tot = partial[0][lr];
+#pragma unroll
+      for (int i = 1; i < kWarps; ++i) tot += partial[i][lr];
+      const int p = off + t;
+      const int64_t centered = 256LL * tot - int64_t(c256) * int64_t(d_dn_x_sum[p]);
+      d_moe_pair_rot[size_t(p) * 2816 + r] =
+          float(centered) * (1.0f / 256.0f) * d_dn_x_sc[p] * sr_u;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void staged_exp_scatter_kernel(const uint32_t* __restrict__ dn_out_signs,
+                                          const int32_t* __restrict__ toks, const float* __restrict__ ws,
+                                          const float* __restrict__ d_moe_pair_rot,
+                                          float* __restrict__ d_moe_sum) {
+  __shared__ float sm[128];
+  const int tid = threadIdx.x;
+  const int row = blockIdx.x * 128 + tid;
+  const int p = blockIdx.y;
+  float v = d_moe_pair_rot[size_t(p) * 2816 + row];
+#pragma unroll
+  for (int h = 1; h < 32; h *= 2) {
+    float other = __shfl_xor_sync(full, v, h);
+    v = (tid & h) ? other - v : v + other;
+  }
+  sm[tid] = v;
+  __syncthreads();
+  if (tid < 64) {
+    const int idx = tid + (tid & -32);
+    const float a = sm[idx], b = sm[idx + 32];
+    sm[idx] = a + b;
+    sm[idx + 32] = a - b;
+  }
+  __syncthreads();
+  if (tid < 64) {
+    const float a = sm[tid], b = sm[tid + 64];
+    sm[tid] = a + b;
+    sm[tid + 64] = a - b;
+  }
+  __syncthreads();
+  constexpr float kInvSqrt128 = 0.08838834764831845f;
+  const float out_v = signed_value(sm[tid] * kInvSqrt128, dn_out_signs, row) * ws[p];
+  atomicAdd(&d_moe_sum[size_t(toks[p]) * 2816 + row], out_v);
+}
+
 }  // namespace
 
 void launch_rot_in_f32(const float* x, const uint32_t* signs, int rows, int k,
@@ -842,6 +1490,100 @@ void launch_grouped_dn_invrot_sum(const GroupedMoEParams& p, const float* d_moe_
                                   const float* d_moe_cpu, bool has_cpu,
                                   float* d_moe_sum, cudaStream_t s) {
   grouped_dn_invrot128_sum_kernel<<<22, 128, 0, s>>>(p, d_moe_each, d_moe_cpu, has_cpu, d_moe_sum);
+}
+
+void launch_plain8_mm_a8(const uint8_t* d_u8, const uint16_t* d_s_row, int M, int K, int R,
+                         const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                         float* d_y_rot, cudaStream_t s, int32_t* d_acc_out) {
+  if (R <= 1) {
+    launch_plain8_gemv_a8(d_u8, d_s_row, M, K, d_x_i8, d_x_scale, d_x_sum, d_y_rot, s, d_acc_out);
+    return;
+  }
+  if (R <= 8) {
+    const int blocks = (M + warps - 1) / warps;
+    if (R <= 2) {
+      if (K == 2816) plain_mm_small_a8_kernel<2, 2816><<<blocks, threads, 0, s>>>(d_u8, d_s_row, M, K, R, d_x_i8, d_x_scale, d_x_sum, d_y_rot, d_acc_out);
+      else plain_mm_small_a8_kernel<2, 0><<<blocks, threads, 0, s>>>(d_u8, d_s_row, M, K, R, d_x_i8, d_x_scale, d_x_sum, d_y_rot, d_acc_out);
+    } else if (R <= 4) {
+      if (K == 2816) plain_mm_small_a8_kernel<4, 2816><<<blocks, threads, 0, s>>>(d_u8, d_s_row, M, K, R, d_x_i8, d_x_scale, d_x_sum, d_y_rot, d_acc_out);
+      else plain_mm_small_a8_kernel<4, 0><<<blocks, threads, 0, s>>>(d_u8, d_s_row, M, K, R, d_x_i8, d_x_scale, d_x_sum, d_y_rot, d_acc_out);
+    } else {
+      if (K == 2816) plain_mm_small_a8_kernel<8, 2816><<<blocks, threads, 0, s>>>(d_u8, d_s_row, M, K, R, d_x_i8, d_x_scale, d_x_sum, d_y_rot, d_acc_out);
+      else plain_mm_small_a8_kernel<8, 0><<<blocks, threads, 0, s>>>(d_u8, d_s_row, M, K, R, d_x_i8, d_x_scale, d_x_sum, d_y_rot, d_acc_out);
+    }
+    return;
+  }
+  // R >= 9: Ampere sm_86 INT8 Tensor Core mma.sync.aligned.m16n8k32 (162 TOPS!)
+  const dim3 grid((M + 63) / 64, (R + 31) / 32);
+  plain_mm_tc_a8_kernel<<<grid, 128, 0, s>>>(d_u8, d_s_row, M, K, R, d_x_i8, d_x_scale, d_x_sum, d_y_rot, d_acc_out);
+}
+
+void launch_batched_moe_a8(const BatchedExpWork* d_work, const int32_t* d_gu_t4_idx, int n_gu4,
+                           const int32_t* d_gu_t5_idx, int n_gu5,
+                           const int32_t* d_dn_t4_idx, int n_dn4,
+                           const int32_t* d_dn_t5_idx, int n_dn5,
+                           const int32_t* d_pair_to_work, int total_pairs, int R,
+                           const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                           float* d_exp_gu_rot, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
+                           float* d_moe_pair_rot,
+                           const RowPairMap* d_row_map,
+                           const float* d_moe_cpu, bool has_cpu,
+                           float* d_moe_sum, cudaStream_t s) {
+  if (total_pairs > 0) {
+    if (n_gu4 > 0) {
+      batched_moe_gu_raw_kernel<false><<<dim3(88, n_gu4), 256, 0, s>>>(
+          d_work, d_gu_t4_idx, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
+    }
+    if (n_gu5 > 0) {
+      batched_moe_gu_raw_kernel<true><<<dim3(88, n_gu5), 256, 0, s>>>(
+          d_work, d_gu_t5_idx, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
+    }
+    batched_invrot_gelu_rot_a8_kernel<<<total_pairs, 256, 0, s>>>(
+        d_work, d_pair_to_work, d_exp_gu_rot, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum);
+    if (n_dn4 > 0) {
+      batched_moe_dn_raw_kernel<false><<<dim3(176, n_dn4), 256, 0, s>>>(
+          d_work, d_dn_t4_idx, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
+    }
+    if (n_dn5 > 0) {
+      batched_moe_dn_raw_kernel<true><<<dim3(176, n_dn5), 256, 0, s>>>(
+          d_work, d_dn_t5_idx, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
+    }
+  }
+  if (d_row_map != nullptr) {
+    batched_dn_invrot128_det_kernel<<<dim3(22, R), 128, 0, s>>>(
+        d_row_map, d_moe_pair_rot, d_moe_cpu, has_cpu, d_moe_sum);
+  } else if (total_pairs > 0) {
+    batched_dn_invrot128_scatter_kernel<<<dim3(22, total_pairs), 128, 0, s>>>(
+        d_work, d_pair_to_work, d_moe_pair_rot, d_moe_sum);
+  }
+}
+
+void launch_staged_expert_batch_a8(CodeType gu_code, const uint32_t* gu_streams, const uint16_t* gu_s_row,
+                                   const uint32_t* gu_out_signs, float gu_unit,
+                                   CodeType dn_code, const uint32_t* dn_streams, const uint16_t* dn_s_row,
+                                   const uint32_t* dn_out_signs, const uint32_t* dn_sign_in, float dn_unit,
+                                   const int32_t* d_toks, const float* d_ws, int cnt,
+                                   const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                                   float* d_exp_gu_rot, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
+                                   float* d_moe_pair_rot, float* d_moe_sum, cudaStream_t s) {
+  if (cnt <= 0) return;
+  const int n_slices = (cnt + 7) / 8;
+  if (gu_code == CodeType::T5) {
+    staged_exp_gu_kernel<true><<<dim3(88, n_slices), 256, 0, s>>>(
+        gu_streams, gu_s_row, gu_unit, d_toks, cnt, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
+  } else {
+    staged_exp_gu_kernel<false><<<dim3(88, n_slices), 256, 0, s>>>(
+        gu_streams, gu_s_row, gu_unit, d_toks, cnt, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
+  }
+  staged_exp_mid_kernel<<<cnt, 256, 0, s>>>(gu_out_signs, dn_sign_in, d_exp_gu_rot, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum);
+  if (dn_code == CodeType::T5) {
+    staged_exp_dn_kernel<true><<<dim3(176, n_slices), 256, 0, s>>>(
+        dn_streams, dn_s_row, dn_unit, cnt, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
+  } else {
+    staged_exp_dn_kernel<false><<<dim3(176, n_slices), 256, 0, s>>>(
+        dn_streams, dn_s_row, dn_unit, cnt, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
+  }
+  staged_exp_scatter_kernel<<<dim3(22, cnt), 128, 0, s>>>(dn_out_signs, d_toks, d_ws, d_moe_pair_rot, d_moe_sum);
 }
 
 }  // namespace g4x::gpu

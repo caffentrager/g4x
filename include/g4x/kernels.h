@@ -68,6 +68,12 @@ void packed_gemv_f32_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* s
                                 float unit, int M, int K,
                                 const float* x_rot, float* y_rot_out);
 
+// Multi-threaded pre-rotated A8 batched matmul for cnt tokens sharing the same expert (L1/L2 weight reuse).
+void packed_gemm_a8_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* streams, const uint16_t* s_row,
+                               float unit, int M, int K, int cnt,
+                               const int8_t* const* x_i8_ptrs, const float* x_scales, const int32_t* x_sums,
+                               float* const* y_rot_ptrs);
+
 }  // namespace g4x::cpu
 
 namespace g4x::gpu {
@@ -155,5 +161,67 @@ void launch_grouped_moe_a8(const GroupedMoEParams& p,
 void launch_grouped_dn_invrot_sum(const GroupedMoEParams& p, const float* d_moe_each,
                                   const float* d_moe_cpu, bool has_cpu,
                                   float* d_moe_sum, cudaStream_t s);
+
+// ============================================================================
+// Phase 4C: Batched Plain8 GEMM (R=1..256: dp4a weight-reuse for R<=8, sm_86 INT8 Tensor Core mma.sync for R>=9!)
+// ============================================================================
+void launch_plain8_mm_a8(const uint8_t* d_u8, const uint16_t* d_s_row, int M, int K, int R,
+                         const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                         float* d_y_rot, cudaStream_t s, int32_t* d_acc_out = nullptr);
+
+// Batched Packed MoE work-item descriptor (each item processes up to 8 tokens routed to ONE resident expert,
+// decoding each 16x16 FITQ tile ONCE for all `cnt` tokens!).
+struct alignas(16) BatchedExpWork {
+  const uint32_t* gu_streams;
+  const uint16_t* gu_s_row;
+  const uint32_t* gu_out_signs;
+  const uint32_t* dn_streams;
+  const uint16_t* dn_s_row;
+  const uint32_t* dn_out_signs;
+  const uint32_t* dn_sign_in;
+  float gu_unit;
+  float dn_unit;
+  int32_t pair_base;  // offset in [0..total_gpu_pairs) for this work item's cnt pairs
+  int32_t cnt;        // 1..8 tokens in this work item
+  int32_t tok[8];     // batch row index r in [0..R-1]
+  float w[8];         // router weight
+  uint8_t gu_code;    // 0=T4, 1=T5
+  uint8_t dn_code;    // 0=T4, 1=T5
+  uint16_t pad;
+};
+
+// Per-row deterministic reduction entry (for verify R<=8 bit-exact parity with R=1!)
+struct alignas(16) RowPairMap {
+  int32_t count;
+  int32_t pair_idx[8];
+  const uint32_t* dn_out_signs[8];
+  float weight[8];
+};
+
+// Launch batched GPU MoE over `n_items` work items (`total_pairs` routed token-expert pairs).
+// - If `d_row_map != nullptr` (R <= 8 verify), uses 100% deterministic per-row reduction (bit-exact with R=1).
+// - If `d_row_map == nullptr` (R >= 9 prefill), scatters via atomicAdd directly into d_moe_sum[R, 2816].
+void launch_batched_moe_a8(const BatchedExpWork* d_work, const int32_t* d_gu_t4_idx, int n_gu4,
+                           const int32_t* d_gu_t5_idx, int n_gu5,
+                           const int32_t* d_dn_t4_idx, int n_dn4,
+                           const int32_t* d_dn_t5_idx, int n_dn5,
+                           const int32_t* d_pair_to_work, int total_pairs, int R,
+                           const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                           float* d_exp_gu_rot, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
+                           float* d_moe_pair_rot,
+                           const RowPairMap* d_row_map,
+                           const float* d_moe_cpu, bool has_cpu,
+                           float* d_moe_sum, cudaStream_t s);
+
+// Single-expert batched GPU execution (for PCIe-staged cold experts during large R>=16 prefill!):
+// Computes ALL `cnt` tokens (in slices of 8) for ONE staged expert and atomicAdds into d_moe_sum[tok, 2816].
+void launch_staged_expert_batch_a8(CodeType gu_code, const uint32_t* gu_streams, const uint16_t* gu_s_row,
+                                   const uint32_t* gu_out_signs, float gu_unit,
+                                   CodeType dn_code, const uint32_t* dn_streams, const uint16_t* dn_s_row,
+                                   const uint32_t* dn_out_signs, const uint32_t* dn_sign_in, float dn_unit,
+                                   const int32_t* d_toks, const float* d_ws, int cnt,
+                                   const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                                   float* d_exp_gu_rot, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
+                                   float* d_moe_pair_rot, float* d_moe_sum, cudaStream_t s);
 
 }  // namespace g4x::gpu
