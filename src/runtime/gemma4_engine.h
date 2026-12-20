@@ -23,6 +23,7 @@ struct EngineConfig {
   int vram_budget_mib = 7650;  // Safe upper bound on Linux 8 GiB RTX 3070 (~350+ MiB free headroom)
   int cpu_threads = spec::kCpuPhysCores;
   bool exact_f32 = false;      // Exact FP32 reference path (for parity check)
+  bool kv_fp16 = false;        // Default false = INT8 SWA + single-buffer INT8 k_eq_v Global (4x smaller!)
   bool all_cpu_experts = false;
   bool profile = false;
   bool verbose = true;
@@ -193,9 +194,13 @@ class Gemma4Engine {
     uint64_t exp_last_step[spec::kNumExperts] = {};
     int32_t exp_miss_streak[spec::kNumExperts] = {};
 
-    // KV Cache (FP16)
+    // KV Cache (default INT8 + single-buffer k_eq_v on Global; optional legacy FP16 via --kv-fp16)
     __half* d_k_cache = nullptr;
     __half* d_v_cache = nullptr;
+    int8_t* d_k_i8 = nullptr;
+    __half* d_k_sc = nullptr;
+    int8_t* d_v_i8 = nullptr;
+    __half* d_v_sc = nullptr;
     int kv_cap = 0;
     int window = 0;
   };
@@ -273,6 +278,7 @@ class Gemma4Engine {
   int32_t* d_lm_blk_idx_ = nullptr;
   float* d_lm_out_val_ = nullptr;
   int32_t* d_lm_out_idx_ = nullptr;
+  float* d_attn_split_buf_ = nullptr;  // [16 * kAttnMaxSplits * (512 + 2)] for long-ctx Split-K attention
 
   // Double-buffered PCIe staging slots (unused when zero-stall async promote active, kept for Phase 3-C)
   uint8_t* d_stage_[2] = {nullptr, nullptr};

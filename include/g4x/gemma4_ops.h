@@ -84,12 +84,43 @@ void launch_ffn_combine_next_fused(float* d_x, const float* d_mlp_rot, const uin
                                    int8_t* d_next_x_i8, float* d_next_x_sc, int32_t* d_next_x_sum,
                                    float* d_next_norm_out, cudaStream_t s);
 
-// Unscaled GQA decode attention (Gemma 4 attn_scale = 1.0f!).
-// Attends over ring positions [max(0, pos - window + 1) .. pos] (if window > 0) or [0 .. pos] (if window == 0).
-// One block per query head; online softmax in FP32 reading FP16 KV cache.
+// Legacy FP16 KV decode attention (kept for --kv-fp16 A/B parity comparison)
 void launch_gqa_decode_attn(const float* d_q, const __half* d_k_cache, const __half* d_v_cache,
                             int n_q, int n_kv, int hd, int pos, int kv_cap, int window,
                             float* d_out, cudaStream_t s);
+
+// Batched (R >= 1) QK norm + RoPE + INT8 KV store (supports fused inv_rot_out(128) & single-buffer k_eq_v!):
+// - Positions for row r in [0..R-1]: pos = pos0 + r, slot = pos % kv_cap.
+// - If k_eq_v == true (Global layer): stores ONLY V_normed in d_v_i8 / d_v_sc (4x smaller than FP16 K+V!).
+// - If k_eq_v == false (SWA layer): stores K in d_k_i8 / d_k_sc and V in d_v_i8 / d_v_sc.
+void launch_qk_norm_rope_kv_store_i8(const float* d_q_raw, const float* d_k_raw, const float* d_v_raw,
+                                     const float* d_q_norm, const float* d_k_norm,
+                                     int R, int n_q, int n_kv, int hd, int rot_pairs,
+                                     float eps, int pos0, int kv_cap, bool k_eq_v,
+                                     float* d_q_out,
+                                     int8_t* d_k_i8, __half* d_k_sc,
+                                     int8_t* d_v_i8, __half* d_v_sc,
+                                     cudaStream_t s,
+                                     const uint32_t* d_q_out_signs = nullptr,
+                                     const uint32_t* d_k_out_signs = nullptr,
+                                     const uint32_t* d_v_out_signs = nullptr,
+                                     int q_row_stride = 0, int kv_row_stride = 0);
+
+// Unified unscaled GQA Attention reading INT8 KV (SWA K+V or Global single-buffer k_eq_v with on-the-fly RoPE!).
+// - Supports R >= 1 causal rows (row r attends up to `kv_end0 + r`; for MTP drafter pass R=1, kv_end0=seen).
+// - When R == 1 and attended length > 512 and d_split_buf != nullptr, uses multi-block Split-K across all 46 SMs!
+inline constexpr int kAttnMaxSplits = 8;
+void launch_gqa_attn_i8(const float* d_q,
+                        const int8_t* d_k_i8, const __half* d_k_sc,
+                        const int8_t* d_v_i8, const __half* d_v_sc,
+                        const float* d_k_norm,  // required when k_eq_v == true
+                        int R, int n_q, int n_kv, int hd, int kv_end0, int kv_cap, int window, bool k_eq_v,
+                        float* d_out, float* d_split_buf, cudaStream_t s);
+
+// Helper for MTP drafter: Q-only RMSNorm + RoPE(pos) (no KV store).
+void launch_q_norm_rope_only(const float* d_q_raw, const float* d_q_norm,
+                             int n_q, int hd, int rot_pairs, float eps, int pos,
+                             float* d_q_out, cudaStream_t s);
 
 // Gemma 4 MoE Router (single token):
 // tmp = rms_norm_unit(d_attn_out) * (1/sqrt(hidden)) * d_router_scale

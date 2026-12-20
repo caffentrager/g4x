@@ -410,7 +410,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
     lw.rot_pairs = lw.is_global ? spec::kGlobalRotPairs : (lw.hd / 2);
     lw.rope_theta = lw.is_global ? spec::kGlobalRopeTheta : spec::kSwaRopeTheta;
     lw.window = lw.is_global ? 0 : spec::kSwaWindow;
-    lw.kv_cap = lw.is_global ? cfg.max_ctx : spec::kSwaWindow;
+    lw.kv_cap = lw.is_global ? cfg.max_ctx : spec::kSwaKvCap;
 
     float* mean_ptr = (l == 0) ? &stats_.layer0_norm_mean : nullptr;
     lw.d_attn_norm = upload_bf16_as_f32(p + "input_layernorm.weight", &stats_.non_expert_vram_bytes, mean_ptr);
@@ -466,11 +466,28 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
     // Shared expert gate_up input signs
     lw.d_exp_gu_sign_in = upload_signs("L" + std::to_string(l) + ".in.experts.gate_up", &stats_.non_expert_vram_bytes);
 
-    // KV cache (FP16)
-    const size_t kv_bytes = static_cast<size_t>(lw.kv_cap) * lw.n_kv * lw.hd * sizeof(__half);
-    lw.d_k_cache = static_cast<__half*>(d_alloc(kv_bytes));
-    lw.d_v_cache = static_cast<__half*>(d_alloc(kv_bytes));
-    stats_.kv_vram_bytes += 2 * kv_bytes;
+    // KV cache (INT8 + single-buffer k_eq_v on Global by default, or legacy FP16 via --kv-fp16)
+    if (cfg.kv_fp16) {
+      const size_t kv_bytes = static_cast<size_t>(lw.kv_cap) * lw.n_kv * lw.hd * sizeof(__half);
+      lw.d_k_cache = static_cast<__half*>(d_alloc(kv_bytes));
+      lw.d_v_cache = static_cast<__half*>(d_alloc(kv_bytes));
+      stats_.kv_vram_bytes += 2 * kv_bytes;
+    } else {
+      const size_t data_bytes = static_cast<size_t>(lw.kv_cap) * lw.n_kv * lw.hd * sizeof(int8_t);
+      const size_t sc_bytes = static_cast<size_t>(lw.kv_cap) * lw.n_kv * sizeof(__half);
+      if (lw.is_global) {
+        // Single-buffer k_eq_v: store ONLY V_normed INT8 (4x smaller than FP16 K+V!)
+        lw.d_v_i8 = static_cast<int8_t*>(d_alloc(data_bytes));
+        lw.d_v_sc = static_cast<__half*>(d_alloc(sc_bytes));
+        stats_.kv_vram_bytes += data_bytes + sc_bytes;
+      } else {
+        lw.d_k_i8 = static_cast<int8_t*>(d_alloc(data_bytes));
+        lw.d_k_sc = static_cast<__half*>(d_alloc(sc_bytes));
+        lw.d_v_i8 = static_cast<int8_t*>(d_alloc(data_bytes));
+        lw.d_v_sc = static_cast<__half*>(d_alloc(sc_bytes));
+        stats_.kv_vram_bytes += 2 * (data_bytes + sc_bytes);
+      }
+    }
   }
 
   // Startup sanity check on RMSNorm weight convention!
@@ -524,6 +541,8 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   d_lm_blk_idx_ = static_cast<int32_t*>(salloc(ops::kLmArgmaxMaxBlocks * sizeof(int32_t)));
   d_lm_out_val_ = static_cast<float*>(salloc(sizeof(float)));
   d_lm_out_idx_ = static_cast<int32_t*>(salloc(sizeof(int32_t)));
+  d_attn_split_buf_ = static_cast<float*>(
+      salloc(static_cast<size_t>(spec::kNumHeads) * ops::kAttnMaxSplits * (spec::kGlobalHeadDim + 2) * sizeof(float)));
   stage_cap_bytes_ = 0;
 
   // Pinned host buffers
@@ -920,16 +939,29 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
       }
       if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
 
-      ops::launch_qk_norm_rope_kv_store(
-          d_q_raw_, d_k_raw_, lw.is_global ? nullptr : d_v_raw_,
-          lw.d_q_norm, lw.d_k_norm,
-          spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs, lw.rope_theta,
-          spec::kRmsNormEps, pos, lw.kv_cap, lw.is_global,
-          d_q_rot_, lw.d_k_cache, lw.d_v_cache, stream_main_);
-      ops::launch_gqa_decode_attn(
-          d_q_rot_, lw.d_k_cache, lw.d_v_cache,
-          spec::kNumHeads, lw.n_kv, lw.hd, pos, lw.kv_cap, lw.window,
-          d_attn_out_, stream_main_);
+      if (cfg_.kv_fp16) {
+        ops::launch_qk_norm_rope_kv_store(
+            d_q_raw_, d_k_raw_, lw.is_global ? nullptr : d_v_raw_,
+            lw.d_q_norm, lw.d_k_norm,
+            spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs, lw.rope_theta,
+            spec::kRmsNormEps, pos, lw.kv_cap, lw.is_global,
+            d_q_rot_, lw.d_k_cache, lw.d_v_cache, stream_main_);
+        ops::launch_gqa_decode_attn(
+            d_q_rot_, lw.d_k_cache, lw.d_v_cache,
+            spec::kNumHeads, lw.n_kv, lw.hd, pos, lw.kv_cap, lw.window,
+            d_attn_out_, stream_main_);
+      } else {
+        ops::launch_qk_norm_rope_kv_store_i8(
+            d_q_raw_, d_k_raw_, lw.is_global ? nullptr : d_v_raw_,
+            lw.d_q_norm, lw.d_k_norm,
+            1, spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs,
+            spec::kRmsNormEps, pos, lw.kv_cap, lw.is_global,
+            d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, stream_main_);
+        ops::launch_gqa_attn_i8(
+            d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
+            1, spec::kNumHeads, lw.n_kv, lw.hd, pos, lw.kv_cap, lw.window, lw.is_global,
+            d_attn_out_, d_attn_split_buf_, stream_main_);
+      }
       if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_kv_ms += ms_since(tp); tp = now(); }
 
       run_plain8(lw.o_proj, d_attn_out_, d_o_out_);
@@ -1015,21 +1047,35 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
                                d_x_i8_, d_x_sc_, d_x_sum_, d_qkv_raw_, stream_main_);
     if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
 
-    // 2. Fused inv_rot_out(128) + QK norm + precomputed RoPE + KV store + vectorized GQA decode attention
+    // 2. Fused inv_rot_out(128) + QK norm + precomputed RoPE + INT8/k_eq_v KV store + GQA decode attention
     const float* d_q_ptr = d_qkv_raw_;
     const float* d_k_ptr = d_qkv_raw_ + lw.q_proj.M;
     const float* d_v_ptr = lw.is_global ? nullptr : (d_k_ptr + lw.k_proj.M);
-    ops::launch_qk_norm_rope_kv_store(
-        d_q_ptr, d_k_ptr, d_v_ptr,
-        lw.d_q_norm, lw.d_k_norm,
-        spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs, lw.rope_theta,
-        spec::kRmsNormEps, pos, lw.kv_cap, lw.is_global,
-        d_q_rot_, lw.d_k_cache, lw.d_v_cache, stream_main_,
-        lw.q_proj.out_signs, lw.k_proj.out_signs, lw.is_global ? nullptr : lw.v_proj.out_signs);
-    ops::launch_gqa_decode_attn(
-        d_q_rot_, lw.d_k_cache, lw.d_v_cache,
-        spec::kNumHeads, lw.n_kv, lw.hd, pos, lw.kv_cap, lw.window,
-        d_attn_out_, stream_main_);
+    if (cfg_.kv_fp16) {
+      ops::launch_qk_norm_rope_kv_store(
+          d_q_ptr, d_k_ptr, d_v_ptr,
+          lw.d_q_norm, lw.d_k_norm,
+          spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs, lw.rope_theta,
+          spec::kRmsNormEps, pos, lw.kv_cap, lw.is_global,
+          d_q_rot_, lw.d_k_cache, lw.d_v_cache, stream_main_,
+          lw.q_proj.out_signs, lw.k_proj.out_signs, lw.is_global ? nullptr : lw.v_proj.out_signs);
+      ops::launch_gqa_decode_attn(
+          d_q_rot_, lw.d_k_cache, lw.d_v_cache,
+          spec::kNumHeads, lw.n_kv, lw.hd, pos, lw.kv_cap, lw.window,
+          d_attn_out_, stream_main_);
+    } else {
+      ops::launch_qk_norm_rope_kv_store_i8(
+          d_q_ptr, d_k_ptr, d_v_ptr,
+          lw.d_q_norm, lw.d_k_norm,
+          1, spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs,
+          spec::kRmsNormEps, pos, lw.kv_cap, lw.is_global,
+          d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, stream_main_,
+          lw.q_proj.out_signs, lw.k_proj.out_signs, lw.is_global ? nullptr : lw.v_proj.out_signs);
+      ops::launch_gqa_attn_i8(
+          d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
+          1, spec::kNumHeads, lw.n_kv, lw.hd, pos, lw.kv_cap, lw.window, lw.is_global,
+          d_attn_out_, d_attn_split_buf_, stream_main_);
+    }
     if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_kv_ms += ms_since(tp); tp = now(); }
 
     // 3. O projection (rot_in=4096/8192 -> plain8 -> d_o_out_ rotated) + 5-in-1 post_o_fused!

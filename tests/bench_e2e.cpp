@@ -27,6 +27,7 @@ int main(int argc, char** argv) {
     else if (a == "--ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);
     else if (a == "--vram-budget" && i + 1 < argc) cfg.vram_budget_mib = std::atoi(argv[++i]);
     else if (a == "--exact") cfg.exact_f32 = true;
+    else if (a == "--kv-fp16") cfg.kv_fp16 = true;
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--profile") cfg.profile = true;
   }
