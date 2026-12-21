@@ -12,6 +12,8 @@ enum class GgmlType : uint32_t {
   F16 = 1,
   Q4_0 = 2,
   Q8_0 = 8,
+  Q2_K = 10,
+  Q4_K = 12,
   BF16 = 30,
 };
 

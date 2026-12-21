@@ -29,10 +29,11 @@ Generates a `60 KiB` v2 profile (`ko_chat.g4xp`) containing both expert hit coun
   ```bash
   ./build/g4x-serve \
     --model /path/to/gemma4-heretic-fitq-4.5bpw \
-    --mtp /path/to/mtp-gemma-4-26B-A4B-it.gguf \
+    --mtp /path/to/gemma-4-26B-A4B-it-mtp-fresh-astra.gguf \
     --expert-profile /path/to/gemma4-heretic-fitq-4.5bpw/ko_chat.g4xp \
     --expert-profile-ro --host 127.0.0.1 --port 8080 --ctx 16384
   ```
+  *Recommended `--mtp` drafter*: [`oneiron-dev/gemma-4-26B-A4B-it-MTP-v1-GGUF`](https://huggingface.co/oneiron-dev/gemma-4-26B-A4B-it-MTP-v1-GGUF) (`gemma-4-26B-A4B-it-mtp-fresh-astra.gguf`, `192.1 MiB`, 12.4K on-policy distillation). `MtpDrafter` natively loads `Q4_0`, `Q4_K`, `Q2_K`, `Q8_0`, `F16`, `BF16`, and `F32` MTP GGUF files by repacking non-`Q4_0` weights into the same `100.3 MiB` FR-Spec 32K split-`Q4_0` VRAM slab at load time.
 - **Preset B — Recommended Fast Korean Chat (`--vram-mixed 480`, HOBBIT-VRAM, `Med5=183.15`)**
   Add `--vram-mixed 480` (first run builds the `6.0 GiB` `model.fitq.g4x_cold_q2` v2 sidecar once; keeps the top 480 hottest experts in exact `4.5bpw` and fills remaining VRAM with GPU-native `Q2_LM`, achieving `64.7%` VRAM residency and clean Korean prose/empathy chat).
 - **Preset C — Ultra-Fast GPU-Q2 (`--vram-q2`, Speed-First / Lossy `2.25 bpw`, `Med5=181.76 / Mean5=212.53`)**
@@ -63,6 +64,8 @@ Generates a `60 KiB` v2 profile (`ko_chat.g4xp`) containing both expert hit coun
 | **MoE-Spec Verify Expert Budgeting** | `arXiv:2602.16052` (Feb 2026) | `src/runtime/gemma4_engine.cpp` (`step_batch`) | Opt-in `--moe-spec-budget <N>` | Caps speculative-only (`tok >= 1`) cold experts/layer while keeping 100% of anchor (`tok == 0`) cold misses; MTP **`179.64 Mean5`**, DFlash **`180.82 Mean5`** |
 | **Google TurboQuant KV Cache** | `ICLR 2026` | `src/gpu_ptx/turboquant_kv.{h,cu}` | Opt-in `--kv-tq` | FWHT-256/512 + 3b LM/1b QJL K + 4b LM V (`0` spills, `WHILE+IF` compatible); **`-49.5%` KV VRAM** (`+110` Q2 VRAM experts -> `3,069/3,840 = 79.9%` @ 32K!), 30.5K Needle `3/3 PASS` |
 | **Native DFlash Block-Diffusion** | `ICML 2026` + EMA Adaptive | `src/runtime/dflash_drafter.{h,cpp}`, `src/gpu_ptx/dflash_kernels.{h,cu}` | Opt-in `--dflash <dir>` | Persistent `Q4_0_MR` sidecar (`230.6 MiB`, `294.5 MiB` total VRAM); EMA block sizing `3..16` (`--no-dflash-adaptive` to fix) |
+| **Native EAGLE-3 Drafter** | `EAGLE-3` (`arXiv:2503.01840`) / Speculators | `src/runtime/eagle3_drafter.{h,cpp}`, `src/gpu_ptx/eagle3_kernels.{h,cu}` | Opt-in `--eagle3 <dir>` | Persistent `Q4_0` sidecar (`.g4x_e3q4`, `101.8 MiB`, `123–139 MiB` total VRAM, greedy + lossless stochastic); retained as opt-in — 4-layer FR-Spec MTP beats 1-layer Korean EAGLE-3 (`BCCard`) by `+17–52%` on RTX 3070 8 GiB |
+| **Universal GGUF MTP Loader** | `Q4_0`/`Q4_K`/`Q2_K`/`Q8_0`/`F16`/`BF16`/`F32` | `src/loader/gguf_min.h`, `src/runtime/mtp_drafter.cpp` | **Default ON** | Auto-dequantizes and repacks non-`Q4_0` MTP GGUF drafters into the `100.3 MiB` FR-Spec 32K split-`Q4_0` slab; enables `oneiron-dev` MTP-v1 (**`226.89 Med5`**, **`+7.6%` KO mean**) |
 
 *Why `vpshufb` centroid decode + `vpmaddubsw` instead of pure INT8 activation-LUT on Zen 3?*  
 AMD Zen 3 has a 32 KiB L1D per core and no AVX-VNNI. Precomputing per-group INT8 activation LUTs per token adds L1 pressure and introduces extra quantization error, whereas storing `[M/4][K/64]` blocked-interleaved 2-bit integer Lloyd-Max centroids `{-10,-3,+3,+10}` and decoding via `vpshufb` directly into `vpmaddubsw` preserves exact INT8 activation precision (`rel_l2 = 6.38e-8 .. 1.25e-7`) and saturates DDR4 bandwidth.
@@ -82,7 +85,8 @@ AMD Zen 3 has a 32 KiB L1D per core and no AVX-VNNI. Precomputing per-group INT8
 - **Hand-Written Zen 3 GAS Assembly (`src/cpu_asm/fitq_zen3.S`)**: `1x`/`2x`/`4x` multi-token `T4`/`T5` AVX2+BMI2 kernels (`43.3 GB/s` 1x, up to `176.0 GB/s` effective BW on `4x`) driven by a pinned 6-core hybrid spin-then-futex pool.
 - **Ampere `sm_86` CUDA + Inline PTX & Tensor Cores (`src/gpu_ptx/`)**: `dp4a` + `lop3` + `shf.l.clamp` fused decode, GPU-native `Q2_LM` (`batched_moe_q2_kernel<IsGateUp, MaxCnt>`, `q2_moe_tc_*`, `0` spills), BF16 TC router, `BM=128, BN=128, BK=64` 2-stage `cp.async.cg` GEMM, fused on-the-fly FITQ `T4`/`T5` TC MoE (`0` spills), and `Br=4` Global `k_eq_v` FP16 TC FlashAttention-2 (`0` spills).
 - **Pinned RAM Expert Arena**: `11.32 GiB` (`EXACT`), `17.30 GiB` (`--vram-mixed`), or `5.98 GiB` (`--vram-q2`) contiguous pinned host memory + zero-copy `25.2–25.8 GB/s` PCIe Gen4 DMA streaming + borrowed-VRAM 2-layer lookahead prefill.
-- **MTP Conditional `WHILE+IF` Graph + FR-Spec 32K (`src/runtime/mtp_drafter.{h,cpp}`)**: Official `mtp-gemma-4-26B-A4B-it.gguf` (`100.3 MiB` VRAM with FR-Spec 32K KO+EN shortlist vs `226.2 MiB` full 262K), CUDA 13.1 Conditional `WHILE+IF` graph (`1` launch for all draft steps), opt-in Skinny Tree-MTP (`--tree`), zero-copy mapped `embed_tokens` (`0 MiB` VRAM).
+- **MTP Conditional `WHILE+IF` Graph + FR-Spec 32K (`src/runtime/mtp_drafter.{h,cpp}`)**: Supports `Q4_0`, `Q4_K`, `Q2_K`, `Q8_0`, `F16`, `BF16`, and `F32` MTP GGUF files (auto-repacked to split-`Q4_0` in the same `100.3 MiB` VRAM slab with FR-Spec 32K KO+EN shortlist vs `226.2 MiB` full 262K; recommended: `oneiron-dev/gemma-4-26B-A4B-it-MTP-v1-GGUF`), CUDA 13.1 Conditional `WHILE+IF` graph (`1` launch for all draft steps), opt-in Skinny Tree-MTP (`--tree`), zero-copy mapped `embed_tokens` (`0 MiB` VRAM).
+- **Opt-In EAGLE-3 Drafter (`src/runtime/eagle3_drafter.{h,cpp}`, `src/gpu_ptx/eagle3_kernels.{h,cu}`)**: Loads vLLM/Speculators 1-layer EAGLE-3 checkpoints (`[1,14,26]` 0-based aux hidden taps, Neox RoPE, `d2t` offset mapping) with a persistent `Q4_0` sidecar (`.g4x_e3q4`, `101.8 MiB`, total `123–139 MiB` VRAM), supporting both greedy and lossless stochastic drafting in `g4x-cli`, `g4x-serve`, and `g4x-bench`.
 - **Zero-Permanent-VRAM 27-Layer Vision Tower (`src/vision/`)**: Bundled `356` vision tensors (`569.6 MiB`), PNG/JPEG/PPM/base64 `data:` URI support, `0 MiB` permanent VRAM overhead.
 - **OpenAI HTTP/SSE Server (`g4x-serve`) & CLI (`g4x-cli`)**: Zero-dep POSIX TCP server (`/health`, `/v1/models`, `/v1/chat/completions`), UTF-8 codepoint-boundary SSE streaming, multimodal `image_url`, SWA-safe KV prefix caching, and `O(N log N)` BPE tokenizer.
 
@@ -169,6 +173,24 @@ Per verify step (`R=4–5`, `--vram-q2`, `dense_q4_mask=13`, `k=5..6`), `g4x` re
 - `384×384` PNG → `768×768` (`256` soft tokens): encoded in **`1,682.8 ms`**, TTFT `263.8 ms (1,091.6 tok/s)`, decode `88.54 tok/s` (`MTP acc=66.7% tok/st=4.33`), **VRAM `703 → 700 MiB` (`0 MiB` permanent overhead)**.
 - Phase 14 `g4x-serve` smoke test (`--vram-mixed 480 --tree`, Korean SSE `temp=0.7`): `/health` `200`, `TTFT=32.8 ms`, `29` clean UTF-8 Korean chunks (`124.46 tok/s`), clean shutdown returning GPU to `550 MiB used / 7,311 MiB free`.
 
+### 7. MTP Drafter A/B/C Comparison (`Official` vs `Scientist42 D-PACE` vs `oneiron-dev MTP-v1`)
+Same-session comparison on RTX 3070 8 GiB (`16K ctx`, `256 tok`, `ko_chat.g4xp`, FR-Spec 32K, `100.3 MiB` MTP VRAM; `nvidia-smi` idle **`667–784 MiB` used / `7,077–7,193 MiB` free**, Peak **`~7,659–7,692 MiB`**). All three drafters load into the exact same `100.3 MiB` split-`Q4_0` slab.
+
+| Suite / Metric | Official MTP | Scientist42 D-PACE | **`oneiron-dev` MTP-v1** | Gain vs Official |
+| :--- | ---: | ---: | ---: | :---: |
+| `g4x-bench MIXED_480` (`Med5 / Mean5`) | `182.27 / 196.99` | **`187.68`** / `207.02` | `187.33` / **`209.46`** | **`+6.3%` Mean5** |
+| `g4x-bench Q2+K5` (`Med5 / Mean5`) | `187.05 / 222.91` | `222.74 / 236.57` | **`226.89 / 236.73`** | **`+21.3%` Med5** (`ko_code 187.05 → 226.89`) |
+| `g4x-cli` `MIXED_480` `KO_TECH_CODE` (T=0) | `146.81` (`43.2%`) | `143.05` (`45.8%`) | **`165.93`** (`69.1%`) | **`+13.0%`** |
+| `g4x-cli` `MIXED_480` `KO_TECH_PROSE` (T=0) | `155.32` (`48.7%`) | `160.04` (`52.1%`) | **`165.36`** (`61.3%`) | **`+6.5%`** |
+| `g4x-cli` `MIXED_480` `KO_PROSE` (T=0) | `132.60` (`42.3%`) | `135.86` (`46.4%`) | **`138.97`** (`61.8%`) | **`+4.8%`** |
+| `g4x-cli` `MIXED_480` `KO_CHAT` (T=0.7) | `113.21` (`26.1%`) | `117.62` (`27.3%`) | **`128.04`** (`33.5%`) | **`+13.1%`** |
+| `g4x-cli` `MIXED_480` `KO_EMPATHY` (T=0.7) | `126.69` (`31.0%`) | **`135.57`** (`35.0%`) | `128.31` (`32.7%`) | **`+7.0%`** *(S42)* |
+| `g4x-cli` `Q2+K5` `KO_TECH_CODE` (T=0) | **`174.62`** (`41.0%`) | `157.11` (`41.1%`) | `166.84` (`52.1%`) | *(Official)* |
+| `g4x-cli` `Q2+K5` `KO_TECH_PROSE` (T=0) | `153.15` (`33.3%`) | `181.19` (`44.1%`) | **`185.13`** (`58.7%`) | **`+20.9%`** |
+| **Korean 7-Prompt Mean (`g4x-cli`)** | **`143.20`** | **`147.21` (`+2.8%`)** | **`154.08`** | **`+7.6%`** |
+
+*Note on `oneiron-dev` MTP-v1 vs 1-layer Korean EAGLE-3*: `oneiron-dev`'s 12.4K on-policy distillation sharpens confidence calibration, lifting Korean acceptance from `~40%` to `60–70%` and cutting wasted verify rows/MoE work by `25–30%`. For comparison, in an earlier clean baseline (`501–520 MiB` idle), 4-layer FR-Spec Official MTP also outperformed 1-layer Korean EAGLE-3 (`BCCard/MoAI-gemma-4-26B-A4B-it-speculator.eagle3`, `123–139 MiB` VRAM) by **`+17–52%`** across all tested Korean/English workloads (`--eagle3` remains available as an opt-in feature).
+
 ---
 
 ## Build
@@ -183,7 +205,7 @@ cmake --build build -j $(nproc)
 ## Usage & CLI Flags
 
 Key flags (`g4x-serve`, `g4x-cli`, `g4x-bench`):
-- **Drafters & FR-Spec**: `--mtp <gguf>`, `--dflash <dir>`, `--dflash-block <K>` (default `16`, adaptive `3..K` on), `--no-dflash-adaptive`, `--spec-k <N>` (default `5`, `6` with `--vram-q2`), `--spec-pmin <F>` (default `0.55`, `0.45` with `--vram-q2`), `--mtp-full-vocab` (disable FR-Spec 32K KO+EN shortlist), `--prompt-lookup` (opt-in).
+- **Drafters & FR-Spec**: `--mtp <gguf>` (supports `Q4_0`/`Q4_K`/`Q2_K`/`Q8_0`/`F16`/`BF16`/`F32`), `--dflash <dir>`, `--dflash-block <K>` (default `16`, adaptive `3..K` on), `--no-dflash-adaptive`, `--eagle3 <dir>` (opt-in 1-layer EAGLE-3 drafter, greedy + lossless stochastic, creates `.g4x_e3q4` sidecar), `--rebuild-eagle3-q4`, `--spec-k <N>` (default `5`, `6` with `--vram-q2`), `--spec-pmin <F>` (default `0.55`, `0.45` with `--vram-q2`), `--mtp-full-vocab` (disable FR-Spec 32K KO+EN shortlist), `--prompt-lookup` (opt-in).
 - **Opt-In Skinny Tree-MTP**: `--tree` (enables confidence-gated Tree-MTP with exact SpecInfer stochastic verify & KV compaction; higher `tok/st`, lower `tok/s` on 256-tok Korean chat), `--no-tree` (default linear), `--tree-nodes <N>` (default `8`), `--tree-depth <D>` (default `6`).
 - **Korean Chat & Profiles**: `--expert-profile <path>`, `--expert-profile-ro`, `--calibrate-profile <path>` (`g4x-bench`, creates `.g4xp` v2 with DuoServe-MoE affinity).
 - **GPU-Native `Q2_LM` & HOBBIT-VRAM (Phase 13–14)**: `--vram-q2` (all VRAM experts `Q2_LM`, speed-first/lossy), `--vram-mixed <N>` (HOBBIT-VRAM: keep top-`N` hottest experts exact `4.5bpw`, rest `Q2_LM`), `--moe-topk <K>` (`4..8`, default `8`=off; opt-in middle-layer `1..28` pruning), `--moe-wthr <F>` (default `0`=off; opt-in middle-layer cum-weight pruning).

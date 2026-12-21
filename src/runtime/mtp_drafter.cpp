@@ -1,5 +1,7 @@
 #include "runtime/mtp_drafter.h"
 
+#include <immintrin.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -27,17 +29,221 @@ inline void cuda_chk(cudaError_t e, const char* what) {
 
 inline size_t align64(size_t x) { return (x + 63ULL) & ~63ULL; }
 
-// Unpack GGML Q4_0 blocks (18 B = uint16 d + uint8 qs[16]) into separate 16B-aligned qs and FP16 sc arrays.
-void split_q4_0(const uint8_t* src, int M, int K, std::vector<uint8_t>& qs_out, std::vector<uint16_t>& sc_out) {
-  const size_t nblk = static_cast<size_t>(M) * (K / 32);
-  qs_out.resize(nblk * 16);
-  sc_out.resize(nblk);
-  for (size_t b = 0; b < nblk; ++b) {
-    const uint8_t* p = src + b * 18;
-    uint16_t d = 0;
-    std::memcpy(&d, p, 2);
-    sc_out[b] = d;
-    std::memcpy(qs_out.data() + b * 16, p + 2, 16);
+// Host conversion helpers for supporting F16/BF16/F32/Q8_0/Q4_K/Q2_K GGUF MTP drafters.
+inline float f16_to_f32_h(uint16_t h) {
+  return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
+}
+
+inline uint16_t f32_to_f16_h(float x) {
+  if (x > 65504.0f) x = 65504.0f;
+  if (x < -65504.0f) x = -65504.0f;
+  const __m128 v = _mm_set_ss(x);
+  return static_cast<uint16_t>(
+      _mm_extract_epi16(_mm_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC), 0));
+}
+
+inline float bf16_to_f32_h(uint16_t b) {
+  float f = 0.0f;
+  const uint32_t u = static_cast<uint32_t>(b) << 16;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+
+inline bool is_supported_weight_type(GgmlType t) {
+  return t == GgmlType::Q4_0 || t == GgmlType::Q8_0 || t == GgmlType::Q4_K ||
+         t == GgmlType::Q2_K || t == GgmlType::F16 || t == GgmlType::BF16 ||
+         t == GgmlType::F32;
+}
+
+inline size_t ggml_row_bytes(GgmlType t, int K) {
+  switch (t) {
+    case GgmlType::Q4_0: return static_cast<size_t>(K / 32) * 18ULL;
+    case GgmlType::Q8_0: return static_cast<size_t>(K / 32) * 34ULL;
+    case GgmlType::Q2_K: return static_cast<size_t>(K / 256) * 84ULL;
+    case GgmlType::Q4_K: return static_cast<size_t>(K / 256) * 144ULL;
+    case GgmlType::F16:
+    case GgmlType::BF16: return static_cast<size_t>(K) * 2ULL;
+    case GgmlType::F32:  return static_cast<size_t>(K) * 4ULL;
+    default: return 0;
+  }
+}
+
+inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t* sc, uint8_t* m) {
+  if (j < 4) {
+    *sc = q[j] & 63;
+    *m = q[j + 4] & 63;
+  } else {
+    *sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+    *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+  }
+}
+
+// Exact GGML row dequantization verified against llama.cpp/ggml/src/ggml-quants.c.
+void dequant_row_to_f32(const uint8_t* src, GgmlType t, int K, float* y) {
+  switch (t) {
+    case GgmlType::F32: {
+      std::memcpy(y, src, static_cast<size_t>(K) * sizeof(float));
+      break;
+    }
+    case GgmlType::F16: {
+      for (int i = 0; i < K; ++i) {
+        uint16_t h = 0;
+        std::memcpy(&h, src + i * 2, 2);
+        y[i] = f16_to_f32_h(h);
+      }
+      break;
+    }
+    case GgmlType::BF16: {
+      for (int i = 0; i < K; ++i) {
+        uint16_t b = 0;
+        std::memcpy(&b, src + i * 2, 2);
+        y[i] = bf16_to_f32_h(b);
+      }
+      break;
+    }
+    case GgmlType::Q8_0: {
+      const int nb = K / 32;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* p = src + b * 34;
+        uint16_t dh = 0;
+        std::memcpy(&dh, p, 2);
+        const float d = f16_to_f32_h(dh);
+        const int8_t* qs = reinterpret_cast<const int8_t*>(p + 2);
+        for (int i = 0; i < 32; ++i) y[b * 32 + i] = d * static_cast<float>(qs[i]);
+      }
+      break;
+    }
+    case GgmlType::Q4_K: {
+      const int nb = K / 256;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + b * 144;
+        uint16_t dh = 0, dminh = 0;
+        std::memcpy(&dh, blk + 0, 2);
+        std::memcpy(&dminh, blk + 2, 2);
+        const float d = f16_to_f32_h(dh);
+        const float min = f16_to_f32_h(dminh);
+        const uint8_t* scales = blk + 4;
+        const uint8_t* q = blk + 16;
+        int is = 0;
+        uint8_t sc = 0, m = 0;
+        for (int j = 0; j < 256; j += 64) {
+          get_scale_min_k4(is + 0, scales, &sc, &m);
+          const float d1 = d * sc;
+          const float m1 = min * m;
+          get_scale_min_k4(is + 1, scales, &sc, &m);
+          const float d2 = d * sc;
+          const float m2 = min * m;
+          for (int l = 0; l < 32; ++l) *y++ = d1 * (q[l] & 0xF) - m1;
+          for (int l = 0; l < 32; ++l) *y++ = d2 * (q[l] >> 4) - m2;
+          q += 32;
+          is += 2;
+        }
+      }
+      break;
+    }
+    case GgmlType::Q2_K: {
+      const int nb = K / 256;
+      for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = src + b * 84;
+        const uint8_t* scales = blk + 0;
+        const uint8_t* q = blk + 16;
+        uint16_t dh = 0, dminh = 0;
+        std::memcpy(&dh, blk + 80, 2);
+        std::memcpy(&dminh, blk + 82, 2);
+        const float d = f16_to_f32_h(dh);
+        const float min = f16_to_f32_h(dminh);
+        int is = 0;
+        for (int n = 0; n < 256; n += 128) {
+          int shift = 0;
+          for (int j = 0; j < 4; ++j) {
+            uint8_t sc = scales[is++];
+            float dl = d * (sc & 0xF);
+            float ml = min * (sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>((q[l] >> shift) & 3) - ml;
+            sc = scales[is++];
+            dl = d * (sc & 0xF);
+            ml = min * (sc >> 4);
+            for (int l = 0; l < 16; ++l) *y++ = dl * static_cast<float>((q[l + 16] >> shift) & 3) - ml;
+            shift += 2;
+          }
+          q += 32;
+        }
+      }
+      break;
+    }
+    default:
+      std::fprintf(stderr, "[g4x MTP FATAL] unsupported dequant type %u\n",
+                   static_cast<unsigned>(t));
+      std::abort();
+  }
+}
+
+void pack_f32_row_to_q4_0(const float* row, int K, uint8_t* qs_dst, uint16_t* sc_dst) {
+  const int nblk = K >> 5;
+  for (int b = 0; b < nblk; ++b) {
+    const float* w = row + b * 32;
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      const float av = std::fabs(w[i]);
+      if (av > amax) amax = av;
+    }
+    uint8_t* qb = qs_dst + b * 16;
+    if (amax == 0.0f) {
+      sc_dst[b] = 0u;
+      std::memset(qb, 0x88, 16);
+      continue;
+    }
+    const uint16_t dh = f32_to_f16_h(amax / 7.0f);
+    const float d = f16_to_f32_h(dh);
+    if (d <= 0.0f) {
+      sc_dst[b] = 0u;
+      std::memset(qb, 0x88, 16);
+      continue;
+    }
+    const float inv = 1.0f / d;
+    int q[32];
+    for (int i = 0; i < 32; ++i) {
+      int qi = static_cast<int>(std::lrintf(w[i] * inv)) + 8;
+      if (qi < 0) qi = 0;
+      else if (qi > 15) qi = 15;
+      q[i] = qi;
+    }
+    sc_dst[b] = dh;
+    for (int j = 0; j < 16; ++j) {
+      qb[j] = static_cast<uint8_t>(q[j] | (q[j + 16] << 4));
+    }
+  }
+}
+
+// Convert one row of any supported GGML weight format into split-Q4_0 (qs[K/2], sc[K/32]).
+void convert_row_to_q4_0(const uint8_t* src_row, GgmlType t, int K,
+                         uint8_t* qs_dst, uint16_t* sc_dst, float* f32_tmp) {
+  if (t == GgmlType::Q4_0) {
+    const int nblk = K >> 5;
+    for (int b = 0; b < nblk; ++b) {
+      const uint8_t* p = src_row + b * 18;
+      std::memcpy(sc_dst + b, p, 2);
+      std::memcpy(qs_dst + b * 16, p + 2, 16);
+    }
+    return;
+  }
+  dequant_row_to_f32(src_row, t, K, f32_tmp);
+  pack_f32_row_to_q4_0(f32_tmp, K, qs_dst, sc_dst);
+}
+
+void convert_matrix_to_q4_0(const uint8_t* src, GgmlType t, int M, int K,
+                            std::vector<uint8_t>& qs_out, std::vector<uint16_t>& sc_out) {
+  const size_t nblk_row = static_cast<size_t>(K >> 5);
+  const size_t src_row_bytes = ggml_row_bytes(t, K);
+  qs_out.resize(static_cast<size_t>(M) * (K >> 1));
+  sc_out.resize(static_cast<size_t>(M) * nblk_row);
+  std::vector<float> f32_tmp;
+  if (t != GgmlType::Q4_0) f32_tmp.resize(static_cast<size_t>(K));
+  for (int r = 0; r < M; ++r) {
+    convert_row_to_q4_0(src + static_cast<size_t>(r) * src_row_bytes, t, K,
+                        qs_out.data() + static_cast<size_t>(r) * (K >> 1),
+                        sc_out.data() + static_cast<size_t>(r) * nblk_row,
+                        f32_tmp.data());
   }
 }
 
@@ -126,6 +332,24 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
     return t;
   };
 
+  auto req_weight = [&](const std::string& name, int K) -> const GgufTensor* {
+    const auto* t = gf.find(name);
+    if (!t) {
+      if (err) *err = "mtp: missing tensor " + name;
+      return nullptr;
+    }
+    if (!is_supported_weight_type(t->type)) {
+      if (err) *err = "mtp: unsupported weight type " +
+                      std::to_string(static_cast<unsigned>(t->type)) + " for " + name;
+      return nullptr;
+    }
+    if ((t->type == GgmlType::Q2_K || t->type == GgmlType::Q4_K) && (K % 256 != 0)) {
+      if (err) *err = "mtp: K not divisible by 256 for K-quant tensor " + name;
+      return nullptr;
+    }
+    return t;
+  };
+
   // Validate required tensors and compute exact contiguous VRAM slab size
   struct PlanItem {
     const GgufTensor* t1 = nullptr;
@@ -138,7 +362,7 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
   size_t slab_bytes = 0;
 
   auto add_q4 = [&](const std::string& name, int M, int K, int* idx_out) -> bool {
-    const auto* t = req_t(name, GgmlType::Q4_0);
+    const auto* t = req_weight(name, K);
     if (!t) return false;
     if (static_cast<int>(t->dims[0]) != K || static_cast<int>(t->dims[1]) != M) {
       if (err) *err = "mtp: shape mismatch for " + name;
@@ -153,8 +377,8 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
     return true;
   };
   auto add_q4_cat = [&](const std::string& n1, const std::string& n2, int M_each, int K, int* idx_out) -> bool {
-    const auto* t1 = req_t(n1, GgmlType::Q4_0);
-    const auto* t2 = req_t(n2, GgmlType::Q4_0);
+    const auto* t1 = req_weight(n1, K);
+    const auto* t2 = req_weight(n2, K);
     if (!t1 || !t2) return false;
     PlanItem pi;
     pi.t1 = t1; pi.t2 = t2; pi.is_q4 = true; pi.M = 2 * M_each; pi.K = K;
@@ -179,7 +403,7 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
   if (!add_q4("nextn.pre_projection.weight", kDim, 2 * kBackbone, &i_pre)) return false;
   if (!add_q4("nextn.post_projection.weight", kBackbone, kDim, &i_post)) return false;
   {
-    const auto* t = req_t("token_embd.weight", GgmlType::Q4_0);
+    const auto* t = req_weight("token_embd.weight", kDim);
     if (!t) return false;
     if (static_cast<int>(t->dims[0]) != kDim || static_cast<int>(t->dims[1]) != kVocab) {
       if (err) *err = "mtp: shape mismatch for token_embd.weight";
@@ -239,20 +463,19 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
     const auto& pi = plan[pidx];
     if (static_cast<int>(pidx) == i_head && use_shortlist) {
       const uint8_t* src_all = gf.tensor_ptr(*pi.t1);
+      const GgmlType wt = pi.t1->type;
       const size_t nblk_row = static_cast<size_t>(pi.K / 32);
-      const size_t src_row_bytes = nblk_row * 18;
+      const size_t src_row_bytes = ggml_row_bytes(wt, pi.K);
       qs_tmp.resize(static_cast<size_t>(pi.M) * (pi.K / 2));
       sc_tmp.resize(static_cast<size_t>(pi.M) * nblk_row);
+      std::vector<float> f32_tmp;
+      if (wt != GgmlType::Q4_0) f32_tmp.resize(static_cast<size_t>(pi.K));
       for (int r = 0; r < pi.M; ++r) {
         const int32_t tid = h_short_to_vocab_[static_cast<size_t>(r)];
         const uint8_t* src_row = src_all + static_cast<size_t>(tid) * src_row_bytes;
         uint8_t* qdst = qs_tmp.data() + static_cast<size_t>(r) * (pi.K / 2);
         uint16_t* sdst = sc_tmp.data() + static_cast<size_t>(r) * nblk_row;
-        for (size_t b = 0; b < nblk_row; ++b) {
-          const uint8_t* p = src_row + b * 18;
-          std::memcpy(sdst + b, p, 2);
-          std::memcpy(qdst + b * 16, p + 2, 16);
-        }
+        convert_row_to_q4_0(src_row, wt, pi.K, qdst, sdst, f32_tmp.data());
       }
       cuda_chk(cudaMemcpy(base + pi.qs_off, qs_tmp.data(), qs_tmp.size(), cudaMemcpyHostToDevice), "mtp H2D qs short");
       cuda_chk(cudaMemcpy(base + pi.sc_off, sc_tmp.data(), sc_tmp.size() * 2, cudaMemcpyHostToDevice), "mtp H2D sc short");
@@ -261,13 +484,13 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
                           static_cast<size_t>(v_eff_) * sizeof(int32_t), cudaMemcpyHostToDevice), "mtp H2D short map");
     } else if (pi.is_q4) {
       if (pi.t2 == nullptr) {
-        split_q4_0(gf.tensor_ptr(*pi.t1), pi.M, pi.K, qs_tmp, sc_tmp);
+        convert_matrix_to_q4_0(gf.tensor_ptr(*pi.t1), pi.t1->type, pi.M, pi.K, qs_tmp, sc_tmp);
         cuda_chk(cudaMemcpy(base + pi.qs_off, qs_tmp.data(), qs_tmp.size(), cudaMemcpyHostToDevice), "mtp H2D qs");
         cuda_chk(cudaMemcpy(base + pi.sc_off, sc_tmp.data(), sc_tmp.size() * 2, cudaMemcpyHostToDevice), "mtp H2D sc");
       } else {
         const int half_m = pi.M / 2;
-        split_q4_0(gf.tensor_ptr(*pi.t1), half_m, pi.K, qs_tmp, sc_tmp);
-        split_q4_0(gf.tensor_ptr(*pi.t2), half_m, pi.K, qs_tmp2, sc_tmp2);
+        convert_matrix_to_q4_0(gf.tensor_ptr(*pi.t1), pi.t1->type, half_m, pi.K, qs_tmp, sc_tmp);
+        convert_matrix_to_q4_0(gf.tensor_ptr(*pi.t2), pi.t2->type, half_m, pi.K, qs_tmp2, sc_tmp2);
         cuda_chk(cudaMemcpy(base + pi.qs_off, qs_tmp.data(), qs_tmp.size(), cudaMemcpyHostToDevice), "mtp H2D qs1");
         cuda_chk(cudaMemcpy(base + pi.qs_off + qs_tmp.size(), qs_tmp2.data(), qs_tmp2.size(), cudaMemcpyHostToDevice), "mtp H2D qs2");
         cuda_chk(cudaMemcpy(base + pi.sc_off, sc_tmp.data(), sc_tmp.size() * 2, cudaMemcpyHostToDevice), "mtp H2D sc1");

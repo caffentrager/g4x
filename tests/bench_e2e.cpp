@@ -7,6 +7,7 @@
 
 #include "g4x/prompt_lookup.h"
 #include "runtime/dflash_drafter.h"
+#include "runtime/eagle3_drafter.h"
 #include "runtime/gemma4_engine.h"
 #include "runtime/mtp_drafter.h"
 #include "runtime/tokenizer.h"
@@ -23,6 +24,8 @@ int main(int argc, char** argv) {
   cfg.profile = false;
   std::string mtp_path;
   std::string dflash_dir;
+  std::string eagle3_dir;
+  bool rebuild_eagle3_q4 = false;
   int dflash_block = 16;
   bool dflash_adaptive = true;
   bool adaptive_pmin = false;
@@ -46,6 +49,8 @@ int main(int argc, char** argv) {
     if (a == "--model" && i + 1 < argc) cfg.model_dir = argv[++i];
     else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
     else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
+    else if (a == "--eagle3" && i + 1 < argc) eagle3_dir = argv[++i];
+    else if (a == "--rebuild-eagle3-q4") rebuild_eagle3_q4 = true;
     else if (a == "--dflash-block" && i + 1 < argc) dflash_block = std::atoi(argv[++i]);
     else if (a == "--dflash-adaptive") dflash_adaptive = true;
     else if (a == "--no-dflash-adaptive") dflash_adaptive = false;
@@ -100,6 +105,7 @@ int main(int argc, char** argv) {
     cfg.reset_expert_profile = true;
   }
   if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
+  else if (!eagle3_dir.empty()) cfg.mtp_vram_reserve_mib = 165;
   else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = mtp_full_vocab ? 240 : 115;
   if (cfg.vram_q2 && !user_spec_k) spec_k = 6;
   if (cfg.vram_q2 && !user_spec_pmin) spec_pmin = 0.45f;
@@ -117,7 +123,17 @@ int main(int argc, char** argv) {
   }
   g4x::MtpDrafter mtp;
   g4x::DFlashDrafter dflash;
-  if (!dflash_dir.empty()) {
+  g4x::Eagle3Drafter eagle3;
+  const int32_t* cur_prefill_toks = nullptr;
+  if (!eagle3_dir.empty()) {
+    if (!eagle3.load(eagle3_dir, cfg.max_ctx, rebuild_eagle3_q4, &err)) {
+      std::fprintf(stderr, "EAGLE-3 error: %s\n", err.c_str());
+      return 1;
+    }
+    engine.enable_dflash_tap(eagle3.target_layer_ids(), [&](const float* h_tap, int n_rows, int p0) {
+      if (cur_prefill_toks) eagle3.inject_prefill_from_host(engine, cur_prefill_toks + p0, h_tap, n_rows, p0);
+    });
+  } else if (!dflash_dir.empty()) {
     if (!dflash.load(dflash_dir, cfg.max_ctx, rebuild_dflash_q4, &err)) {
       std::fprintf(stderr, "DFlash error: %s\n", err.c_str());
       return 1;
@@ -256,15 +272,19 @@ int main(int argc, char** argv) {
     engine.reset_kv();
     engine.reset_profile();
     if (dflash.is_loaded()) dflash.reset_kv();
+    if (eagle3.is_loaded()) eagle3.reset_kv();
     const std::string full = std::string("<bos><|turn>user\n") + bp.text + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
     const auto ids = tok.encode(full, false);
 
     const auto tp0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
+    cur_prefill_toks = ids.data();
     if (!engine.prefill_tokens(ids.data(), static_cast<int>(ids.size()), 0, &next_tok, nullptr, &err)) {
+      cur_prefill_toks = nullptr;
       std::fprintf(stderr, "Prefill error on %s: %s\n", bp.name, err.c_str());
       return 1;
     }
+    cur_prefill_toks = nullptr;
     const double pp_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
 
     engine.reset_profile();
@@ -274,7 +294,42 @@ int main(int argc, char** argv) {
     int64_t total_drafted = 0, total_accepted = 0, total_steps = 0;
     double total_draft_ms = 0.0;
 
-    if (dflash.is_loaded()) {
+    if (eagle3.is_loaded()) {
+      std::vector<int32_t> drafts, verify_in, verify_pred;
+      while (static_cast<int>(gen.size()) < bp.gen_tokens) {
+        if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+        gen.push_back(next_tok);
+        if (static_cast<int>(gen.size()) >= bp.gen_tokens) break;
+        const int rem = bp.gen_tokens - static_cast<int>(gen.size());
+        const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
+        const int n_dft = eagle3.draft_tokens(engine, next_tok, pos, max_k, spec_pmin, drafts, &total_draft_ms);
+        total_drafted += n_dft;
+        const int R = 1 + n_dft;
+        verify_in.resize(static_cast<size_t>(R));
+        verify_in[0] = next_tok;
+        for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+        verify_pred.resize(static_cast<size_t>(R));
+        if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
+          std::fprintf(stderr, "EAGLE-3 verify error on %s: %s\n", bp.name, err.c_str());
+          return 1;
+        }
+        ++total_steps;
+        int acc = 0;
+        bool hit_eos = false;
+        while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
+          const int32_t tok_id = drafts[static_cast<size_t>(acc)];
+          if (tok_id == tok.eos_id() || tok_id == tok.turn_end_id()) { hit_eos = true; break; }
+          gen.push_back(tok_id);
+          ++acc;
+          if (static_cast<int>(gen.size()) >= bp.gen_tokens) break;
+        }
+        total_accepted += acc;
+        eagle3.inject_verified_from_device(engine, drafts.data(), engine.d_dflash_tap(), acc, pos);
+        if (hit_eos || static_cast<int>(gen.size()) >= bp.gen_tokens) break;
+        next_tok = verify_pred[static_cast<size_t>(acc)];
+        pos += (acc + 1);
+      }
+    } else if (dflash.is_loaded()) {
       std::vector<int32_t> drafts, verify_in, verify_pred;
       g4x::DFlashBlockController df_ctrl(dflash_block, 3);
       while (static_cast<int>(gen.size()) < bp.gen_tokens) {
@@ -454,8 +509,8 @@ int main(int argc, char** argv) {
       preview.resize(cut);
     }
 
-    if (dflash.is_loaded() || mtp.is_loaded()) {
-      const char* tag = dflash.is_loaded() ? "DF" : "MTP";
+    if (eagle3.is_loaded() || dflash.is_loaded() || mtp.is_loaded()) {
+      const char* tag = eagle3.is_loaded() ? "E3" : (dflash.is_loaded() ? "DF" : "MTP");
       const double acc_pct = total_drafted > 0 ? (100.0 * total_accepted / total_drafted) : 0.0;
       const double tok_per_step = total_steps > 0 ? (static_cast<double>(gen.size()) / total_steps) : 0.0;
       const double d = total_steps > 0 ? static_cast<double>(total_steps) : 1.0;

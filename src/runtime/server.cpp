@@ -21,6 +21,7 @@
 #include "g4x/prompt_lookup.h"
 #include "loader/json_min.h"
 #include "runtime/dflash_drafter.h"
+#include "runtime/eagle3_drafter.h"
 #include "runtime/gemma4_engine.h"
 #include "runtime/mtp_drafter.h"
 #include "runtime/tokenizer.h"
@@ -271,6 +272,8 @@ int main(int argc, char** argv) {
   if (const char* env = std::getenv("G4X_MODEL_DIR"); env && *env) cfg.model_dir = env;
   std::string mtp_path;
   std::string dflash_dir;
+  std::string eagle3_dir;
+  bool rebuild_eagle3_q4 = false;
   int dflash_block = 16;
   bool dflash_adaptive = true;
   bool rebuild_dflash_q4 = false;
@@ -292,6 +295,8 @@ int main(int argc, char** argv) {
     if (a == "--model" && i + 1 < argc) cfg.model_dir = argv[++i];
     else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
     else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
+    else if (a == "--eagle3" && i + 1 < argc) eagle3_dir = argv[++i];
+    else if (a == "--rebuild-eagle3-q4") rebuild_eagle3_q4 = true;
     else if (a == "--dflash-block" && i + 1 < argc) dflash_block = std::atoi(argv[++i]);
     else if (a == "--dflash-adaptive") dflash_adaptive = true;
     else if (a == "--no-dflash-adaptive") dflash_adaptive = false;
@@ -339,6 +344,8 @@ int main(int argc, char** argv) {
           "  --dflash-block <K>       DFlash block size 2..16 (default 16, adaptive 3..K on; use --no-dflash-adaptive to disable)\n"
           "  --dflash-adaptive        Enable EMA adaptive DFlash block size (3..K, default on)\n"
           "  --rebuild-dflash-q4      Force rebuild of DFlash Q4_0_MR sidecar\n"
+          "  --eagle3 <dir>           Optional Gemma 4 1-layer EAGLE-3 drafter dir\n"
+          "  --rebuild-eagle3-q4      Force rebuild of EAGLE-3 Q4_0 sidecar (.g4x_e3q4)\n"
           "  --host <ip>              Bind address (default 127.0.0.1)\n"
           "  --port <port>            Listen port (default 8080)\n"
           "  --ctx <tokens>           Max context length (default 16384)\n"
@@ -377,6 +384,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
+  else if (!eagle3_dir.empty()) cfg.mtp_vram_reserve_mib = 165;
   else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = mtp_full_vocab ? 240 : 115;
   if (cfg.vram_q2 && !user_spec_k) spec_k = 6;
   if (cfg.vram_q2 && !user_spec_pmin) spec_pmin = 0.45f;
@@ -400,7 +408,17 @@ int main(int argc, char** argv) {
 
   g4x::MtpDrafter mtp;
   g4x::DFlashDrafter dflash;
-  if (!dflash_dir.empty()) {
+  g4x::Eagle3Drafter eagle3;
+  const int32_t* cur_prefill_toks = nullptr;
+  if (!eagle3_dir.empty()) {
+    if (!eagle3.load(eagle3_dir, cfg.max_ctx, rebuild_eagle3_q4, &err)) {
+      std::fprintf(stderr, "[g4x-serve] EAGLE-3 drafter load failed: %s\n", err.c_str());
+      return 1;
+    }
+    engine.enable_dflash_tap(eagle3.target_layer_ids(), [&](const float* h_tap, int n_rows, int p0) {
+      if (cur_prefill_toks) eagle3.inject_prefill_from_host(engine, cur_prefill_toks + p0, h_tap, n_rows, p0);
+    });
+  } else if (!dflash_dir.empty()) {
     if (!dflash.load(dflash_dir, cfg.max_ctx, rebuild_dflash_q4, &err)) {
       std::fprintf(stderr, "[g4x-serve] DFlash drafter load failed: %s\n", err.c_str());
       return 1;
@@ -449,9 +467,10 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::printf("[g4x-serve] Listening on http://%s:%d | model=%s | ctx=%d | mtp=%s\n",
+  std::printf("[g4x-serve] Listening on http://%s:%d | model=%s | ctx=%d | mtp=%s | eagle3=%s\n",
               host.c_str(), port, model_name.c_str(), cfg.max_ctx,
-              mtp.is_loaded() ? "ON" : "OFF");
+              mtp.is_loaded() ? "ON" : "OFF",
+              eagle3.is_loaded() ? "ON" : "OFF");
   std::fflush(stdout);
 
   // Persistent KV prefix cache state across multi-turn requests
@@ -491,10 +510,11 @@ int main(int argc, char** argv) {
       std::snprintf(
           buf, sizeof(buf),
           "{\"status\":\"ok\",\"engine\":\"g4x\",\"model\":\"%s\",\"max_ctx\":%d,"
-          "\"vram_experts\":%d,\"total_experts\":%d,\"mtp\":%s,\"cached_tokens\":%zu}",
+          "\"vram_experts\":%d,\"total_experts\":%d,\"mtp\":%s,\"eagle3\":%s,\"cached_tokens\":%zu}",
           json_escape(model_name).c_str(), cfg.max_ctx,
           engine.stats().vram_experts, engine.stats().total_experts,
-          mtp.is_loaded() ? "true" : "false", cached_tokens.size());
+          mtp.is_loaded() ? "true" : "false",
+          eagle3.is_loaded() ? "true" : "false", cached_tokens.size());
       send_json_response(cfd, 200, "OK", buf);
       ::close(cfd);
       continue;
@@ -641,9 +661,9 @@ int main(int argc, char** argv) {
       }
       max_tokens = std::min(max_tokens, cfg.max_ctx - static_cast<int>(prompt_ids.size()) - 1);
 
-      // SWA-safe KV prefix cache reuse (disabled on multimodal or DFlash requests)
+      // SWA-safe KV prefix cache reuse (disabled on multimodal, DFlash, or EAGLE-3 requests)
       size_t lcp = 0;
-      if (img_spans.empty() && !dflash.is_loaded()) {
+      if (img_spans.empty() && !dflash.is_loaded() && !eagle3.is_loaded()) {
         const size_t lim = std::min(cached_tokens.size(), prompt_ids.size());
         while (lcp < lim && cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
         if (lcp > 0) {
@@ -655,6 +675,7 @@ int main(int argc, char** argv) {
       }
       if (lcp == 0) {
         engine.reset_kv();
+        if (eagle3.is_loaded()) { eagle3.reset_kv(); eagle3.reset_stochastic_ema(); }
         if (dflash.is_loaded()) dflash.reset_kv();
         if (mtp.is_loaded()) mtp.reset_stochastic_ema();
         kv_written_max = 0;
@@ -663,10 +684,12 @@ int main(int argc, char** argv) {
       const auto tp0 = std::chrono::steady_clock::now();
       int32_t next_tok = 0;
       const int n_eval = static_cast<int>(prompt_ids.size() - lcp);
+      cur_prefill_toks = prompt_ids.data();
       const bool pp_ok = img_spans.empty()
           ? engine.prefill_tokens(prompt_ids.data() + lcp, n_eval, static_cast<int>(lcp), &next_tok, nullptr, &err)
           : engine.prefill_multimodal(prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0,
                                       img_spans, &next_tok, nullptr, &err);
+      cur_prefill_toks = nullptr;
       if (!pp_ok) {
         cached_tokens.clear();
         kv_written_max = 0;
@@ -775,10 +798,70 @@ int main(int argc, char** argv) {
       };
 
       int pos = static_cast<int>(prompt_ids.size());
-      const bool use_dflash = dflash.is_loaded();
-      const bool use_mtp = !use_dflash && mtp.is_loaded();
+      const bool use_eagle3 = eagle3.is_loaded();
+      const bool use_dflash = !use_eagle3 && dflash.is_loaded();
+      const bool use_mtp = !use_eagle3 && !use_dflash && mtp.is_loaded();
 
-      if (use_dflash) {
+      if (use_eagle3) {
+        std::vector<int32_t> drafts, verify_in, verify_pred;
+        std::vector<g4x::SparseDist> q_dists;
+        while (static_cast<int>(gen_ids.size()) < max_tokens && client_alive) {
+          if (!emit_token(next_tok)) break;
+          const int rem = max_tokens - static_cast<int>(gen_ids.size());
+          if (rem <= 0) break;
+          const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
+          if (stochastic) {
+            const int n_dft = eagle3.draft_tokens_stochastic(
+                engine, next_tok, pos, max_k, sp, rng, all_ids,
+                tok.eos_id(), tok.turn_end_id(), drafts, q_dists, nullptr);
+            total_drafted += n_dft;
+            const int R = 1 + n_dft;
+            verify_in.resize(static_cast<size_t>(R));
+            verify_in[0] = next_tok;
+            for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+            g4x::StochasticVerifyResult vr;
+            if (!engine.step_batch_verify_stochastic(
+                    verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, rng, all_ids, vr, &err)) {
+              cached_tokens.clear(); kv_written_max = 0; break;
+            }
+            bool keep_going = true;
+            for (int a = 0; a < vr.accepted; ++a) {
+              if (!emit_token(drafts[static_cast<size_t>(a)])) { keep_going = false; break; }
+            }
+            total_accepted += vr.accepted;
+            eagle3.observe_stochastic_accepted(vr.accepted, n_dft);
+            engine.set_apex_uncertainty(1.0f - std::min(1.0f, static_cast<float>(vr.accepted) / std::max(1, n_dft)));
+            eagle3.inject_verified_from_device(engine, drafts.data(), engine.d_dflash_tap(), vr.accepted, pos);
+            pos += (vr.accepted + 1);
+            if (!keep_going) break;
+            next_tok = vr.next_token;
+            continue;
+          }
+
+          const int n_dft = eagle3.draft_tokens(engine, next_tok, pos, max_k, spec_pmin, drafts, nullptr);
+          total_drafted += n_dft;
+          const int R = 1 + n_dft;
+          verify_in.resize(static_cast<size_t>(R));
+          verify_in[0] = next_tok;
+          for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+          verify_pred.resize(static_cast<size_t>(R));
+          if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
+            cached_tokens.clear(); kv_written_max = 0; break;
+          }
+          int acc = 0;
+          bool keep_going = true;
+          while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
+            const int32_t dtok = drafts[static_cast<size_t>(acc)];
+            ++acc;
+            if (!emit_token(dtok)) { keep_going = false; break; }
+          }
+          total_accepted += acc;
+          eagle3.inject_verified_from_device(engine, drafts.data(), engine.d_dflash_tap(), acc, pos);
+          pos += (acc + 1);
+          if (!keep_going) break;
+          next_tok = verify_pred[static_cast<size_t>(acc)];
+        }
+      } else if (use_dflash) {
         std::vector<int32_t> drafts, verify_in, verify_pred;
         std::vector<g4x::SparseDist> q_dists;
         g4x::DFlashBlockController df_ctrl(dflash_block, 3);
