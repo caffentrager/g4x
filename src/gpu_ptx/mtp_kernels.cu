@@ -581,4 +581,97 @@ void add_mtp_step_gate_node(cudaGraph_t graph,
   cudaGraphAddKernelNode(node_out, graph, deps, n_deps, &kp);
 }
 
+__global__ void apply_repeat_penalty_kernel(float* __restrict__ logits, int V,
+                                            const int32_t* __restrict__ uniq_ids, int n_uniq,
+                                            float repeat_penalty) {
+  for (int i = threadIdx.x; i < n_uniq; i += blockDim.x) {
+    const int32_t tid = uniq_ids[i];
+    if (tid >= 0 && tid < V) {
+      float lg = logits[tid];
+      logits[tid] = (lg > 0.0f) ? (lg / repeat_penalty) : (lg * repeat_penalty);
+    }
+  }
+}
+
+__global__ void logits_max_s1_kernel(const float* __restrict__ logits, int V,
+                                     float* __restrict__ blk_max) {
+  float mx = -1e30f;
+  const int stride = gridDim.x * blockDim.x;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += stride) {
+    mx = fmaxf(mx, logits[i]);
+  }
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ float sm[8];
+  if (lane == 0) sm[wid] = mx;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? sm[lane] : -1e30f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0) blk_max[blockIdx.x] = v;
+  }
+}
+
+__global__ void logits_max_s2_kernel(const float* __restrict__ blk_max, int n_blk,
+                                     float* __restrict__ max_out,
+                                     StochCandPacket* __restrict__ pkt) {
+  float mx = -1e30f;
+  for (int i = threadIdx.x; i < n_blk; i += blockDim.x) {
+    mx = fmaxf(mx, blk_max[i]);
+  }
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ float sm[8];
+  if (lane == 0) sm[wid] = mx;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? sm[lane] : -1e30f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0) {
+      *max_out = v;
+      pkt->count = 0;
+    }
+  }
+}
+
+__global__ void logits_compact_cutoff_kernel(const float* __restrict__ logits, int V,
+                                             const float* __restrict__ max_ptr,
+                                             float margin,
+                                             StochCandPacket* __restrict__ pkt) {
+  const float cutoff = *max_ptr - margin;
+  const int stride = gridDim.x * blockDim.x;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += stride) {
+    const float lg = logits[i];
+    if (lg >= cutoff) {
+      const int pos = atomicAdd(&pkt->count, 1);
+      if (pos < kStochMaxCand) {
+        pkt->vals[pos] = lg;
+        pkt->ids[pos] = i;
+      }
+    }
+  }
+}
+
+void launch_apply_repeat_penalty(float* d_logits, int V,
+                                 const int32_t* d_uniq_ids, int n_uniq,
+                                 float repeat_penalty, cudaStream_t s) {
+  if (n_uniq <= 0 || repeat_penalty <= 1.0f) return;
+  const int threads = (n_uniq <= 64) ? 64 : ((n_uniq <= 128) ? 128 : 256);
+  apply_repeat_penalty_kernel<<<1, threads, 0, s>>>(d_logits, V, d_uniq_ids, n_uniq, repeat_penalty);
+}
+
+void launch_logits_compact_cutoff(const float* d_logits, int V, float temperature,
+                                  float* d_blk_max, float* d_max_out,
+                                  StochCandPacket* d_pkt, cudaStream_t s) {
+  constexpr int nblk = 256;
+  const float margin = 18.0f * fmaxf(0.05f, temperature);
+  logits_max_s1_kernel<<<nblk, 256, 0, s>>>(d_logits, V, d_blk_max);
+  logits_max_s2_kernel<<<1, 256, 0, s>>>(d_blk_max, nblk, d_max_out, d_pkt);
+  logits_compact_cutoff_kernel<<<nblk, 256, 0, s>>>(d_logits, V, d_max_out, margin, d_pkt);
+}
+
 }  // namespace g4x::mtp

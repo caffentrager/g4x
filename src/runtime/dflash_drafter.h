@@ -3,6 +3,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -10,6 +12,30 @@
 #include "runtime/gemma4_engine.h"
 
 namespace g4x {
+
+struct DFlashBlockController {
+  float ema_acc = 4.0f;
+  int zero_streak = 0;
+  int min_block = 3;
+  int max_block = 16;
+
+  explicit DFlashBlockController(int max_b = 16, int min_b = 3)
+      : min_block(std::max(2, std::min(min_b, max_b))),
+        max_block(std::max(2, std::min(max_b, spec::kMaxVerifyRows))) {}
+
+  int next_block(int rem_tokens) const {
+    const int target = (zero_streak >= 2)
+                           ? min_block
+                           : static_cast<int>(std::lround(ema_acc)) + 2;
+    const int clamped = std::max(min_block, std::min(max_block, target));
+    return std::max(2, std::min({clamped, spec::kMaxVerifyRows, rem_tokens + 1}));
+  }
+
+  void observe(int accepted_drafts) {
+    ema_acc = 0.65f * ema_acc + 0.35f * static_cast<float>(accepted_drafts);
+    zero_streak = (accepted_drafts == 0) ? (zero_streak + 1) : 0;
+  }
+};
 
 class DFlashDrafter {
  public:

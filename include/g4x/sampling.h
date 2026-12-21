@@ -137,6 +137,67 @@ inline void build_sparse_dist(float* logits, int V, const SamplingParams& sp,
   }
 }
 
+// Identical Top-K / top-p / tie-breaking logic operating solely on GPU-compacted candidates above cutoff.
+inline void build_sparse_dist_from_cands(const float* cand_vals, const int32_t* cand_ids, int n_cands,
+                                         const SamplingParams& sp, SparseDist& out) {
+  out.items.clear();
+  if (n_cands <= 0 || !cand_vals || !cand_ids) {
+    out.items.push_back({0, 1.0f});
+    return;
+  }
+
+  if (sp.temperature <= 0.0f) {
+    int32_t best_i = cand_ids[0];
+    float best_v = cand_vals[0];
+    for (int i = 1; i < n_cands; ++i) {
+      if (cand_vals[i] > best_v || (cand_vals[i] == best_v && cand_ids[i] < best_i)) {
+        best_v = cand_vals[i];
+        best_i = cand_ids[i];
+      }
+    }
+    out.items.push_back({best_i, 1.0f});
+    return;
+  }
+
+  const int K = std::clamp(sp.top_k > 0 ? sp.top_k : 128, 1, std::min(n_cands, 256));
+  thread_local std::vector<std::pair<float, int32_t>> cands;
+  cands.clear();
+  if (static_cast<int>(cands.capacity()) < n_cands) cands.reserve(static_cast<size_t>(n_cands));
+  for (int i = 0; i < n_cands; ++i) {
+    cands.push_back({cand_vals[i], cand_ids[i]});
+  }
+  const size_t keep = std::min<size_t>(static_cast<size_t>(K), cands.size());
+  std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(keep), cands.end(),
+                    [](const auto& a, const auto& b) {
+                      if (a.first != b.first) return a.first > b.first;
+                      return a.second < b.second;
+                    });
+  cands.resize(keep);
+
+  const float inv_t = 1.0f / std::max(1e-5f, sp.temperature);
+  double sum = 0.0;
+  thread_local std::vector<double> probs;
+  probs.resize(keep);
+  for (size_t i = 0; i < keep; ++i) {
+    probs[i] = std::exp(static_cast<double>(cands[i].first - cands[0].first) * static_cast<double>(inv_t));
+    sum += probs[i];
+  }
+  const double inv_s = (sum > 0.0) ? (1.0 / sum) : 0.0;
+  double cum = 0.0;
+  size_t n_p = 0;
+  for (size_t i = 0; i < keep; ++i) {
+    probs[i] *= inv_s;
+    cum += probs[i];
+    ++n_p;
+    if (sp.top_p < 1.0f && cum >= static_cast<double>(sp.top_p)) break;
+  }
+  const double renorm = (cum > 0.0) ? (1.0 / cum) : 0.0;
+  out.items.reserve(n_p);
+  for (size_t i = 0; i < n_p; ++i) {
+    out.items.push_back({cands[i].second, static_cast<float>(probs[i] * renorm)});
+  }
+}
+
 inline int32_t sample_from_dist(const SparseDist& d, uint64_t& rng_state) {
   if (d.items.empty()) return 0;
   if (d.items.size() == 1) return d.items[0].id;

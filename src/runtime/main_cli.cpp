@@ -18,7 +18,8 @@ int main(int argc, char** argv) {
   if (const char* env = std::getenv("G4X_MODEL_DIR"); env && *env) cfg.model_dir = env;
   std::string mtp_path;
   std::string dflash_dir;
-  int dflash_block = 8;
+  int dflash_block = 16;
+  bool dflash_adaptive = true;
   bool rebuild_dflash_q4 = false;
   std::vector<std::string> image_paths;
   std::string prompt = "Write a concise Python binary_search function.";
@@ -37,11 +38,14 @@ int main(int argc, char** argv) {
     else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
     else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
     else if (a == "--dflash-block" && i + 1 < argc) dflash_block = std::atoi(argv[++i]);
+    else if (a == "--dflash-adaptive") dflash_adaptive = true;
+    else if (a == "--no-dflash-adaptive") dflash_adaptive = false;
     else if (a == "--rebuild-dflash-q4") rebuild_dflash_q4 = true;
     else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
     else if (a == "--spec-pmin" && i + 1 < argc) spec_pmin = std::atof(argv[++i]);
     else if (a == "--pcie-frac" && i + 1 < argc) cfg.pcie_frac = std::atof(argv[++i]);
     else if (a == "--expert-profile" && i + 1 < argc) cfg.expert_profile_path = argv[++i];
+    else if (a == "--expert-profile-ro") cfg.expert_profile_readonly = true;
     else if (a == "--no-pin-ram") cfg.pin_ram_experts = false;
     else if (a == "--prompt-lookup") use_prompt_lookup = true;
     else if (a == "--no-prompt-lookup") use_prompt_lookup = false;
@@ -179,12 +183,14 @@ int main(int argc, char** argv) {
   if (use_dflash) {
     std::vector<int32_t> drafts, verify_in, verify_pred;
     std::vector<g4x::SparseDist> q_dists;
+    g4x::DFlashBlockController df_ctrl(dflash_block, 3);
     while (static_cast<int>(out_ids.size()) < max_tokens) {
       if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
       print_tok(next_tok);
       const int rem = max_tokens - static_cast<int>(out_ids.size());
       if (rem <= 0) break;
-      const int K = std::min({dflash_block, g4x::spec::kMaxVerifyRows, rem + 1});
+      const int K = dflash_adaptive ? df_ctrl.next_block(rem)
+                                    : std::min({dflash_block, g4x::spec::kMaxVerifyRows, rem + 1});
 
       if (stochastic) {
         const int n_dft = dflash.draft_tokens_stochastic(
@@ -211,6 +217,7 @@ int main(int argc, char** argv) {
           if (static_cast<int>(out_ids.size()) >= max_tokens) break;
         }
         total_accepted += vr.accepted;
+        if (dflash_adaptive) df_ctrl.observe(vr.accepted);
         dflash.inject_from_device(engine, engine.d_dflash_tap(), vr.accepted + 1, pos);
         if (hit_eos || static_cast<int>(out_ids.size()) >= max_tokens) break;
         next_tok = vr.next_token;
@@ -240,6 +247,7 @@ int main(int argc, char** argv) {
         if (static_cast<int>(out_ids.size()) >= max_tokens) break;
       }
       total_accepted += acc;
+      if (dflash_adaptive) df_ctrl.observe(acc);
       dflash.inject_from_device(engine, engine.d_dflash_tap(), acc + 1, pos);
       if (hit_eos || static_cast<int>(out_ids.size()) >= max_tokens) break;
       next_tok = verify_pred[static_cast<size_t>(acc)];

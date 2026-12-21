@@ -23,9 +23,12 @@ int main(int argc, char** argv) {
   cfg.profile = false;
   std::string mtp_path;
   std::string dflash_dir;
-  int dflash_block = 8;
+  int dflash_block = 16;
+  bool dflash_adaptive = true;
+  bool adaptive_pmin = false;
   bool rebuild_dflash_q4 = false;
   bool check_dflash_parity = false;
+  std::string calibrate_profile_path;
   int spec_k = 5;
   float spec_pmin = 0.55f;
   int gen_limit = 128;
@@ -38,12 +41,17 @@ int main(int argc, char** argv) {
     else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
     else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
     else if (a == "--dflash-block" && i + 1 < argc) dflash_block = std::atoi(argv[++i]);
+    else if (a == "--dflash-adaptive") dflash_adaptive = true;
+    else if (a == "--no-dflash-adaptive") dflash_adaptive = false;
+    else if (a == "--adaptive-pmin") adaptive_pmin = true;
+    else if (a == "--calibrate-profile" && i + 1 < argc) calibrate_profile_path = argv[++i];
     else if (a == "--rebuild-dflash-q4") rebuild_dflash_q4 = true;
     else if (a == "--check-dflash-parity") check_dflash_parity = true;
     else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
     else if (a == "--spec-pmin" && i + 1 < argc) spec_pmin = std::atof(argv[++i]);
     else if (a == "--pcie-frac" && i + 1 < argc) cfg.pcie_frac = std::atof(argv[++i]);
     else if (a == "--expert-profile" && i + 1 < argc) cfg.expert_profile_path = argv[++i];
+    else if (a == "--expert-profile-ro") cfg.expert_profile_readonly = true;
     else if (a == "--no-pin-ram") cfg.pin_ram_experts = false;
     else if (a == "--prompt-lookup") use_prompt_lookup = true;
     else if (a == "--no-prompt-lookup") use_prompt_lookup = false;
@@ -63,6 +71,11 @@ int main(int argc, char** argv) {
   if (cfg.model_dir.empty()) {
     std::fprintf(stderr, "Error: --model <dir> (or G4X_MODEL_DIR) is required.\n");
     return 1;
+  }
+  if (!calibrate_profile_path.empty()) {
+    cfg.expert_profile_path = calibrate_profile_path;
+    cfg.expert_profile_readonly = false;
+    cfg.reset_expert_profile = true;
   }
   if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
   else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;
@@ -93,6 +106,100 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "MTP error: %s\n", err.c_str());
       return 1;
     }
+  }
+
+  if (!calibrate_profile_path.empty()) {
+    static const char* kCalibPrompts[] = {
+        // 12 diverse Korean prompts (history, science, econ, phil, lit, daily, summary, translate, arch, KO code)
+        "조선 시대 세종대왕의 한글 창제 배경과 과학 기술 업적을 시대순으로 자세히 정리해 주세요.",
+        "양자 얽힘과 양자 컴퓨터의 큐비트가 기존 고전 컴퓨터와 어떻게 다른지 쉽게 설명해 주세요.",
+        "금리 인상이 부동산 시장, 환율, 가계 부채 및 소비 심리에 미치는 연쇄 효과를 분석해 주세요.",
+        "칸트의 정언명령과 공리주의의 윤리적 판단 기준을 일상적인 사례로 비교해 주세요.",
+        "늦가을 해질녘 한옥 마을 골목을 산책하는 장면을 감각적인 수필 문체로 묘사해 주세요.",
+        "오늘 저녁에 혼자 간단하게 만들 수 있는 따뜻한 한식 메뉴 3가지와 조리 팁을 알려주세요.",
+        "다음 글을 세 문장으로 핵심만 요약해 주세요: 인공지능 추론 가속 기술은 메모리 대역폭 병목을 줄이는 방향으로 발전하고 있으며, 양자화와 추측 디코딩, 하이브리드 오프로딩이 핵심 축입니다.",
+        "다음 영어 문장을 자연스러운 한국어 기술 문서 문체로 번역하고 주요 용어를 정리해 주세요: Speculative decoding amortizes expert weight reads across multiple candidate tokens per verification step.",
+        "대규모 트래픽을 처리하는 실시간 채팅 서비스의 백엔드 아키텍처와 캐시 전략을 한국어로 설계해 주세요.",
+        "파이썬으로 LRU 캐시 클래스를 OrderedDict와 타입 힌트, 한국어 주석을 포함해 구현해 주세요.",
+        "C++20으로 스레드 안전한 고정 크기 링 버퍼를 구현하고 각 함수 역할을 한국어 주석으로 설명해 주세요.",
+        "이커머스 주문 테이블에서 최근 30일 재구매율이 높은 상위 10개 상품을 구하는 SQL 쿼리를 작성하고 한국어로 해설해 주세요.",
+        // 4 balanced English code / prose prompts
+        "Implement a thread-safe bounded blocking queue in C++20 with std::mutex and std::condition_variable.",
+        "Write a clean Python FastAPI endpoint with Pydantic validation for uploading and summarizing a document.",
+        "Explain the difference between sliding-window attention and global FlashAttention-2 in transformer inference.",
+        "Compare B-tree and LSM-tree storage engines in terms of write amplification, read latency, and compaction.",
+    };
+    const int n_cal = static_cast<int>(sizeof(kCalibPrompts) / sizeof(kCalibPrompts[0]));
+    std::printf("=== g4x Expert Profile Calibration (%d prompts, 128 gen tok each) -> %s ===\n",
+                n_cal, calibrate_profile_path.c_str());
+    const auto tc0 = std::chrono::steady_clock::now();
+    int64_t total_gen = 0;
+    for (int i = 0; i < n_cal; ++i) {
+      engine.reset_kv();
+      const std::string full = std::string("<bos><|turn>user\n") + kCalibPrompts[i] +
+                               "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+      const auto ids = tok.encode(full, false);
+      int32_t next_tok = 0;
+      if (!engine.prefill_tokens(ids.data(), static_cast<int>(ids.size()), 0, &next_tok, nullptr, &err)) {
+        std::fprintf(stderr, "Calib prefill error #%d: %s\n", i, err.c_str());
+        return 1;
+      }
+      int pos = static_cast<int>(ids.size());
+      int gen_n = 0;
+      if (mtp.is_loaded()) {
+        int tap_row_idx = 0;
+        std::vector<int32_t> drafts, verify_in, verify_pred;
+        while (gen_n < 128) {
+          if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+          ++gen_n;
+          if (gen_n >= 128) break;
+          const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, 128 - gen_n});
+          const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
+          const int n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, nullptr);
+          const int R = 1 + n_dft;
+          verify_in.resize(static_cast<size_t>(R));
+          verify_in[0] = next_tok;
+          for (int k = 0; k < n_dft; ++k) verify_in[static_cast<size_t>(1 + k)] = drafts[static_cast<size_t>(k)];
+          verify_pred.resize(static_cast<size_t>(R));
+          if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
+            std::fprintf(stderr, "Calib verify error #%d: %s\n", i, err.c_str());
+            return 1;
+          }
+          int acc = 0;
+          bool hit_eos = false;
+          while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
+            const int32_t tid = drafts[static_cast<size_t>(acc)];
+            if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+            ++gen_n;
+            ++acc;
+            if (gen_n >= 128) break;
+          }
+          if (hit_eos || gen_n >= 128) break;
+          next_tok = verify_pred[static_cast<size_t>(acc)];
+          tap_row_idx = acc;
+          pos += (acc + 1);
+        }
+      } else {
+        for (int g = 0; g < 128; ++g) {
+          if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+          ++gen_n;
+          if (!engine.step_token(next_tok, pos++, true, &next_tok, nullptr, &err)) {
+            std::fprintf(stderr, "Calib step error #%d: %s\n", i, err.c_str());
+            return 1;
+          }
+        }
+      }
+      total_gen += gen_n;
+      std::printf("[cal %2d/%2d] pt=%zu gen=%d\n", i + 1, n_cal, ids.size(), gen_n);
+    }
+    const double cal_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tc0).count();
+    if (!engine.save_expert_profile(calibrate_profile_path)) {
+      std::fprintf(stderr, "Failed to save expert profile to %s\n", calibrate_profile_path.c_str());
+      return 1;
+    }
+    std::printf("=== Calibration done in %.2fs | total_gen=%lld tok | saved=%s ===\n",
+                cal_s, static_cast<long long>(total_gen), calibrate_profile_path.c_str());
+    return 0;
   }
 
   const BenchPrompt suite[] = {
@@ -134,13 +241,15 @@ int main(int argc, char** argv) {
 
     if (dflash.is_loaded()) {
       std::vector<int32_t> drafts, verify_in, verify_pred;
+      g4x::DFlashBlockController df_ctrl(dflash_block, 3);
       while (static_cast<int>(gen.size()) < bp.gen_tokens) {
         if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
         gen.push_back(next_tok);
         if (static_cast<int>(gen.size()) >= bp.gen_tokens) break;
 
         const int rem = bp.gen_tokens - static_cast<int>(gen.size());
-        const int K = std::min({dflash_block, g4x::spec::kMaxVerifyRows, rem + 1});
+        const int K = dflash_adaptive ? df_ctrl.next_block(rem)
+                                      : std::min({dflash_block, g4x::spec::kMaxVerifyRows, rem + 1});
         const int n_dft = dflash.draft_tokens(engine, next_tok, pos, K, drafts, &total_draft_ms);
         total_drafted += n_dft;
 
@@ -166,6 +275,7 @@ int main(int argc, char** argv) {
           if (static_cast<int>(gen.size()) >= bp.gen_tokens) break;
         }
         total_accepted += acc;
+        if (dflash_adaptive) df_ctrl.observe(acc);
         dflash.inject_from_device(engine, engine.d_dflash_tap(), acc + 1, pos);
         if (hit_eos || static_cast<int>(gen.size()) >= bp.gen_tokens) break;
 
@@ -187,6 +297,7 @@ int main(int argc, char** argv) {
       // `engine.d_tap_rows()` holds the post-final-norm hidden state from `pos - 1`!
       int tap_row_idx = 0;
       int pl_cooldown = 0;
+      float ema_mtp_acc = 2.5f;
       std::vector<int32_t> history = ids;
       std::vector<int32_t> drafts;
       std::vector<int32_t> verify_in;
@@ -209,7 +320,11 @@ int main(int argc, char** argv) {
         }
         if (!used_pl) {
           const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
-          n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, &total_draft_ms);
+          float cur_pmin = spec_pmin;
+          if (adaptive_pmin) {
+            cur_pmin = (ema_mtp_acc < 1.6f) ? 0.70f : ((ema_mtp_acc < 2.8f) ? 0.65f : 0.55f);
+          }
+          n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, cur_pmin, drafts, &total_draft_ms);
         }
         total_drafted += n_dft;
 
@@ -245,6 +360,7 @@ int main(int argc, char** argv) {
           --pl_cooldown;
         }
         total_accepted += acc;
+        if (!used_pl) ema_mtp_acc = 0.70f * ema_mtp_acc + 0.30f * static_cast<float>(acc);
         if (hit_eos || static_cast<int>(gen.size()) >= bp.gen_tokens) break;
 
         // Bonus token = verify_pred[acc], its post-final-norm hidden state is at tap row `acc`!

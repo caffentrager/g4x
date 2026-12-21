@@ -255,7 +255,7 @@ bool Gemma4Engine::save_expert_profile(const std::string& path) const {
 }
 
 void Gemma4Engine::unload() {
-  if (!cfg_.expert_profile_path.empty() && !layers_.empty()) {
+  if (!cfg_.expert_profile_path.empty() && !cfg_.expert_profile_readonly && !layers_.empty()) {
     save_expert_profile(cfg_.expert_profile_path);
   }
   stop_promote_thread();
@@ -904,7 +904,8 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
 
   // Sort hottest experts first (learned expert profile if present, else fitq_stats.json calib freq)
   std::memset(exp_hit_counts_, 0, sizeof(exp_hit_counts_));
-  const bool has_profile = !cfg.expert_profile_path.empty() && load_expert_profile(cfg.expert_profile_path);
+  const bool has_profile = !cfg.expert_profile_path.empty() && !cfg.reset_expert_profile &&
+                           load_expert_profile(cfg.expert_profile_path);
   if (has_profile && cfg.verbose) {
     std::printf("[g4x] Loaded expert profile from %s\n", cfg.expert_profile_path.c_str());
   }

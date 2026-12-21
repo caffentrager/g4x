@@ -113,6 +113,9 @@ class MtpDrafter {
   float* d_out_prob_ = nullptr;  // [1]
   int32_t* d_pos_seen_ = nullptr;  // [2] = {pos0, seen} for CUDA Graph indirect RoPE/GQA!
   void* d_loop_state_ = nullptr;   // MtpLoopState for CUDA 13.1 Conditional WHILE graph!
+  int32_t* d_cur_tok_ = nullptr;   // [1] for zero-copy embed inside stochastic graph
+  int32_t* d_rep_ids_ = nullptr;   // [256] deduplicated repeat-penalty ids
+  float* d_max_out_ = nullptr;     // [1] max logit for GPU cutoff compaction
 
   // Pinned host buffers for zero-stall 11 KiB embed H2D & 8-byte result D2H
   float* h_emb_ = nullptr;       // [2816]
@@ -120,6 +123,9 @@ class MtpDrafter {
   float* h_prob_ = nullptr;
   int32_t* h_pos_seen_ = nullptr;
   void* h_loop_state_ = nullptr;   // MtpLoopState
+  int32_t* h_cur_tok_ = nullptr;
+  int32_t* h_rep_ids_ = nullptr;
+  void* h_stoch_pkt_ = nullptr;    // StochCandPacket (~8.2 KiB)
 
   // Single-launch CUDA 13.1 Conditional WHILE Graph (executes ALL 1..max_k steps, skips final post_proj!)
   cudaGraph_t graph_loop_ = nullptr;
@@ -142,6 +148,7 @@ class MtpDrafter {
   const int8_t* cap_stoch_kv_glob_ = nullptr;
   float* cap_stoch_d_logits_ = nullptr;
   float* cap_stoch_h_logits_ = nullptr;
+  const uint8_t* cap_stoch_emb_u8_ = nullptr;
 };
 
 }  // namespace g4x

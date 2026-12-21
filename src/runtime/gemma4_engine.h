@@ -36,6 +36,8 @@ struct EngineConfig {
   bool pin_ram_experts = true;   // Contiguous 2MB-hugepage pinned RAM arena for zero-copy PCIe Gen4 DMA
   float pcie_frac = 0.0f;        // Fraction of decode cold misses offloaded over PCIe DMA (0.0 = CPU-only)
   std::string expert_profile_path;  // Optional binary hit-count profile loaded on start & saved on unload
+  bool expert_profile_readonly = false;  // Do not overwrite expert_profile_path on unload
+  bool reset_expert_profile = false;     // Ignore existing file on load (for fresh calibration)
   bool profile = false;
   bool verbose = true;
 };

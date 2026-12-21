@@ -50,6 +50,23 @@ void launch_q4_0_lm_head_logits(const uint8_t* d_qs, const __half* d_wsc, int V,
                                 const int8_t* d_xq, const float* d_xd, const int32_t* d_xs,
                                 float* d_logits_out, cudaStream_t s);
 
+// 100%-lossless GPU candidate compaction for stochastic MTP (1 MiB logits D2H -> ~8 KiB packet!).
+inline constexpr int kStochMaxCand = 1024;
+struct alignas(16) StochCandPacket {
+  int32_t count;
+  int32_t pad;
+  float vals[kStochMaxCand];
+  int32_t ids[kStochMaxCand];
+};
+
+void launch_apply_repeat_penalty(float* d_logits, int V,
+                                 const int32_t* d_uniq_ids, int n_uniq,
+                                 float repeat_penalty, cudaStream_t s);
+
+void launch_logits_compact_cutoff(const float* d_logits, int V, float temperature,
+                                  float* d_blk_max, float* d_max_out,
+                                  StochCandPacket* d_pkt, cudaStream_t s);
+
 // Device-side loop state for CUDA 13.1 Conditional WHILE Graph MTP drafting (1 launch for all K steps!).
 struct alignas(16) MtpLoopState {
   int32_t pos_seen[2];     // [0]=pos0, [1]=seen (read indirectly by RoPE & GQA)

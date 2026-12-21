@@ -1,5 +1,6 @@
 #include "runtime/mtp_drafter.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -58,14 +59,21 @@ void MtpDrafter::unload() {
   cap_stoch_kv_glob_ = nullptr;
   cap_stoch_d_logits_ = nullptr;
   cap_stoch_h_logits_ = nullptr;
+  cap_stoch_emb_u8_ = nullptr;
   if (d_slab_) { cudaFree(d_slab_); d_slab_ = nullptr; }
   if (d_scratch_) { cudaFree(d_scratch_); d_scratch_ = nullptr; }
   d_loop_state_ = nullptr;
+  d_cur_tok_ = nullptr;
+  d_rep_ids_ = nullptr;
+  d_max_out_ = nullptr;
   if (h_emb_) { cudaFreeHost(h_emb_); h_emb_ = nullptr; }
   if (h_tok_) { cudaFreeHost(h_tok_); h_tok_ = nullptr; }
   if (h_prob_) { cudaFreeHost(h_prob_); h_prob_ = nullptr; }
   if (h_pos_seen_) { cudaFreeHost(h_pos_seen_); h_pos_seen_ = nullptr; }
   if (h_loop_state_) { cudaFreeHost(h_loop_state_); h_loop_state_ = nullptr; }
+  if (h_cur_tok_) { cudaFreeHost(h_cur_tok_); h_cur_tok_ = nullptr; }
+  if (h_rep_ids_) { cudaFreeHost(h_rep_ids_); h_rep_ids_ = nullptr; }
+  if (h_stoch_pkt_) { cudaFreeHost(h_stoch_pkt_); h_stoch_pkt_ = nullptr; }
   loaded_ = false;
   vram_bytes_ = 0;
 }
@@ -252,6 +260,9 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err) {
   const size_t o_op = take_scr(sizeof(float));
   const size_t o_ps = take_scr(2 * sizeof(int32_t));
   const size_t o_ls = take_scr(sizeof(mtp::MtpLoopState));
+  const size_t o_ct = take_scr(sizeof(int32_t));
+  const size_t o_rp = take_scr(256 * sizeof(int32_t));
+  const size_t o_mx = take_scr(sizeof(float));
 
   cuda_chk(cudaMalloc(&d_scratch_, scr_off), "mtp scratch alloc");
   auto* sb = static_cast<uint8_t*>(d_scratch_);
@@ -273,12 +284,18 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err) {
   d_out_prob_ = reinterpret_cast<float*>(sb + o_op);
   d_pos_seen_ = reinterpret_cast<int32_t*>(sb + o_ps);
   d_loop_state_ = sb + o_ls;
+  d_cur_tok_ = reinterpret_cast<int32_t*>(sb + o_ct);
+  d_rep_ids_ = reinterpret_cast<int32_t*>(sb + o_rp);
+  d_max_out_ = reinterpret_cast<float*>(sb + o_mx);
 
   cuda_chk(cudaMallocHost(&h_emb_, kBackbone * sizeof(float)), "mtp pin h_emb");
   cuda_chk(cudaMallocHost(&h_tok_, sizeof(int32_t)), "mtp pin h_tok");
   cuda_chk(cudaMallocHost(&h_prob_, sizeof(float)), "mtp pin h_prob");
   cuda_chk(cudaMallocHost(&h_pos_seen_, 2 * sizeof(int32_t)), "mtp pin h_pos_seen");
   cuda_chk(cudaMallocHost(&h_loop_state_, sizeof(mtp::MtpLoopState)), "mtp pin h_loop_state");
+  cuda_chk(cudaMallocHost(&h_cur_tok_, sizeof(int32_t)), "mtp pin h_cur_tok");
+  cuda_chk(cudaMallocHost(&h_rep_ids_, 256 * sizeof(int32_t)), "mtp pin h_rep_ids");
+  cuda_chk(cudaMallocHost(&h_stoch_pkt_, sizeof(mtp::StochCandPacket)), "mtp pin h_stoch_pkt");
 
   vram_bytes_ = slab_bytes + scr_off;
   load_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -585,19 +602,28 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
 
   const auto kv_swa = target.shared_kv_view(28);
   const auto kv_glob = target.shared_kv_view(29);
+  const uint8_t* d_emb_u8_zc = target.emb_u8_dev();
+  const uint16_t* d_emb_sc_zc = target.emb_scale_dev();
+  const bool use_zc_emb = (d_emb_u8_zc != nullptr && d_emb_sc_zc != nullptr);
 
   h_pos_seen_[0] = pos0;
   h_pos_seen_[1] = seen;
   cuda_chk(cudaMemcpyAsync(d_pos_seen_, h_pos_seen_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, s), "mtp stoch H2D pos");
 
   if (!graph_stoch_exec_ || cap_stoch_kv_swa_ != kv_swa.v_i8 || cap_stoch_kv_glob_ != kv_glob.v_i8 ||
-      cap_stoch_d_logits_ != d_logits_scratch || cap_stoch_h_logits_ != h_logits_buf) {
+      cap_stoch_d_logits_ != d_logits_scratch || cap_stoch_h_logits_ != h_logits_buf ||
+      cap_stoch_emb_u8_ != d_emb_u8_zc) {
     if (graph_stoch_exec_) { cudaGraphExecDestroy(graph_stoch_exec_); graph_stoch_exec_ = nullptr; }
     if (graph_stoch_) { cudaGraphDestroy(graph_stoch_); graph_stoch_ = nullptr; }
     ops::init_rope_tables();
     cuda_chk(cudaStreamSynchronize(s), "mtp stoch sync before capture");
     cuda_chk(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "mtp stoch begin capture");
-    cuda_chk(cudaMemcpyAsync(d_in_, h_emb_, kBackbone * sizeof(float), cudaMemcpyHostToDevice, s), "cap stoch H2D emb");
+    if (use_zc_emb) {
+      cuda_chk(cudaMemcpyAsync(d_cur_tok_, h_cur_tok_, sizeof(int32_t), cudaMemcpyHostToDevice, s), "cap stoch H2D tok");
+      mtp::launch_embed_lookup_i8_scaled(d_emb_u8_zc, d_emb_sc_zc, d_cur_tok_, kBackbone, emb_scale, d_in_, s);
+    } else {
+      cuda_chk(cudaMemcpyAsync(d_in_, h_emb_, kBackbone * sizeof(float), cudaMemcpyHostToDevice, s), "cap stoch H2D emb");
+    }
     mtp::launch_quantize_q8_1(d_in_, 2 * kBackbone, d_xq_, d_xd_, d_xs_, s);
     mtp::launch_q4_0_gemv(pre_proj_.qs, pre_proj_.sc, pre_proj_.M, pre_proj_.K, d_xq_, d_xd_, d_xs_, d_hs_, s);
     mtp::launch_rms_norm_q8_1(d_hs_, layers_[0].d_attn_norm, kDim, spec::kRmsNormEps, d_xq_, d_xd_, d_xs_, nullptr, s);
@@ -626,14 +652,13 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
         lm_head_.qs, lm_head_.sc, kVocab, kDim, d_xq_, d_xd_, d_xs_, d_logits_scratch, s);
     mtp::launch_q4_0_gemv(post_proj_.qs, post_proj_.sc, post_proj_.M, post_proj_.K,
                           d_xq_, d_xd_, d_xs_, d_in_ + kBackbone, s);
-    cuda_chk(cudaMemcpyAsync(h_logits_buf, d_logits_scratch, static_cast<size_t>(kVocab) * sizeof(float),
-                             cudaMemcpyDeviceToHost, s), "cap stoch D2H logits");
     cuda_chk(cudaStreamEndCapture(s, &graph_stoch_), "mtp stoch end capture");
     cuda_chk(cudaGraphInstantiate(&graph_stoch_exec_, graph_stoch_, nullptr, nullptr, 0), "mtp stoch instantiate");
     cap_stoch_kv_swa_ = kv_swa.v_i8;
     cap_stoch_kv_glob_ = kv_glob.v_i8;
     cap_stoch_d_logits_ = d_logits_scratch;
     cap_stoch_h_logits_ = h_logits_buf;
+    cap_stoch_emb_u8_ = d_emb_u8_zc;
   }
 
   std::vector<int32_t> hist_tail;
@@ -646,27 +671,84 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
   out_tokens.reserve(static_cast<size_t>(max_k));
   out_q_dists.reserve(static_cast<size_t>(max_k));
 
+  // Alias StochCandPacket right after d_logits_scratch inside 36 MiB Union Arena A (0 extra VRAM!).
+  auto* d_pkt = reinterpret_cast<mtp::StochCandPacket*>(d_logits_scratch + kVocab);
+  auto* h_pkt = static_cast<mtp::StochCandPacket*>(h_stoch_pkt_);
+
   int32_t cur_tok = anchor;
   float cum_conf = 1.0f;
+  std::vector<int32_t> uniq_rep;
   for (int step = 0; step < max_k; ++step) {
-    int8row_lookup_f32_ref(target.emb_u8(), target.emb_scale(), cur_tok, kBackbone, h_emb_);
-    for (int i = 0; i < kBackbone; ++i) h_emb_[i] *= emb_scale;
+    if (use_zc_emb) {
+      *h_cur_tok_ = cur_tok;
+    } else {
+      int8row_lookup_f32_ref(target.emb_u8(), target.emb_scale(), cur_tok, kBackbone, h_emb_);
+      for (int i = 0; i < kBackbone; ++i) h_emb_[i] *= emb_scale;
+    }
 
     cuda_chk(cudaGraphLaunch(graph_stoch_exec_, s), "mtp stoch graph launch");
-    cuda_chk(cudaStreamSynchronize(s), "mtp stoch sync step");
+
+    // Apply deduplicated repeat penalty on GPU so compaction sees exact penalized logits!
+    bool rep_gpu_ok = true;
+    if (sp.repeat_penalty > 1.0f && sp.repeat_last_n > 0 && !hist_tail.empty()) {
+      const size_t start = (hist_tail.size() > static_cast<size_t>(sp.repeat_last_n))
+                               ? (hist_tail.size() - static_cast<size_t>(sp.repeat_last_n))
+                               : 0;
+      uniq_rep.clear();
+      uniq_rep.reserve(hist_tail.size() - start);
+      for (size_t i = start; i < hist_tail.size(); ++i) {
+        const int32_t tid = hist_tail[i];
+        if (tid >= 0 && tid < kVocab) uniq_rep.push_back(tid);
+      }
+      std::sort(uniq_rep.begin(), uniq_rep.end());
+      uniq_rep.erase(std::unique(uniq_rep.begin(), uniq_rep.end()), uniq_rep.end());
+      if (uniq_rep.size() <= 256) {
+        if (!uniq_rep.empty()) {
+          std::memcpy(h_rep_ids_, uniq_rep.data(), uniq_rep.size() * sizeof(int32_t));
+          cuda_chk(cudaMemcpyAsync(d_rep_ids_, h_rep_ids_, uniq_rep.size() * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, s), "mtp stoch H2D rep");
+          mtp::launch_apply_repeat_penalty(d_logits_scratch, kVocab, d_rep_ids_,
+                                           static_cast<int>(uniq_rep.size()), sp.repeat_penalty, s);
+        }
+      } else {
+        rep_gpu_ok = false;
+      }
+    }
 
     SparseDist q_dist;
-    build_sparse_dist(h_logits_buf, kVocab, sp, hist_tail.data(), hist_tail.size(), q_dist);
+    if (rep_gpu_ok) {
+      mtp::launch_logits_compact_cutoff(d_logits_scratch, kVocab, sp.temperature,
+                                        d_blk_val_, d_max_out_, d_pkt, s);
+      cuda_chk(cudaMemcpyAsync(h_pkt, d_pkt, sizeof(mtp::StochCandPacket), cudaMemcpyDeviceToHost, s),
+               "mtp stoch D2H pkt");
+      cuda_chk(cudaStreamSynchronize(s), "mtp stoch sync pkt");
+      if (h_pkt->count <= mtp::kStochMaxCand) {
+        build_sparse_dist_from_cands(h_pkt->vals, h_pkt->ids, h_pkt->count, sp, q_dist);
+      } else {
+        cuda_chk(cudaMemcpyAsync(h_logits_buf, d_logits_scratch, static_cast<size_t>(kVocab) * sizeof(float),
+                                 cudaMemcpyDeviceToHost, s), "mtp stoch fallback D2H");
+        cuda_chk(cudaStreamSynchronize(s), "mtp stoch fallback sync");
+        build_sparse_dist(h_logits_buf, kVocab, sp, nullptr, 0, q_dist);
+      }
+    } else {
+      cuda_chk(cudaMemcpyAsync(h_logits_buf, d_logits_scratch, static_cast<size_t>(kVocab) * sizeof(float),
+                               cudaMemcpyDeviceToHost, s), "mtp stoch full D2H");
+      cuda_chk(cudaStreamSynchronize(s), "mtp stoch full sync");
+      build_sparse_dist(h_logits_buf, kVocab, sp, hist_tail.data(), hist_tail.size(), q_dist);
+    }
+
     if (q_dist.items.empty()) break;
     const float p1 = q_dist.items[0].prob;
-    cum_conf *= std::min(1.0f, 0.28f + 0.82f * p1);
     const int32_t sampled = sample_from_dist(q_dist, rng_state);
+    const float q_s = q_dist.prob_of(sampled);
+    cum_conf *= std::min(1.0f, 0.22f + 0.78f * std::sqrt(std::max(0.0f, p1 * q_s)));
     out_tokens.push_back(sampled);
     out_q_dists.push_back(std::move(q_dist));
     hist_tail.push_back(sampled);
     cur_tok = sampled;
     if (sampled == eos_id || sampled == turn_end_id) break;
-    if (step >= 1 && cum_conf < 0.35f) break;
+    if (step == 0 && cum_conf < 0.28f) break;
+    if (step >= 1 && cum_conf < 0.36f) break;
   }
 
   if (draft_ms_out) {
