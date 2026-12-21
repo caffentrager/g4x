@@ -132,7 +132,8 @@ void launch_gqa_prefill_glob_keqv_tiled(const float* d_q,
                                         int R, int n_q, int n_kv, int kv_end0, int kv_cap,
                                         __half* d_v_fp16, __half* d_kr_fp16,
                                         float* d_m, float* d_l, int tile_cap,
-                                        float* d_out, cudaStream_t s);
+                                        float* d_out, cudaStream_t s,
+                                        const uint8_t* d_v_tq4 = nullptr);
 
 // Helper for MTP drafter: Q-only RMSNorm + RoPE(pos) (no KV store).
 void launch_q_norm_rope_only(const float* d_q_raw, const float* d_q_norm,

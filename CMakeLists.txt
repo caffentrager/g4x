@@ -60,6 +60,7 @@ add_library(g4x_runtime STATIC
   src/gpu_ptx/mtp_kernels.cu
   src/gpu_ptx/dflash_kernels.cu
   src/gpu_ptx/vision_kernels.cu
+  src/gpu_ptx/turboquant_kv.cu
   src/vision/gemma4_vision.cpp
   src/runtime/tokenizer.cpp
   src/runtime/gemma4_engine.cpp

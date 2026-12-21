@@ -12,6 +12,7 @@
 #include "g4x/gemma4_ops.h"
 #include "g4x/spec.h"
 #include "gpu_ptx/mtp_kernels.h"
+#include "gpu_ptx/turboquant_kv.h"
 #include "loader/gguf_min.h"
 
 namespace g4x {
@@ -323,6 +324,8 @@ int MtpDrafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, const f
 
   const auto kv_swa = target.shared_kv_view(28);
   const auto kv_glob = target.shared_kv_view(29);
+  const int8_t* key_swa = kv_swa.is_tq ? reinterpret_cast<const int8_t*>(kv_swa.v_tq4) : kv_swa.v_i8;
+  const int8_t* key_glob = kv_glob.is_tq ? reinterpret_cast<const int8_t*>(kv_glob.v_tq4) : kv_glob.v_i8;
 
   // Fast path: CUDA 13.1 Conditional WHILE + IF Graph (1 launch + 1 sync for ALL 1..max_k steps,
   // zero-copy GPU embedding lookup, skips post_proj on final step!)
@@ -332,11 +335,12 @@ int MtpDrafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, const f
     auto* d_st = static_cast<mtp::MtpLoopState*>(d_loop_state_);
     auto* h_st = static_cast<mtp::MtpLoopState*>(h_loop_state_);
 
-    if (!graph_loop_exec_ || cap_loop_kv_swa_ != kv_swa.v_i8 || cap_loop_kv_glob_ != kv_glob.v_i8 ||
+    if (!graph_loop_exec_ || cap_loop_kv_swa_ != key_swa || cap_loop_kv_glob_ != key_glob ||
         cap_loop_emb_u8_ != d_emb_u8_zc) {
       if (graph_loop_exec_) { cudaGraphExecDestroy(graph_loop_exec_); graph_loop_exec_ = nullptr; }
       if (graph_loop_) { cudaGraphDestroy(graph_loop_); graph_loop_ = nullptr; }
       ops::init_rope_tables();
+      if (kv_swa.is_tq || kv_glob.is_tq) tq::init_tq_rope_tables();
       cuda_chk(cudaStreamSynchronize(s), "mtp loop sync before capture");
 
       const char* fail_step = "ok";
@@ -377,10 +381,17 @@ int MtpDrafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, const f
           mtp::launch_q4_0_gemv(lw.wq.qs, lw.wq.sc, lw.wq.M, lw.wq.K, d_xq_, d_xd_, d_xs_, d_q_raw_, s);
           ops::launch_q_norm_rope_only(d_q_raw_, lw.d_q_norm, lw.n_q, lw.hd, lw.rot_pairs, spec::kRmsNormEps, 0,
                                        d_q_rot_, s, &d_st->pos_seen[0]);
-          ops::launch_gqa_attn_i8(
-              d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
-              1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-              d_att_, nullptr, s, &d_st->pos_seen[1]);
+          if (kv.is_tq) {
+            tq::launch_gqa_attn_tq4(
+                d_q_rot_, kv.k_tq4, kv.k_sc, kv.k_qjl_sc, kv.v_tq4, kv.v_sc, kv.k_norm,
+                1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
+                d_att_, nullptr, s, &d_st->pos_seen[1]);
+          } else {
+            ops::launch_gqa_attn_i8(
+                d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
+                1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
+                d_att_, nullptr, s, &d_st->pos_seen[1]);
+          }
           mtp::launch_quantize_q8_1(d_att_, lw.wo.K, d_xq_, d_xd_, d_xs_, s);
           mtp::launch_q4_0_gemv(lw.wo.qs, lw.wo.sc, lw.wo.M, lw.wo.K, d_xq_, d_xd_, d_xs_, d_tmp_, s);
           mtp::launch_res_add_norm_scale_next_q8_1(
@@ -459,8 +470,8 @@ int MtpDrafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, const f
         if (graph_loop_) { cudaGraphDestroy(graph_loop_); graph_loop_ = nullptr; }
         cond_graph_failed_ = true;
       } else {
-        cap_loop_kv_swa_ = kv_swa.v_i8;
-        cap_loop_kv_glob_ = kv_glob.v_i8;
+        cap_loop_kv_swa_ = key_swa;
+        cap_loop_kv_glob_ = key_glob;
         cap_loop_emb_u8_ = d_emb_u8_zc;
         std::printf("[g4x MTP] Conditional WHILE+IF graph active (1 launch / all draft steps)\n");
       }
@@ -497,11 +508,12 @@ int MtpDrafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, const f
   cuda_chk(cudaMemcpyAsync(d_pos_seen_, h_pos_seen_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, s), "mtp H2D pos");
 
   // Lazily capture the entire 34-kernel MTP draft step into ONE single CUDA Graph!
-  if (!graph_exec_ || cap_kv_swa_ != kv_swa.v_i8 || cap_kv_glob_ != kv_glob.v_i8) {
+  if (!graph_exec_ || cap_kv_swa_ != key_swa || cap_kv_glob_ != key_glob) {
     if (graph_exec_) { cudaGraphExecDestroy(graph_exec_); graph_exec_ = nullptr; }
     if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }
     // Ensure RoPE constant tables are initialized BEFORE stream capture!
     ops::init_rope_tables();
+    if (kv_swa.is_tq || kv_glob.is_tq) tq::init_tq_rope_tables();
     cuda_chk(cudaStreamSynchronize(s), "mtp sync before graph capture");
     cuda_chk(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "mtp begin capture");
     cuda_chk(cudaMemcpyAsync(d_in_, h_emb_, kBackbone * sizeof(float), cudaMemcpyHostToDevice, s), "cap H2D emb");
@@ -514,10 +526,17 @@ int MtpDrafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, const f
       mtp::launch_q4_0_gemv(lw.wq.qs, lw.wq.sc, lw.wq.M, lw.wq.K, d_xq_, d_xd_, d_xs_, d_q_raw_, s);
       ops::launch_q_norm_rope_only(d_q_raw_, lw.d_q_norm, lw.n_q, lw.hd, lw.rot_pairs, spec::kRmsNormEps, 0,
                                    d_q_rot_, s, d_pos_seen_);
-      ops::launch_gqa_attn_i8(
-          d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
-          1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-          d_att_, nullptr, s, d_pos_seen_ + 1);
+      if (kv.is_tq) {
+        tq::launch_gqa_attn_tq4(
+            d_q_rot_, kv.k_tq4, kv.k_sc, kv.k_qjl_sc, kv.v_tq4, kv.v_sc, kv.k_norm,
+            1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
+            d_att_, nullptr, s, d_pos_seen_ + 1);
+      } else {
+        ops::launch_gqa_attn_i8(
+            d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
+            1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
+            d_att_, nullptr, s, d_pos_seen_ + 1);
+      }
       mtp::launch_quantize_q8_1(d_att_, lw.wo.K, d_xq_, d_xd_, d_xs_, s);
       mtp::launch_q4_0_gemv(lw.wo.qs, lw.wo.sc, lw.wo.M, lw.wo.K, d_xq_, d_xd_, d_xs_, d_tmp_, s);
       mtp::launch_res_add_norm_scale_next_q8_1(
@@ -538,8 +557,8 @@ int MtpDrafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, const f
     cuda_chk(cudaMemcpyAsync(h_prob_, d_out_prob_, sizeof(float), cudaMemcpyDeviceToHost, s), "cap D2H prob");
     cuda_chk(cudaStreamEndCapture(s, &graph_), "mtp end capture");
     cuda_chk(cudaGraphInstantiate(&graph_exec_, graph_, nullptr, nullptr, 0), "mtp graph instantiate");
-    cap_kv_swa_ = kv_swa.v_i8;
-    cap_kv_glob_ = kv_glob.v_i8;
+    cap_kv_swa_ = key_swa;
+    cap_kv_glob_ = key_glob;
   }
 
   int32_t cur_tok = anchor;
@@ -602,6 +621,8 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
 
   const auto kv_swa = target.shared_kv_view(28);
   const auto kv_glob = target.shared_kv_view(29);
+  const int8_t* key_swa = kv_swa.is_tq ? reinterpret_cast<const int8_t*>(kv_swa.v_tq4) : kv_swa.v_i8;
+  const int8_t* key_glob = kv_glob.is_tq ? reinterpret_cast<const int8_t*>(kv_glob.v_tq4) : kv_glob.v_i8;
   const uint8_t* d_emb_u8_zc = target.emb_u8_dev();
   const uint16_t* d_emb_sc_zc = target.emb_scale_dev();
   const bool use_zc_emb = (d_emb_u8_zc != nullptr && d_emb_sc_zc != nullptr);
@@ -610,12 +631,13 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
   h_pos_seen_[1] = seen;
   cuda_chk(cudaMemcpyAsync(d_pos_seen_, h_pos_seen_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice, s), "mtp stoch H2D pos");
 
-  if (!graph_stoch_exec_ || cap_stoch_kv_swa_ != kv_swa.v_i8 || cap_stoch_kv_glob_ != kv_glob.v_i8 ||
+  if (!graph_stoch_exec_ || cap_stoch_kv_swa_ != key_swa || cap_stoch_kv_glob_ != key_glob ||
       cap_stoch_d_logits_ != d_logits_scratch || cap_stoch_h_logits_ != h_logits_buf ||
       cap_stoch_emb_u8_ != d_emb_u8_zc) {
     if (graph_stoch_exec_) { cudaGraphExecDestroy(graph_stoch_exec_); graph_stoch_exec_ = nullptr; }
     if (graph_stoch_) { cudaGraphDestroy(graph_stoch_); graph_stoch_ = nullptr; }
     ops::init_rope_tables();
+    if (kv_swa.is_tq || kv_glob.is_tq) tq::init_tq_rope_tables();
     cuda_chk(cudaStreamSynchronize(s), "mtp stoch sync before capture");
     cuda_chk(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "mtp stoch begin capture");
     if (use_zc_emb) {
@@ -633,10 +655,17 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
       mtp::launch_q4_0_gemv(lw.wq.qs, lw.wq.sc, lw.wq.M, lw.wq.K, d_xq_, d_xd_, d_xs_, d_q_raw_, s);
       ops::launch_q_norm_rope_only(d_q_raw_, lw.d_q_norm, lw.n_q, lw.hd, lw.rot_pairs, spec::kRmsNormEps, 0,
                                    d_q_rot_, s, d_pos_seen_);
-      ops::launch_gqa_attn_i8(
-          d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
-          1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-          d_att_, nullptr, s, d_pos_seen_ + 1);
+      if (kv.is_tq) {
+        tq::launch_gqa_attn_tq4(
+            d_q_rot_, kv.k_tq4, kv.k_sc, kv.k_qjl_sc, kv.v_tq4, kv.v_sc, kv.k_norm,
+            1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
+            d_att_, nullptr, s, d_pos_seen_ + 1);
+      } else {
+        ops::launch_gqa_attn_i8(
+            d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
+            1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
+            d_att_, nullptr, s, d_pos_seen_ + 1);
+      }
       mtp::launch_quantize_q8_1(d_att_, lw.wo.K, d_xq_, d_xd_, d_xs_, s);
       mtp::launch_q4_0_gemv(lw.wo.qs, lw.wo.sc, lw.wo.M, lw.wo.K, d_xq_, d_xd_, d_xs_, d_tmp_, s);
       mtp::launch_res_add_norm_scale_next_q8_1(
@@ -654,8 +683,8 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
                           d_xq_, d_xd_, d_xs_, d_in_ + kBackbone, s);
     cuda_chk(cudaStreamEndCapture(s, &graph_stoch_), "mtp stoch end capture");
     cuda_chk(cudaGraphInstantiate(&graph_stoch_exec_, graph_stoch_, nullptr, nullptr, 0), "mtp stoch instantiate");
-    cap_stoch_kv_swa_ = kv_swa.v_i8;
-    cap_stoch_kv_glob_ = kv_glob.v_i8;
+    cap_stoch_kv_swa_ = key_swa;
+    cap_stoch_kv_glob_ = key_glob;
     cap_stoch_d_logits_ = d_logits_scratch;
     cap_stoch_h_logits_ = h_logits_buf;
     cap_stoch_emb_u8_ = d_emb_u8_zc;

@@ -32,6 +32,7 @@ struct EngineConfig {
   int dense_q6_mask = 0;       // Bitmask: 2=attn(qkv+o), 4=shared_mlp(gu+dn) (opt-in; overrides Q4 bit)
   bool rebuild_q4_cache = false;  // Force rebuild of <model_dir>/model.fitq.g4x_q4
   bool kv_fp16 = false;        // Default false = INT8 SWA + single-buffer INT8 k_eq_v Global (4x smaller!)
+  bool kv_tq = false;          // Opt-in Google TurboQuant KV (3b LM+1b QJL K, 4b LM V, ~2x smaller than INT8!)
   bool all_cpu_experts = false;
   bool pin_ram_experts = true;   // Contiguous 2MB-hugepage pinned RAM arena for zero-copy PCIe Gen4 DMA
   float pcie_frac = 0.0f;        // Fraction of decode cold misses offloaded over PCIe DMA (0.0 = CPU-only)
@@ -174,6 +175,10 @@ class Gemma4Engine {
     const __half* k_sc = nullptr;
     const int8_t* v_i8 = nullptr;
     const __half* v_sc = nullptr;
+    const uint8_t* k_tq4 = nullptr;
+    const __half* k_qjl_sc = nullptr;
+    const uint8_t* v_tq4 = nullptr;
+    bool is_tq = false;
     const float* k_norm = nullptr;
     int n_kv = 0;
     int hd = 0;
@@ -316,6 +321,9 @@ class Gemma4Engine {
     __half* d_k_sc = nullptr;
     int8_t* d_v_i8 = nullptr;
     __half* d_v_sc = nullptr;
+    uint8_t* d_k_tq4 = nullptr;
+    __half* d_k_qjl_sc = nullptr;
+    uint8_t* d_v_tq4 = nullptr;
     int kv_cap = 0;
     int window = 0;
   };

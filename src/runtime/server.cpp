@@ -308,6 +308,7 @@ int main(int argc, char** argv) {
     else if (a == "--dense-q6-mask" && i + 1 < argc) { cfg.dense_q6_mask = std::atoi(argv[++i]); cfg.dense_q4 = ((cfg.dense_q4_mask | cfg.dense_q6_mask) != 0); }
     else if (a == "--rebuild-q4") cfg.rebuild_q4_cache = true;
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
+    else if (a == "--kv-tq") cfg.kv_tq = true;
     else if (a == "--help" || a == "-h") {
       std::printf(
           "Usage: g4x-serve [options]\n"
@@ -327,6 +328,7 @@ int main(int argc, char** argv) {
           "  --expert-profile <path>  Load/save learned VRAM expert hit profile\n"
           "  --expert-profile-ro      Load expert profile read-only (do not overwrite on exit)\n"
           "  --dense-q8               Use original Plain8 (8.00 bpw) dense weights instead of Q4 sidecar\n"
+          "  --kv-tq                  Enable Google TurboQuant KV cache (3b LM+1b QJL K, 4b LM V)\n"
           "  --rebuild-q4             Force rebuild of model.fitq.g4x_q4 sidecar\n"
           "  --no-pin-ram             Disable contiguous pinned RAM expert arena\n"
           "  --prompt-lookup          Enable opt-in context prompt-lookup auxiliary drafter\n"

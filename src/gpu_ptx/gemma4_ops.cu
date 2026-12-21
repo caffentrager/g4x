@@ -1,4 +1,5 @@
 #include "g4x/gemma4_ops.h"
+#include "gpu_ptx/turboquant_kv.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -3333,7 +3334,8 @@ void launch_gqa_prefill_glob_keqv_tiled(const float* d_q,
                                         int R, int n_q, int n_kv, int kv_end0, int kv_cap,
                                         __half* d_v_fp16, __half* d_kr_fp16,
                                         float* d_m, float* d_l, int tile_cap,
-                                        float* d_out, cudaStream_t s) {
+                                        float* d_out, cudaStream_t s,
+                                        const uint8_t* d_v_tq4) {
   if (!g_rope_tables_ready) init_rope_tables();
   const int n_tok_max = kv_end0 + R;
   const bool use_br4 = (R >= 256);
@@ -3342,8 +3344,13 @@ void launch_gqa_prefill_glob_keqv_tiled(const float* d_q,
     const int tlen = (off + tile_cap < n_tok_max) ? tile_cap : (n_tok_max - off);
     const bool is_first = (off == 0);
     const bool is_last = (off + tlen >= n_tok_max);
-    prep_glob_keqv_fp16_strip_kernel<<<dim3(tlen, n_kv), 32, 0, s>>>(
-        d_v_i8, d_v_sc, d_k_norm, off, tlen, n_kv, kv_cap, d_v_fp16, d_kr_fp16);
+    if (d_v_tq4 != nullptr) {
+      tq::launch_prep_glob_keqv_fp16_strip_tq4(
+          d_v_tq4, d_v_sc, d_k_norm, off, tlen, n_kv, kv_cap, d_v_fp16, d_kr_fp16, s);
+    } else {
+      prep_glob_keqv_fp16_strip_kernel<<<dim3(tlen, n_kv), 32, 0, s>>>(
+          d_v_i8, d_v_sc, d_k_norm, off, tlen, n_kv, kv_cap, d_v_fp16, d_kr_fp16);
+    }
     if (use_br4) {
       gqa_prefill_glob_keqv_fp16_br4_kernel<<<grid_attn, 256, 0, s>>>(
           d_q, d_v_fp16, d_kr_fp16, d_k_norm, R, n_q, n_kv, kv_end0, off, tlen,

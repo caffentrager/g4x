@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
     else if (a == "--dense-q6-mask" && i + 1 < argc) { cfg.dense_q6_mask = std::atoi(argv[++i]); cfg.dense_q4 = ((cfg.dense_q4_mask | cfg.dense_q6_mask) != 0); }
     else if (a == "--rebuild-q4") cfg.rebuild_q4_cache = true;
     else if (a == "--kv-fp16") cfg.kv_fp16 = true;
+    else if (a == "--kv-tq") cfg.kv_tq = true;
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--profile") cfg.profile = true;
   }
