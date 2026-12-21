@@ -2,3 +2,8 @@ build/
 *.o
 *.a
 *.so
+*.fitq
+*.g4x_q4
+*.gguf
+*.safetensors
+*.prof

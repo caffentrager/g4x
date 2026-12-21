@@ -19,7 +19,7 @@ struct BenchPrompt {
 
 int main(int argc, char** argv) {
   g4x::EngineConfig cfg;
-  cfg.model_dir = "/home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw";
+  if (const char* env = std::getenv("G4X_MODEL_DIR"); env && *env) cfg.model_dir = env;
   cfg.profile = false;
   std::string mtp_path;
   std::string dflash_dir;
@@ -59,6 +59,10 @@ int main(int argc, char** argv) {
     else if (a == "--kv-fp16") cfg.kv_fp16 = true;
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--profile") cfg.profile = true;
+  }
+  if (cfg.model_dir.empty()) {
+    std::fprintf(stderr, "Error: --model <dir> (or G4X_MODEL_DIR) is required.\n");
+    return 1;
   }
   if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
   else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;

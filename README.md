@@ -99,8 +99,8 @@
 Requires CUDA Toolkit (`sm_86`), CMake, C++20 compiler, `libpng16`, and `libjpeg`.
 
 ```bash
-cmake -S /home/choi/LLM/engines/g4x -B /home/choi/LLM/engines/g4x/build -DCMAKE_BUILD_TYPE=Release
-cmake --build /home/choi/LLM/engines/g4x/build -j 6
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j $(nproc)
 ```
 
 ## Usage
@@ -109,8 +109,8 @@ cmake --build /home/choi/LLM/engines/g4x/build -j 6
 
 ```bash
 ./build/g4x-serve \
-  --model /home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw \
-  --mtp /home/choi/LLM/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL/mtp-gemma-4-26B-A4B-it.gguf \
+  --model /path/to/gemma4-heretic-fitq-4.5bpw \
+  --mtp /path/to/mtp-gemma-4-26B-A4B-it.gguf \
   --host 127.0.0.1 --port 8080 --ctx 16384
 ```
 
@@ -121,8 +121,8 @@ Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (`stream
 
 ```bash
 ./build/g4x-cli \
-  --model /home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw \
-  --mtp /home/choi/LLM/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL/mtp-gemma-4-26B-A4B-it.gguf \
+  --model /path/to/gemma4-heretic-fitq-4.5bpw \
+  --mtp /path/to/mtp-gemma-4-26B-A4B-it.gguf \
   --image /path/to/image.png \
   --prompt "Describe this image concisely." --max-tokens 256
 ```
@@ -130,9 +130,12 @@ Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (`stream
 ### Verification & Benchmarks
 
 ```bash
-./build/test_fitq_ref /home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw/model.fitq
+./build/test_fitq_ref /path/to/gemma4-heretic-fitq-4.5bpw/model.fitq
 ./build/bench_roofline
-./build/g4x-bench /home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw \
-  --mtp /home/choi/LLM/models/gemma-4-26B-A4B-it-qat-UD-Q4_K_XL/mtp-gemma-4-26B-A4B-it.gguf \
+./build/g4x-bench --model /path/to/gemma4-heretic-fitq-4.5bpw \
+  --mtp /path/to/mtp-gemma-4-26B-A4B-it.gguf \
+  --max-tokens 256
+./build/g4x-bench --model /path/to/gemma4-heretic-fitq-4.5bpw \
+  --dflash /path/to/gemma4-26b-a4b-dflash --dflash-block 8 \
   --max-tokens 256
 ```
