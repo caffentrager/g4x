@@ -275,6 +275,10 @@ int main(int argc, char** argv) {
     else if (a == "--prompt-lookup") use_prompt_lookup = true;
     else if (a == "--no-prompt-lookup") use_prompt_lookup = false;
     else if (a == "--model-name" && i + 1 < argc) model_name = argv[++i];
+    else if (a == "--dense-q8") { cfg.dense_q4 = false; cfg.dense_q4_mask = 0; cfg.dense_q6_mask = 0; }
+    else if (a == "--dense-q4-mask" && i + 1 < argc) { cfg.dense_q4_mask = std::atoi(argv[++i]); cfg.dense_q4 = ((cfg.dense_q4_mask | cfg.dense_q6_mask) != 0); }
+    else if (a == "--dense-q6-mask" && i + 1 < argc) { cfg.dense_q6_mask = std::atoi(argv[++i]); cfg.dense_q4 = ((cfg.dense_q4_mask | cfg.dense_q6_mask) != 0); }
+    else if (a == "--rebuild-q4") cfg.rebuild_q4_cache = true;
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--help" || a == "-h") {
       std::printf(
@@ -289,6 +293,8 @@ int main(int argc, char** argv) {
           "  --spec-pmin <F>          MTP cumulative confidence threshold (default 0.55)\n"
           "  --pcie-frac <F>          Decode cold-miss PCIe DMA offload fraction (default 0.0)\n"
           "  --expert-profile <path>  Load/save learned VRAM expert hit profile\n"
+          "  --dense-q8               Use original Plain8 (8.00 bpw) dense weights instead of Q4 sidecar\n"
+          "  --rebuild-q4             Force rebuild of model.fitq.g4x_q4 sidecar\n"
           "  --no-pin-ram             Disable contiguous pinned RAM expert arena\n"
           "  --prompt-lookup          Enable opt-in context prompt-lookup auxiliary drafter\n"
           "  --model-name <id>        Reported OpenAI model id\n");

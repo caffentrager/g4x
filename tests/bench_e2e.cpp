@@ -43,6 +43,10 @@ int main(int argc, char** argv) {
     else if (a == "--ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);
     else if (a == "--vram-budget" && i + 1 < argc) cfg.vram_budget_mib = std::atoi(argv[++i]);
     else if (a == "--exact") cfg.exact_f32 = true;
+    else if (a == "--dense-q8") { cfg.dense_q4 = false; cfg.dense_q4_mask = 0; cfg.dense_q6_mask = 0; }
+    else if (a == "--dense-q4-mask" && i + 1 < argc) { cfg.dense_q4_mask = std::atoi(argv[++i]); cfg.dense_q4 = ((cfg.dense_q4_mask | cfg.dense_q6_mask) != 0); }
+    else if (a == "--dense-q6-mask" && i + 1 < argc) { cfg.dense_q6_mask = std::atoi(argv[++i]); cfg.dense_q4 = ((cfg.dense_q4_mask | cfg.dense_q6_mask) != 0); }
+    else if (a == "--rebuild-q4") cfg.rebuild_q4_cache = true;
     else if (a == "--kv-fp16") cfg.kv_fp16 = true;
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--profile") cfg.profile = true;

@@ -284,4 +284,28 @@ void launch_fitq_moe_tc_single_a8(CodeType code, bool is_gate_up,
                                   const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
                                   float* d_y_rot, cudaStream_t s);
 
+// ============================================================================
+// Phase 8: Mid-Riser Rotated-Q4 (Q4_0_MR, 4.50 bpw, block=32) Dense Kernels
+// ============================================================================
+// Nibble layout per 16-byte block: byte j in [0..15] holds lo = q[j], hi = q[16 + j].
+// Reconstruction: w[b*32 + i] = fp16_to_f32(d_sc[r*(K/32)+b]) * (2 * q[i] - 15).
+void launch_q4_gemv_a8(const uint8_t* d_qs, const uint16_t* d_sc, int M, int K,
+                       const int8_t* d_x_i8, const float* d_x_scale,
+                       float* d_y_rot, cudaStream_t s);
+
+void launch_q4_mm_a8(const uint8_t* d_qs, const uint16_t* d_sc, int M, int K, int R,
+                     const int8_t* d_x_i8, const float* d_x_scale,
+                     float* d_y_rot, cudaStream_t s);
+
+// Phase 8B: Rotated-Q6 (Q6_0, 6.50 bpw, block=32, ~33 dB SQNR) Dense Kernels
+void launch_q6_gemv_a8(const uint8_t* d_ql, const uint8_t* d_qh, const uint16_t* d_sc,
+                       int M, int K,
+                       const int8_t* d_x_i8, const float* d_x_scale,
+                       float* d_y_rot, cudaStream_t s);
+
+void launch_q6_mm_a8(const uint8_t* d_ql, const uint8_t* d_qh, const uint16_t* d_sc,
+                     int M, int K, int R,
+                     const int8_t* d_x_i8, const float* d_x_scale,
+                     float* d_y_rot, cudaStream_t s);
+
 }  // namespace g4x::gpu

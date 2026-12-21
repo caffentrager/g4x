@@ -26,6 +26,10 @@ struct EngineConfig {
   int mtp_vram_reserve_mib = 0;  // Reserve VRAM before expert slab when MTP drafter is enabled (~240 MiB)
   int cpu_threads = spec::kCpuPhysCores;
   bool exact_f32 = false;      // Exact FP32 reference path (for parity check)
+  bool dense_q4 = true;        // Default true = persistent rotated Q4/Q6 dense sidecar
+  int dense_q4_mask = 5;       // Default 5 = lm_head(Q4) + shared_mlp(Q4), attn(Q8 PLAIN8 for full MTP acc!)
+  int dense_q6_mask = 0;       // Bitmask: 2=attn(qkv+o), 4=shared_mlp(gu+dn) (opt-in; overrides Q4 bit)
+  bool rebuild_q4_cache = false;  // Force rebuild of <model_dir>/model.fitq.g4x_q4
   bool kv_fp16 = false;        // Default false = INT8 SWA + single-buffer INT8 k_eq_v Global (4x smaller!)
   bool all_cpu_experts = false;
   bool pin_ram_experts = true;   // Contiguous 2MB-hugepage pinned RAM arena for zero-copy PCIe Gen4 DMA
@@ -157,12 +161,19 @@ class Gemma4Engine {
   struct DevPlain8 {
     uint8_t* u8 = nullptr;
     uint16_t* s_row = nullptr;
+    uint8_t* q4_qs = nullptr;
+    uint16_t* q4_sc = nullptr;
+    uint8_t* q6_ql = nullptr;
+    uint8_t* q6_qh = nullptr;
+    uint16_t* q6_sc = nullptr;
     uint32_t* out_signs = nullptr;
     uint32_t* sign_in = nullptr;  // may alias shared layer sign buffer
     int M = 0;
     int K = 0;
     int rot_in = 1;
     int rot_out = 1;
+    bool is_q4() const { return q4_qs != nullptr; }
+    bool is_q6() const { return q6_ql != nullptr; }
   };
 
   struct HostExpert {
@@ -276,6 +287,10 @@ class Gemma4Engine {
   };
 
   void run_plain8(const DevPlain8& w, const float* d_x, float* d_y);
+  void run_dense_gemv_a8(const DevPlain8& w, const int8_t* d_x_i8, const float* d_x_sc,
+                         const int32_t* d_x_sum, float* d_y, cudaStream_t s);
+  void run_dense_mm_a8(const DevPlain8& w, int R, const int8_t* d_x_i8, const float* d_x_sc,
+                       const int32_t* d_x_sum, float* d_y, cudaStream_t s);
   void run_cpu_expert_batch(int layer, const int32_t* ids, const float* weights, int count,
                             const float* h_moe_in_f32, const int8_t* h_moe_in_i8,
                             float h_moe_sc, int32_t h_moe_sum, float* h_moe_sum_out);

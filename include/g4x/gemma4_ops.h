@@ -188,6 +188,33 @@ void launch_plain8_lm_head_batch_logits(const uint8_t* d_u8, const uint16_t* d_s
                                         const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
                                         float softcap, float* d_logits_out, cudaStream_t s);
 
+// Phase 8: Mid-Riser Rotated-Q4 (Q4_0_MR, 4.50 bpw, block=32) LM Head kernels (415 MB vs 738 MB!)
+void launch_q4_lm_head_argmax(const uint8_t* d_qs, const uint16_t* d_sc,
+                              int V, int K,
+                              const int8_t* d_x_i8, const float* d_x_scale,
+                              float softcap,
+                              float* d_blk_val, int32_t* d_blk_idx,
+                              float* d_out_val, int32_t* d_out_idx,
+                              cudaStream_t s);
+
+void launch_q4_lm_head_batch_argmax(const uint8_t* d_qs, const uint16_t* d_sc,
+                                    int V, int K, int R,
+                                    const int8_t* d_x_i8, const float* d_x_scale,
+                                    float softcap,
+                                    float* d_blk_val, int32_t* d_blk_idx,
+                                    float* d_out_val, int32_t* d_out_idx,
+                                    cudaStream_t s);
+
+void launch_q4_lm_head_logits(const uint8_t* d_qs, const uint16_t* d_sc,
+                              int V, int K,
+                              const int8_t* d_x_i8, const float* d_x_scale,
+                              float softcap, float* d_logits_out, cudaStream_t s);
+
+void launch_q4_lm_head_batch_logits(const uint8_t* d_qs, const uint16_t* d_sc,
+                                    int V, int K, int R,
+                                    const int8_t* d_x_i8, const float* d_x_scale,
+                                    float softcap, float* d_logits_out, cudaStream_t s);
+
 // Helper: weighted accumulate y_acc[i] += weight * y_exp[i]
 void launch_weighted_add(float* d_acc, const float* d_src, float weight, int n, cudaStream_t s);
 

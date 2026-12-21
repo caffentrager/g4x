@@ -127,6 +127,7 @@ class FitqFile {
   const std::vector<TensorRecord>& records() const { return records_; }
 
   const TensorRecord* find(const std::string& name) const;
+  const uint8_t* raw_base() const { return base_; }
   const uint8_t* part_ptr(const PartSpan& sp) const { return payload_ + sp.offset; }
 
  private:
