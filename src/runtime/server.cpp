@@ -182,11 +182,12 @@ bool read_http_request(int fd, HttpRequest& req) {
 }
 
 // Render OpenAI messages[] into Gemma 4 chat template (also extracts any image_url items!)
+// Matches official Gemma 4 chat_template.jinja: preserves leading AND trailing system/developer turns.
 std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable_thinking,
                                    std::vector<std::string>* out_image_urls = nullptr) {
   std::string out = "<bos>";
-  std::string sys_text;
-  bool first_user = true;
+  bool emitted_think_header = false;
+  bool first_role_checked = false;
 
   for (const auto& m : msgs.arr_val) {
     if (!m.is_object()) continue;
@@ -194,6 +195,14 @@ std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable
     const auto* c_v = m.find("content");
     if (!r_v || !r_v->is_string()) continue;
     const std::string& role = r_v->str_val;
+
+    if (!first_role_checked) {
+      first_role_checked = true;
+      if (enable_thinking && role != "system" && role != "developer") {
+        out += "<|turn>system\n<|think|>\n<turn|>\n";
+        emitted_think_header = true;
+      }
+    }
 
     // Extract text and image_url parts from string content or OpenAI content-part array
     std::string content;
@@ -226,15 +235,15 @@ std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable
     }
 
     if (role == "system" || role == "developer") {
-      if (!sys_text.empty()) sys_text += "\n";
-      sys_text += content;
+      out += "<|turn>system\n";
+      if (enable_thinking && !emitted_think_header) {
+        out += "<|think|>\n";
+        emitted_think_header = true;
+      }
+      out += content;
+      out += "<turn|>\n";
     } else if (role == "user") {
       out += "<|turn>user\n";
-      if (first_user && !sys_text.empty()) {
-        out += sys_text;
-        out += "\n\n";
-      }
-      first_user = false;
       out += content;
       out += "<turn|>\n";
     } else if (role == "assistant") {
@@ -567,11 +576,17 @@ int main(int argc, char** argv) {
         sp.top_k = static_cast<int>(v->as_double());
       if (const auto* v = root.find("repeat_penalty"); v && v->is_number())
         sp.repeat_penalty = static_cast<float>(v->as_double());
+      else if (const auto* v2 = root.find("repetition_penalty"); v2 && v2->is_number())
+        sp.repeat_penalty = static_cast<float>(v2->as_double());
 
       bool stream = false;
       if (const auto* v = root.find("stream"); v && v->is_bool()) stream = v->bool_val;
       bool enable_thinking = false;
       if (const auto* v = root.find("enable_thinking"); v && v->is_bool()) enable_thinking = v->bool_val;
+      if (const auto* kw = root.find("chat_template_kwargs"); kw && kw->is_object()) {
+        if (const auto* et = kw->find("enable_thinking"); et && et->is_bool())
+          enable_thinking = et->bool_val;
+      }
 
       uint64_t rng = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
       if (const auto* v = root.find("seed"); v && v->is_number())
@@ -1091,15 +1106,21 @@ int main(int argc, char** argv) {
           client_alive = send_all(cfd, chunk);
         }
         if (client_alive) {
-          char fin[1024];
+          const double pp_tps = (pp_ms > 0.0) ? (n_eval * 1000.0 / pp_ms) : 0.0;
+          const double dec_tps = (dec_ms > 0.0) ? (gen_ids.size() * 1000.0 / dec_ms) : 0.0;
+          char fin[1536];
           std::snprintf(
               fin, sizeof(fin),
               "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,"
               "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
-              "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu}}\n\n"
+              "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu,"
+              "\"prompt_tokens_details\":{\"cached_tokens\":%zu}},"
+              "\"timings\":{\"prompt_ms\":%.1f,\"prompt_eval_tokens\":%d,\"cache_n\":%zu,"
+              "\"prompt_per_second\":%.1f,\"predicted_ms\":%.1f,\"predicted_per_second\":%.2f}}\n\n"
               "data: [DONE]\n\n",
               comp_id.c_str(), created_ts, esc_model.c_str(), finish_reason,
-              prompt_ids.size(), gen_ids.size(), prompt_ids.size() + gen_ids.size());
+              prompt_ids.size(), gen_ids.size(), prompt_ids.size() + gen_ids.size(), lcp,
+              pp_ms, n_eval, lcp, pp_tps, dec_ms, dec_tps);
           send_all(cfd, fin);
         }
       } else {
