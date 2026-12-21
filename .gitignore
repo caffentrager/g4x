@@ -4,6 +4,8 @@ build/
 *.so
 *.fitq
 *.g4x_q4
+*.g4x_cold_q2
+*.g4xp
 *.gguf
 *.safetensors
 *.prof

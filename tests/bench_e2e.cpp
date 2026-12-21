@@ -66,6 +66,8 @@ int main(int argc, char** argv) {
     else if (a == "--rebuild-q4") cfg.rebuild_q4_cache = true;
     else if (a == "--kv-fp16") cfg.kv_fp16 = true;
     else if (a == "--kv-tq") cfg.kv_tq = true;
+    else if (a == "--cold-q2") cfg.cold_q2 = true;
+    else if (a == "--rebuild-cold-q2") { cfg.cold_q2 = true; cfg.rebuild_cold_q2 = true; }
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--profile") cfg.profile = true;
   }

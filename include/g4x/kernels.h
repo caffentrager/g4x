@@ -78,6 +78,15 @@ void packed_gemm_a8_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* st
                                const int8_t* const* x_i8_ptrs, const float* x_scales, const int32_t* x_sums,
                                float* const* y_rot_ptrs);
 
+// Phase 11C: Ultra-low-bit Q2_LM (2.25 bpw, G=64, integer Lloyd-Max {-10,-3,+3,+10}) Zen 3 AVX2 kernels
+void q2_lm_gemv_a8_pre_rot_mt(SpinPool& pool, const uint8_t* qs, const uint16_t* sc,
+                              int M, int K, const int8_t* x_i8, float x_scale, float* y_rot_out);
+
+void q2_lm_gemm_a8_pre_rot_mt(SpinPool& pool, const uint8_t* qs, const uint16_t* sc,
+                              int M, int K, int cnt,
+                              const int8_t* const* x_i8_ptrs, const float* x_scales,
+                              float* const* y_rot_ptrs);
+
 }  // namespace g4x::cpu
 
 namespace g4x::gpu {

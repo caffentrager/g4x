@@ -17,6 +17,7 @@
 #include "g4x/fitq_format.h"
 #include "g4x/sampling.h"
 #include "g4x/spec.h"
+#include "loader/g4x_cold_q2.h"
 
 namespace g4x {
 
@@ -33,6 +34,8 @@ struct EngineConfig {
   bool rebuild_q4_cache = false;  // Force rebuild of <model_dir>/model.fitq.g4x_q4
   bool kv_fp16 = false;        // Default false = INT8 SWA + single-buffer INT8 k_eq_v Global (4x smaller!)
   bool kv_tq = false;          // Opt-in Google TurboQuant KV (3b LM+1b QJL K, 4b LM V, ~2x smaller than INT8!)
+  bool cold_q2 = false;        // Opt-in Q2_LM (2.25 bpw) cold-RAM CPU experts (hot VRAM experts stay 4.5bpw!)
+  bool rebuild_cold_q2 = false;  // Force rebuild of <model_dir>/model.fitq.g4x_cold_q2
   bool all_cpu_experts = false;
   bool pin_ram_experts = true;   // Contiguous 2MB-hugepage pinned RAM arena for zero-copy PCIe Gen4 DMA
   float pcie_frac = 0.0f;        // Fraction of decode cold misses offloaded over PCIe DMA (0.0 = CPU-only)
@@ -224,6 +227,10 @@ class Gemma4Engine {
     const uint16_t* dn_s_row = nullptr;
     const uint32_t* dn_out_signs = nullptr;
     const uint32_t* dn_sign_in = nullptr;
+    const uint8_t* gu_q2_qs = nullptr;
+    const uint16_t* gu_q2_sc = nullptr;
+    const uint8_t* dn_q2_qs = nullptr;
+    const uint16_t* dn_q2_sc = nullptr;
     float gu_unit = 0.0f;
     float dn_unit = 0.0f;
     uint64_t gu_stream_bytes = 0;
@@ -340,6 +347,7 @@ class Gemma4Engine {
   EngineConfig cfg_;
   EngineStats stats_;
   FitqFile ff_;
+  ColdQ2Sidecar cold_q2_;
   cpu::SpinPool* pool_ = nullptr;
   int cur_pos_ = 0;
 

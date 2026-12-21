@@ -18,7 +18,45 @@
 - **INT8 KV Cache (`187 MiB @ 16K`, `128K` Fits on 8 GiB)**: Per-head INT8 SWA ring buffer (`kSwaKvCap=2048`) + single-buffer INT8 `k_eq_v` Global KV with Split-K decode.
 - **MTP Speculative Decoding (Phase 10 Conditional `WHILE+IF`, `src/runtime/mtp_drafter.{h,cpp}`) & Lossless Stochastic Rejection Sampling (`include/g4x/sampling.h`)**: Zero-dep GGUF v3 loader for Google's official `mtp-gemma-4-26B-A4B-it.gguf` (`225.4 MiB` split-aligned `Q4_0`) with a **CUDA 13.1 Conditional `WHILE+IF` graph** (`1` launch for all draft steps, skipping `post_proj_` on the final step), **zero-copy mapped `embed_tokens`** (`0 MiB` VRAM, `704.5 MiB` pinned RAM), SFU `__expf` threshold, `spec_k=5`, `spec_pmin=0.55`, and exact Leviathan et al. (2023) rejection sampling (`N=200,000`, `max_abs_err=0.00235 < 0.00400`).
 - **Native DFlash Block-Diffusion Speculative Decoding (Phase 10, `src/runtime/dflash_drafter.{h,cpp}`, `src/gpu_ptx/dflash_kernels.{h,cu}`)**: Zero-dep safetensors loader for `z-lab/gemma-4-26B-A4B-it-DFlash` with an auto-generated persistent `Q4_0_MR` sidecar (`model.safetensors.g4x_q4`, `230.6 MiB`, `fc SQNR=19.73 dB`, `min layer SQNR=21.13 dB`, instant reload in `0.14s`, total VRAM `294.5 MiB`), 6-layer target feature tapping (`{1,6,11,17,22,27}`), INT8 KV cache (`4×SWA + 1×Full`), single-pass LM head batch kernels (`R=1..16`, `0` spills), and greedy + lossless stochastic modes (`--dflash`, `--dflash-block`, default `8`).
+- **Korean/Bilingual Expert Profiling, Lossless GPU Stochastic Compaction & EMA Adaptive DFlash (Phase 11A)**: Supports `g4x-bench --calibrate-profile <path>` and `--expert-profile-ro` for domain-tuned expert placement (`ko_bilingual.g4xp`, `31 KiB`, 16 prompts: 12 KO + 4 EN, `2,015` gen tok in `16.27s`), lossless GPU candidate compaction (`apply_repeat_penalty_kernel`, `logits_max_s1`/`s2`, `logits_compact_cutoff`, `0` spills, `8.2 KiB` D2H vs `1 MiB`, `max_abs_err=0.000e+00`, zero-copy embed inside stochastic CUDA graph), and `DFlashBlockController` EMA adaptive block sizing (`3..K`, default ON with `K=16`; `--no-dflash-adaptive` to disable).
+- **Opt-In Google TurboQuant KV Cache (Phase 11B, `--kv-tq`, ICLR 2026, `src/gpu_ptx/turboquant_kv.{h,cu}`)**: In-register warp-butterfly FWHT-256/512 with 3-bit Lloyd-Max + 1-bit QJL for SWA K and 4-bit Lloyd-Max for SWA V and Global `k_eq_v` (`0` spills across all 7 kernels, compatible with Conditional `WHILE+IF` MTP graph). Halves KV VRAM (`-49.5%`, freeing `+42..+68` VRAM experts for ultra-long `64K–256K` contexts on 8 GiB); INT8 KV remains default for peak `<=32K` throughput.
+- **Opt-In Persistent Cold-RAM `Q2_LM` (2.25 bpw) Experts (Phase 11C, `--cold-q2`, `src/loader/g4x_cold_q2.{h,cpp}`)**: One-time auto-generated `G4XCQ2` mmap sidecar (`model.fitq.g4x_cold_q2`, `6,125.6 MiB`, built once in `18.2s`, `G=64`, integer Lloyd-Max `{-10,-3,+3,+10}`, `mean SQNR 9.52 dB`, `cos 0.94249`) paired with Zen 3 AVX2 `vpshufb`/`vpmaddubsw` `1x/2x/4x` kernels (`1.47–1.70x` CPU microbenchmark speedup). Only cold-RAM CPU experts use `Q2_LM`; original `model.fitq` and VRAM-resident hot experts stay untouched exact `4.5bpw` FITQ.
 - **OpenAI HTTP/SSE Server (`g4x-serve`) & CLI (`g4x-cli`)**: Zero-dependency POSIX TCP server (`/health`, `/v1/models`, `/v1/chat/completions`), UTF-8 codepoint-boundary SSE streaming, OpenAI multimodal `image_url` (`data:...;base64,...` and `file://...`), SWA-safe multi-turn KV prefix caching, and `O(N log N)` min-heap BPE tokenizer.
+
+## Verified Benchmarks (Phase 11 Suite)
+
+**Testbed**: NVIDIA RTX 3070 8 GiB (`sm_86`) · AMD Ryzen 5 5600 (6C/12T Zen 3) · 60 GiB DDR4 · Linux  
+**VRAM Baseline**: Same-session `nvidia-smi` idle `779–841 MiB` (`7,020–7,082 MiB` free); inside-process `idle_before=937–1,056 MiB`  
+**Profile & Sidecars**: `ko_bilingual.g4xp` (`31 KiB`) + `model.fitq.g4x_q4` (`2,553.7 MiB`) + opt-in `model.fitq.g4x_cold_q2` (`6,125.6 MiB`, instant mmap)
+
+### Phase 11A + 11C Decode Throughput (`max_tokens = 256`, T=0 Greedy, 16K ctx, `ko_bilingual.g4xp`, no `--profile`)
+
+| Mode | `en_struct` | `en_code` | `ko_code` | `ko_prose` | `en_prose` | **Med5 / Mean5** | `AvgHit` / `VRAM_exp` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `1-tok` (Exact) | `89.33` | `82.92` | `85.73` | `84.97` | `85.68` | `85.68 / 85.72` | `93.5%` / `1,493` |
+| `1-tok` (`--cold-q2`) | `89.98` | `86.28` | `87.02` | `87.47` | **`90.12`** | **`87.47 / 88.17`** | `93.6%` / `1,509` |
+| `MTP WHILE+IF` (Exact) | **`232.71`** | `143.37` | `143.21` | `124.97` | `115.81` | `143.21 / 152.02` | `92.0%` / `1,429` |
+| **`MTP WHILE+IF` (`--cold-q2`)** | `216.76` | **`158.40`** | **`148.45`** | **`134.10`** | **`132.04`** | **`148.45 / 157.95`** | `92.1%` / `1,430` |
+| `DFlash Adaptive` (`max=16`, Exact) | `269.67` | `163.58` | `125.56` | **`88.86`** | `105.36` | `125.56 / 150.61` | `92.3%` / `1,399` |
+| `DFlash Adaptive` (`max=16`, `--cold-q2`) | **`277.54`** | **`167.16`** | **`133.80`** | `82.94` | **`116.95`** | **`133.80 / 155.68`** | `92.0%` / `1,395` |
+
+- **Cold-RAM CPU time (`--profile`, 128 tok, MTP)**: `--cold-q2` cut `ce` ms/step by **`-19.5%` to `-30.6%`** on the main workloads (`en_struct 7.1→6.3 ms`, `en_code 13.4→9.3 ms` [`-30.6%`], `ko_code 6.8→5.2 ms` [`-23.5%`], `ko_prose 4.1→3.3 ms` [`-19.5%`], `en_prose 9.0→7.0 ms` [`-22.2%`]; `Med5 110.81→119.41 tok/s`, `Mean5 124.84→130.72 tok/s`).
+- **Adaptive DFlash vs Fixed `B=8` (`ko_bilingual.g4xp`)**: Korean prose jumped from `66.28` to **`88.86 tok/s`** (Exact, `max=16`; `85.00 tok/s` in Phase 11A sweep).
+
+### Phase 11 Lossless Stochastic Head-to-Head (`g4x-cli`, `temp=0.7`, `top_p=0.9`, `top_k=40`, `repeat_penalty=1.05`, `max_tokens=160`, `seed=42`)
+
+| Workload | Phase 10 MTP | Phase 11A MTP (Exact) | Phase 11C MTP (`--cold-q2`) | Phase 10 DFlash (`B=8`) | Phase 11A DFlash Adaptive (`max=12`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **EN Python Code (Dijkstra)** | `138.93 tok/s` | `138.10 tok/s` (`55.5% / 3.72`) | **`142.76 tok/s`** (`48.9% / 3.33`) | `115.59 tok/s` | `130.09 tok/s` (`+12.5%`) |
+| **KO Prose (한국의 사계절)** | `90.26 tok/s` | **`106.19–106.42 tok/s`** (`+17.9%`, `28.5% / 2.11`) | `99.70 tok/s` (`23.8% / 1.95`) | `54.35 tok/s` | `78.63 tok/s` (`+44.7%`) |
+
+### Phase 11B TurboQuant KV & Phase 11C Cold-Q2 Long-Context 32K Needle (`--ctx 36864 --32k`, `mask=5`, Needle `"739482"`)
+
+| Config | KV VRAM / `VRAM_exp` | `5,270 tok` PP | `13,430 tok` PP | `30,710 tok` PP | Post-DEC (`5.3K / 13.4K / 30.7K`) | Needle |
+| :--- | :---: | ---: | ---: | ---: | :---: | :---: |
+| **INT8 KV (default)** | `382.3 MiB` / `1,366` | `4,087.6 tok/s` | **`3,962.1 tok/s`** | **`3,215.2 tok/s`** | `49.6 / 51.8 / 40.2 tok/s` | **3/3 PASS** |
+| `--kv-tq` (TurboQuant) | **`193.0 MiB` (`-49.5%`)** / **`1,423` (`+57`)** | `2,833.2 tok/s` | `2,660.6 tok/s` | `2,284.0 tok/s` | `— / — / 27.8 tok/s` | **3/3 PASS** |
+| **`--cold-q2` (INT8 KV)** | `382.3 MiB` / `1,361` | **`4,100.7 tok/s`** | `3,853.7 tok/s` | `3,140.0 tok/s` | **`53.4 / 56.8 / 44.5 tok/s`** (`+7.7/+9.7/+10.7%`) | **3/3 PASS** |
 
 ## Verified Benchmarks (Phase 10 Final Suite)
 
@@ -82,16 +120,18 @@
 
 ### Comparison vs `PolyStrata` (Same RTX 3070 + R5 5600 PC, `UD-Q4_K_XL` + MTP)
 
-| Metric | `PolyStrata` (cold / warm) | `g4x` Phase 10 (default, cold) | Speedup vs cold |
-| :--- | :---: | :---: | :---: |
-| **Decode Med5** | `96.3` / `117.6 tok/s` | **`137.80–140.68 tok/s`** | **`+43.1–46.1%`** |
-| **Decode Mean5** | `111.0` / `126.3 tok/s` | **`153.26–157.25 tok/s`** | **`+38.1–41.7%`** |
-| **Prefill ~5–6K / ~13K** | `1,738` / `2,062 tok/s` | **`4,028.1` / `3,936.3 tok/s`** | **`2.32x` / `1.91x`** |
+| Metric | `PolyStrata` (cold / warm) | `g4x` Phase 10 (default, cold) | `g4x` Phase 11C (`--cold-q2`, cold) | Speedup vs cold |
+| :--- | :---: | :---: | :---: | :---: |
+| **Decode Med5** | `96.3` / `117.6 tok/s` | `137.80–140.68 tok/s` | **`148.45 tok/s`** | **`+54.2%`** (`+43.1–46.1%` P10) |
+| **Decode Mean5** | `111.0` / `126.3 tok/s` | `153.26–157.25 tok/s` | **`157.95 tok/s`** | **`+42.3%`** (`+38.1–41.7%` P10) |
+| **Prefill ~5–6K / ~13K** | `1,738` / `2,062 tok/s` | `4,028.1` / **`3,936.3 tok/s`** | **`4,100.7`** / `3,853.7 tok/s` | **`2.36x`** / `1.91x` |
 
 ### A/B Tuning Notes (Why Defaults Are Chosen)
 - **`lm=Q4, attn=SWA4/G8, mlp=Q4` (`dense_q4_mask=13, dense_q6_mask=0`)**: Layer-wise SWA-Q4 saves `347.0 MiB` (`+100..+109` experts) while keeping L0 and the 5 global layers in `Q8` to preserve long-range precision and MTP acceptance.
 - **`--pcie-frac 0.0` (default)**: Monotonically faster on RTX 3070 verify (`R=2..8`) for both MTP and DFlash because decode-time PCIe DMA contends with GDDR6 while Zen 3 ASM reads the pinned RAM arena with zero GPU contention.
 - **`--dflash-block 8` (default)**: Beat `10`, `12`, and `16` on all 5 prompts (`+44%` Med5 vs `16`) by reducing `R`-row cold-expert activations and draft overhead.
+- **`--kv-tq` (opt-in)**: TurboQuant cuts KV VRAM by `49.5%` (`+42..+68` VRAM experts) and passes 30.7K Needle 3/3, making it ideal for ultra-long `64K–256K` contexts on 8 GiB, while INT8 KV stays default because Gemma 4's in-register FWHT adds compute overhead at `<=32K`.
+- **`--cold-q2` (opt-in)**: Cuts CPU cold-expert time by `19.5%–30.6%` and speeds up greedy 1-tok (`87.47/88.17`), greedy MTP (`148.45/157.95`), DFlash Adaptive (`133.80/155.68`), Stochastic EN Code (`142.76`), and 30.7K Post-DEC (`+10.7%`). Exact `4.5bpw` stays default because `--cold-q2` needs a `6.0 GiB` sidecar and dips Stochastic KO Prose (`106.19 → 99.70`, `acc 28.5%→23.8%`) and greedy `en_struct` (`232.71 → 216.76`).
 - **`--prompt-lookup` (opt-in)**: Disabled by default so false-positive n-gram matches do not undercut CUDA-Graph MTP on general chat.
 
 ## Build
@@ -114,7 +154,7 @@ cmake --build build -j $(nproc)
   --host 127.0.0.1 --port 8080 --ctx 16384
 ```
 
-Key flags: `--dflash <dir>`, `--dflash-block <K>` (default `8`), `--dense-q8`, `--dense-q4-mask <bitmask>` (default `13`, bit 3 = SWA Q4), `--dense-q6-mask <bitmask>`, `--rebuild-q4`, `--pcie-frac <F>` (default `0.0`), `--expert-profile <path>`, `--no-pin-ram`, `--prompt-lookup` (opt-in).  
+Key flags: `--dflash <dir>`, `--dflash-block <K>` (default `16`, adaptive `3..K` on), `--no-dflash-adaptive`, `--dense-q8`, `--dense-q4-mask <bitmask>` (default `13`, bit 3 = SWA Q4), `--dense-q6-mask <bitmask>`, `--rebuild-q4`, `--kv-tq` (opt-in TurboQuant KV), `--cold-q2` (opt-in `Q2_LM` 2.25 bpw cold-RAM experts), `--rebuild-cold-q2`, `--pcie-frac <F>` (default `0.0`), `--expert-profile <path>`, `--expert-profile-ro`, `--calibrate-profile <path>` (`g4x-bench`), `--adaptive-pmin` (`g4x-bench`), `--no-pin-ram`, `--prompt-lookup` (opt-in).  
 Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (`stream`, `temperature`, `top_p`, `top_k`, `repeat_penalty`, `stop`, `seed`, `enable_thinking`, multimodal `image_url`).
 
 ### Interactive / One-Shot CLI (`g4x-cli`)

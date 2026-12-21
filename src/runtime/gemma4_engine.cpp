@@ -341,6 +341,7 @@ void Gemma4Engine::unload() {
   if (emb_scale_reg_) { cudaFreeHost(emb_scale_reg_); emb_scale_reg_ = nullptr; }
   d_emb_u8_zc_ = nullptr;
   d_emb_scale_zc_ = nullptr;
+  cold_q2_.close();
   if (h_exp_arena_) {
     if (experts_pinned_) {
       cudaHostUnregister(h_exp_arena_);
@@ -919,6 +920,21 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   }
 
   // Sort hottest experts first (learned expert profile if present, else fitq_stats.json calib freq)
+  if (cfg.cold_q2 && !cfg.exact_f32) {
+    if (!cold_q2_.open_or_build(cfg.model_dir, ff_, *pool_, cfg.rebuild_cold_q2, cfg.verbose, err)) {
+      return false;
+    }
+    for (int l = 0; l < spec::kNumLayers; ++l) {
+      for (int e = 0; e < spec::kNumExperts; ++e) {
+        const auto qv = cold_q2_.expert_view(l, e);
+        HostExpert& he = layers_[static_cast<size_t>(l)].host_exp[e];
+        he.gu_q2_qs = qv.gu_qs;
+        he.gu_q2_sc = qv.gu_sc;
+        he.dn_q2_qs = qv.dn_qs;
+        he.dn_q2_sc = qv.dn_sc;
+      }
+    }
+  }
   std::memset(exp_hit_counts_, 0, sizeof(exp_hit_counts_));
   const bool has_profile = !cfg.expert_profile_path.empty() && !cfg.reset_expert_profile &&
                            load_expert_profile(cfg.expert_profile_path);
@@ -1338,6 +1354,10 @@ void Gemma4Engine::run_cpu_expert_batch(int layer, const int32_t* ids, const flo
       cpu::packed_gemv_f32_pre_rot_mt(*pool_, he.gu_code, he.gu_streams, he.gu_s_row,
                                       he.gu_unit, 2 * spec::kExpertFfnSize, spec::kHiddenSize,
                                       h_moe_in_f32, cpu_gu_out_.data());
+    } else if (cfg_.cold_q2 && he.gu_q2_qs) {
+      cpu::q2_lm_gemv_a8_pre_rot_mt(*pool_, he.gu_q2_qs, he.gu_q2_sc,
+                                    2 * spec::kExpertFfnSize, spec::kHiddenSize,
+                                    h_moe_in_i8, h_moe_sc, cpu_gu_out_.data());
     } else {
       cpu::packed_gemv_a8_pre_rot_mt(*pool_, he.gu_code, he.gu_streams, he.gu_s_row,
                                      he.gu_unit, 2 * spec::kExpertFfnSize, spec::kHiddenSize,
@@ -1346,11 +1366,22 @@ void Gemma4Engine::run_cpu_expert_batch(int layer, const int32_t* ids, const flo
     cpu::inv_rot_out(cpu_gu_out_.data(), he.gu_out_signs, 2 * spec::kExpertFfnSize, 64);
     gelu_mul_avx2(cpu_gu_out_.data(), cpu_gu_out_.data() + spec::kExpertFfnSize,
                   cpu_act_.data(), spec::kExpertFfnSize);
-    cpu::packed_gemv_mt(*pool_, he.dn_code, he.dn_streams, he.dn_s_row,
-                        he.dn_sign_in, he.dn_out_signs,
-                        he.dn_unit, 64, 128,
-                        spec::kHiddenSize, spec::kExpertFfnSize,
-                        cpu_act_.data(), cpu_dn_out_.data(), cfg_.exact_f32);
+    if (!cfg_.exact_f32 && cfg_.cold_q2 && he.dn_q2_qs) {
+      float dn_sc = 0.0f;
+      int32_t dn_sum = 0;
+      cpu::rot_in_a8(cpu_act_.data(), he.dn_sign_in, spec::kExpertFfnSize, 64,
+                     nullptr, cpu_x_i8_.data(), &dn_sc, &dn_sum);
+      cpu::q2_lm_gemv_a8_pre_rot_mt(*pool_, he.dn_q2_qs, he.dn_q2_sc,
+                                    spec::kHiddenSize, spec::kExpertFfnSize,
+                                    cpu_x_i8_.data(), dn_sc, cpu_dn_out_.data());
+      cpu::inv_rot_out(cpu_dn_out_.data(), he.dn_out_signs, spec::kHiddenSize, 128);
+    } else {
+      cpu::packed_gemv_mt(*pool_, he.dn_code, he.dn_streams, he.dn_s_row,
+                          he.dn_sign_in, he.dn_out_signs,
+                          he.dn_unit, 64, 128,
+                          spec::kHiddenSize, spec::kExpertFfnSize,
+                          cpu_act_.data(), cpu_dn_out_.data(), cfg_.exact_f32);
+    }
     weighted_accum_avx2(h_moe_sum_out, cpu_dn_out_.data(), w, spec::kHiddenSize);
   }
 }
@@ -2306,9 +2337,15 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
             x_sums[i] = b_cpu_xsum[static_cast<size_t>(r)];
             gu_ptrs[i] = b_cpu_gu.data() + static_cast<size_t>(i) * 2 * spec::kExpertFfnSize;
           }
-          cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.gu_code, he.gu_streams, he.gu_s_row,
-                                         he.gu_unit, 2 * spec::kExpertFfnSize, spec::kHiddenSize,
-                                         cnt, x_ptrs, x_scs, x_sums, gu_ptrs);
+          if (cfg_.cold_q2 && he.gu_q2_qs) {
+            cpu::q2_lm_gemm_a8_pre_rot_mt(*pool_, he.gu_q2_qs, he.gu_q2_sc,
+                                          2 * spec::kExpertFfnSize, spec::kHiddenSize,
+                                          cnt, x_ptrs, x_scs, gu_ptrs);
+          } else {
+            cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.gu_code, he.gu_streams, he.gu_s_row,
+                                           he.gu_unit, 2 * spec::kExpertFfnSize, spec::kHiddenSize,
+                                           cnt, x_ptrs, x_scs, x_sums, gu_ptrs);
+          }
           for (int i = 0; i < cnt; ++i) {
             cpu::inv_rot_out(gu_ptrs[i], he.gu_out_signs, 2 * spec::kExpertFfnSize, 64);
             float* act = b_cpu_act.data() + static_cast<size_t>(i) * spec::kExpertFfnSize;
@@ -2319,9 +2356,15 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
             dn_x_ptrs[i] = dqx;
             dn_y_ptrs[i] = b_cpu_dn.data() + static_cast<size_t>(i) * spec::kHiddenSize;
           }
-          cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.dn_code, he.dn_streams, he.dn_s_row,
-                                         he.dn_unit, spec::kHiddenSize, spec::kExpertFfnSize,
-                                         cnt, dn_x_ptrs, b_cpu_dnsc.data(), b_cpu_dnsum.data(), dn_y_ptrs);
+          if (cfg_.cold_q2 && he.dn_q2_qs) {
+            cpu::q2_lm_gemm_a8_pre_rot_mt(*pool_, he.dn_q2_qs, he.dn_q2_sc,
+                                          spec::kHiddenSize, spec::kExpertFfnSize,
+                                          cnt, dn_x_ptrs, b_cpu_dnsc.data(), dn_y_ptrs);
+          } else {
+            cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.dn_code, he.dn_streams, he.dn_s_row,
+                                           he.dn_unit, spec::kHiddenSize, spec::kExpertFfnSize,
+                                           cnt, dn_x_ptrs, b_cpu_dnsc.data(), b_cpu_dnsum.data(), dn_y_ptrs);
+          }
           for (int i = 0; i < cnt; ++i) {
             cpu::inv_rot_out(dn_y_ptrs[i], he.dn_out_signs, spec::kHiddenSize, 128);
             const int r = vec[static_cast<size_t>(i)].tok;
@@ -2548,9 +2591,15 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
               x_sums[i] = b_cpu_xsum[static_cast<size_t>(r)];
               gu_ptrs[i] = b_cpu_gu.data() + static_cast<size_t>(i) * 2 * spec::kExpertFfnSize;
             }
-            cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.gu_code, he.gu_streams, he.gu_s_row,
-                                           he.gu_unit, 2 * spec::kExpertFfnSize, spec::kHiddenSize,
-                                           cnt, x_ptrs.data(), x_scs.data(), x_sums.data(), gu_ptrs.data());
+            if (cfg_.cold_q2 && he.gu_q2_qs) {
+              cpu::q2_lm_gemm_a8_pre_rot_mt(*pool_, he.gu_q2_qs, he.gu_q2_sc,
+                                            2 * spec::kExpertFfnSize, spec::kHiddenSize,
+                                            cnt, x_ptrs.data(), x_scs.data(), gu_ptrs.data());
+            } else {
+              cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.gu_code, he.gu_streams, he.gu_s_row,
+                                             he.gu_unit, 2 * spec::kExpertFfnSize, spec::kHiddenSize,
+                                             cnt, x_ptrs.data(), x_scs.data(), x_sums.data(), gu_ptrs.data());
+            }
             for (int i = 0; i < cnt; ++i) {
               cpu::inv_rot_out(gu_ptrs[i], he.gu_out_signs, 2 * spec::kExpertFfnSize, 64);
               float* act = b_cpu_act.data() + static_cast<size_t>(i) * spec::kExpertFfnSize;
@@ -2561,9 +2610,15 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
               dn_x_ptrs[i] = dqx;
               dn_y_ptrs[i] = b_cpu_dn.data() + static_cast<size_t>(i) * spec::kHiddenSize;
             }
-            cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.dn_code, he.dn_streams, he.dn_s_row,
-                                           he.dn_unit, spec::kHiddenSize, spec::kExpertFfnSize,
-                                           cnt, dn_x_ptrs.data(), b_cpu_dnsc.data(), b_cpu_dnsum.data(), dn_y_ptrs.data());
+            if (cfg_.cold_q2 && he.dn_q2_qs) {
+              cpu::q2_lm_gemm_a8_pre_rot_mt(*pool_, he.dn_q2_qs, he.dn_q2_sc,
+                                            spec::kHiddenSize, spec::kExpertFfnSize,
+                                            cnt, dn_x_ptrs.data(), b_cpu_dnsc.data(), dn_y_ptrs.data());
+            } else {
+              cpu::packed_gemm_a8_pre_rot_mt(*pool_, he.dn_code, he.dn_streams, he.dn_s_row,
+                                             he.dn_unit, spec::kHiddenSize, spec::kExpertFfnSize,
+                                             cnt, dn_x_ptrs.data(), b_cpu_dnsc.data(), b_cpu_dnsum.data(), dn_y_ptrs.data());
+            }
             for (int i = 0; i < cnt; ++i) {
               cpu::inv_rot_out(dn_y_ptrs[i], he.dn_out_signs, spec::kHiddenSize, 128);
               const int r = vec[static_cast<size_t>(i)].tok;

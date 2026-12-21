@@ -253,4 +253,150 @@ void packed_gemm_a8_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* st
   });
 }
 
+static inline int32_t hsum_epi32_avx2(__m256i v) {
+  __m128i lo = _mm256_castsi256_si128(v);
+  __m128i hi = _mm256_extracti128_si256(v, 1);
+  __m128i s = _mm_add_epi32(lo, hi);
+  s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+  s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+  return _mm_cvtsi128_si32(s);
+}
+
+void q2_lm_gemm_a8_pre_rot_mt(SpinPool& pool, const uint8_t* qs, const uint16_t* sc,
+                              int M, int K, int cnt,
+                              const int8_t* const* x_i8_ptrs, const float* x_scales,
+                              float* const* y_rot_ptrs) {
+  assert(M % 16 == 0 && K > 0 && K % 64 == 0 && cnt > 0);
+  const int nblk = K / 64;
+  // Precompute per-64-element activation sums ONCE per token (max nblk=44 -> stack friendly!)
+  std::vector<int32_t> blk_xsum(static_cast<size_t>(cnt) * static_cast<size_t>(nblk));
+  for (int t = 0; t < cnt; ++t) {
+    const int8_t* x = x_i8_ptrs[t];
+    int32_t* dst = blk_xsum.data() + static_cast<size_t>(t) * nblk;
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    for (int b = 0; b < nblk; ++b) {
+      const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + b * 64));
+      const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + b * 64 + 32));
+      const __m256i s0 = _mm256_maddubs_epi16(ones8, x0);
+      const __m256i s1 = _mm256_maddubs_epi16(ones8, x1);
+      dst[b] = hsum_epi32_avx2(_mm256_madd_epi16(_mm256_add_epi16(s0, s1), ones16));
+    }
+  }
+
+  const size_t qs_row_bytes = static_cast<size_t>(K / 4);
+  const int32_t* xsum_ptr = blk_xsum.data();
+
+  parallel_bands(pool, M, [=](int band) {
+    const __m128i mask3 = _mm_set1_epi8(3);
+    const __m256i lut = _mm256_setr_epi8(
+        0, 7, 13, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 7, 13, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+
+    const int r0 = band * 16;
+    for (int r = r0; r < r0 + 16; ++r) {
+      const uint8_t* wq = qs + static_cast<size_t>(r) * qs_row_bytes;
+      const uint16_t* ws = sc + static_cast<size_t>(r) * nblk;
+
+      int t = 0;
+      while (t + 4 <= cnt) {
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        const int8_t* xp0 = x_i8_ptrs[t + 0];
+        const int8_t* xp1 = x_i8_ptrs[t + 1];
+        const int8_t* xp2 = x_i8_ptrs[t + 2];
+        const int8_t* xp3 = x_i8_ptrs[t + 3];
+        const int32_t* xs0 = xsum_ptr + static_cast<size_t>(t + 0) * nblk;
+        const int32_t* xs1 = xsum_ptr + static_cast<size_t>(t + 1) * nblk;
+        const int32_t* xs2 = xsum_ptr + static_cast<size_t>(t + 2) * nblk;
+        const int32_t* xs3 = xsum_ptr + static_cast<size_t>(t + 3) * nblk;
+        for (int b = 0; b < nblk; ++b) {
+          const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wq + b * 16));
+          const __m128i c0 = _mm_and_si128(raw, mask3);
+          const __m128i c1 = _mm_and_si128(_mm_srli_epi16(raw, 2), mask3);
+          const __m128i c2 = _mm_and_si128(_mm_srli_epi16(raw, 4), mask3);
+          const __m128i c3 = _mm_and_si128(_mm_srli_epi16(raw, 6), mask3);
+          const __m256i w01 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(c1, c0));
+          const __m256i w23 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(c3, c2));
+          const float sb = _cvtsh_ss(ws[b]);
+          const int boff = b * 64;
+
+          auto dot_blk = [&](const int8_t* xp, int32_t xsb) -> float {
+            const __m256i x01 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + boff));
+            const __m256i x23 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp + boff + 32));
+            const __m256i d = _mm256_add_epi16(_mm256_maddubs_epi16(w01, x01),
+                                               _mm256_maddubs_epi16(w23, x23));
+            const int32_t du = hsum_epi32_avx2(_mm256_madd_epi16(d, ones16));
+            return static_cast<float>(du - 10 * xsb) * sb;
+          };
+          acc0 += dot_blk(xp0, xs0[b]);
+          acc1 += dot_blk(xp1, xs1[b]);
+          acc2 += dot_blk(xp2, xs2[b]);
+          acc3 += dot_blk(xp3, xs3[b]);
+        }
+        y_rot_ptrs[t + 0][r] = acc0 * x_scales[t + 0];
+        y_rot_ptrs[t + 1][r] = acc1 * x_scales[t + 1];
+        y_rot_ptrs[t + 2][r] = acc2 * x_scales[t + 2];
+        y_rot_ptrs[t + 3][r] = acc3 * x_scales[t + 3];
+        t += 4;
+      }
+      if (t + 2 <= cnt) {
+        float acc0 = 0.0f, acc1 = 0.0f;
+        const int8_t* xp0 = x_i8_ptrs[t + 0];
+        const int8_t* xp1 = x_i8_ptrs[t + 1];
+        const int32_t* xs0 = xsum_ptr + static_cast<size_t>(t + 0) * nblk;
+        const int32_t* xs1 = xsum_ptr + static_cast<size_t>(t + 1) * nblk;
+        for (int b = 0; b < nblk; ++b) {
+          const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wq + b * 16));
+          const __m128i c0 = _mm_and_si128(raw, mask3);
+          const __m128i c1 = _mm_and_si128(_mm_srli_epi16(raw, 2), mask3);
+          const __m128i c2 = _mm_and_si128(_mm_srli_epi16(raw, 4), mask3);
+          const __m128i c3 = _mm_and_si128(_mm_srli_epi16(raw, 6), mask3);
+          const __m256i w01 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(c1, c0));
+          const __m256i w23 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(c3, c2));
+          const float sb = _cvtsh_ss(ws[b]);
+          const int boff = b * 64;
+          const __m256i x01a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp0 + boff));
+          const __m256i x23a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp0 + boff + 32));
+          const __m256i da = _mm256_add_epi16(_mm256_maddubs_epi16(w01, x01a), _mm256_maddubs_epi16(w23, x23a));
+          acc0 += static_cast<float>(hsum_epi32_avx2(_mm256_madd_epi16(da, ones16)) - 10 * xs0[b]) * sb;
+
+          const __m256i x01b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp1 + boff));
+          const __m256i x23b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp1 + boff + 32));
+          const __m256i db = _mm256_add_epi16(_mm256_maddubs_epi16(w01, x01b), _mm256_maddubs_epi16(w23, x23b));
+          acc1 += static_cast<float>(hsum_epi32_avx2(_mm256_madd_epi16(db, ones16)) - 10 * xs1[b]) * sb;
+        }
+        y_rot_ptrs[t + 0][r] = acc0 * x_scales[t + 0];
+        y_rot_ptrs[t + 1][r] = acc1 * x_scales[t + 1];
+        t += 2;
+      }
+      if (t < cnt) {
+        float acc0 = 0.0f;
+        const int8_t* xp0 = x_i8_ptrs[t];
+        const int32_t* xs0 = xsum_ptr + static_cast<size_t>(t) * nblk;
+        for (int b = 0; b < nblk; ++b) {
+          const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wq + b * 16));
+          const __m128i c0 = _mm_and_si128(raw, mask3);
+          const __m128i c1 = _mm_and_si128(_mm_srli_epi16(raw, 2), mask3);
+          const __m128i c2 = _mm_and_si128(_mm_srli_epi16(raw, 4), mask3);
+          const __m128i c3 = _mm_and_si128(_mm_srli_epi16(raw, 6), mask3);
+          const __m256i w01 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(c1, c0));
+          const __m256i w23 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(c3, c2));
+          const int boff = b * 64;
+          const __m256i x01 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp0 + boff));
+          const __m256i x23 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp0 + boff + 32));
+          const __m256i d = _mm256_add_epi16(_mm256_maddubs_epi16(w01, x01), _mm256_maddubs_epi16(w23, x23));
+          acc0 += static_cast<float>(hsum_epi32_avx2(_mm256_madd_epi16(d, ones16)) - 10 * xs0[b]) * _cvtsh_ss(ws[b]);
+        }
+        y_rot_ptrs[t][r] = acc0 * x_scales[t];
+      }
+    }
+  });
+}
+
+void q2_lm_gemv_a8_pre_rot_mt(SpinPool& pool, const uint8_t* qs, const uint16_t* sc,
+                              int M, int K, const int8_t* x_i8, float x_scale, float* y_rot_out) {
+  q2_lm_gemm_a8_pre_rot_mt(pool, qs, sc, M, K, 1, &x_i8, &x_scale, &y_rot_out);
+}
+
 }  // namespace g4x::cpu

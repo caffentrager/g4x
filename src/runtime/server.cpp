@@ -309,6 +309,8 @@ int main(int argc, char** argv) {
     else if (a == "--rebuild-q4") cfg.rebuild_q4_cache = true;
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--kv-tq") cfg.kv_tq = true;
+    else if (a == "--cold-q2") cfg.cold_q2 = true;
+    else if (a == "--rebuild-cold-q2") { cfg.cold_q2 = true; cfg.rebuild_cold_q2 = true; }
     else if (a == "--help" || a == "-h") {
       std::printf(
           "Usage: g4x-serve [options]\n"
@@ -329,6 +331,8 @@ int main(int argc, char** argv) {
           "  --expert-profile-ro      Load expert profile read-only (do not overwrite on exit)\n"
           "  --dense-q8               Use original Plain8 (8.00 bpw) dense weights instead of Q4 sidecar\n"
           "  --kv-tq                  Enable Google TurboQuant KV cache (3b LM+1b QJL K, 4b LM V)\n"
+          "  --cold-q2                Enable Q2_LM (2.25 bpw) cold-RAM CPU experts (hot VRAM stays 4.5bpw)\n"
+          "  --rebuild-cold-q2        Force rebuild of model.fitq.g4x_cold_q2 sidecar\n"
           "  --rebuild-q4             Force rebuild of model.fitq.g4x_q4 sidecar\n"
           "  --no-pin-ram             Disable contiguous pinned RAM expert arena\n"
           "  --prompt-lookup          Enable opt-in context prompt-lookup auxiliary drafter\n"

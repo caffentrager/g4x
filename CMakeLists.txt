@@ -56,6 +56,7 @@ target_link_libraries(bench_roofline PRIVATE g4x_core)
 add_library(g4x_runtime STATIC
   src/loader/gguf_min.cpp
   src/loader/g4x_q4_pack.cpp
+  src/loader/g4x_cold_q2.cpp
   src/gpu_ptx/gemma4_ops.cu
   src/gpu_ptx/mtp_kernels.cu
   src/gpu_ptx/dflash_kernels.cu
