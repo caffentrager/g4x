@@ -53,8 +53,7 @@ struct alignas(64) Q4PackEntry {
 };
 static_assert(sizeof(Q4PackEntry) == 128, "Q4PackEntry must be 128 bytes");
 
-uint64_t fnv1a_64(const uint8_t* data, size_t len) {
-  uint64_t h = 14695981039346656037ULL;
+uint64_t fnv1a_64_update(uint64_t h, const uint8_t* data, size_t len) {
   for (size_t i = 0; i < len; ++i) {
     h ^= static_cast<uint64_t>(data[i]);
     h *= 1099511628211ULL;
@@ -64,9 +63,18 @@ uint64_t fnv1a_64(const uint8_t* data, size_t len) {
 
 uint64_t compute_src_fingerprint(const FitqFile& ff) {
   const uint8_t* p = ff.raw_base();
-  if (!p) return 0;
-  const size_t n = static_cast<size_t>(std::min<uint64_t>(65536ULL, ff.file_size()));
-  return fnv1a_64(p, n);
+  const uint64_t sz = ff.file_size();
+  if (!p || sz == 0) return 0;
+  uint64_t h = 14695981039346656037ULL;
+  h = fnv1a_64_update(h, reinterpret_cast<const uint8_t*>(&sz), sizeof(sz));
+  const size_t n0 = static_cast<size_t>(std::min<uint64_t>(65536ULL, sz));
+  h = fnv1a_64_update(h, p, n0);
+  if (sz > 131072ULL) {
+    const uint64_t mid = (sz / 2ULL) - 32768ULL;
+    h = fnv1a_64_update(h, p + mid, 65536ULL);
+    h = fnv1a_64_update(h, p + (sz - 65536ULL), 65536ULL);
+  }
+  return h;
 }
 
 inline uint16_t f32_to_f16_bits(float x) {
@@ -97,12 +105,178 @@ struct RowTask {
   uint32_t kind = kQuantQ4Mr;
   const uint8_t* u8 = nullptr;
   const uint16_t* s_row = nullptr;
+  const FitqFile* ff = nullptr;
+  const TensorRecord* packed_rec = nullptr;
   uint8_t* qs_dst = nullptr;
   uint8_t* qh_dst = nullptr;
   uint16_t* sc_dst = nullptr;
   int M = 0;
   int K = 0;
 };
+
+void pack_f32_row_q4_mr(const float* wrow, int K, uint8_t* qrow, uint16_t* scrow) {
+  static constexpr float kAlphas[7] = {0.70f, 0.76f, 0.82f, 0.87f, 0.92f, 0.96f, 1.00f};
+  const int nblk = K >> 5;
+  for (int b = 0; b < nblk; ++b) {
+    const float* w = wrow + (b << 5);
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      const float av = std::fabs(w[i]);
+      if (av > amax) amax = av;
+    }
+    uint8_t* qb = qrow + (b << 4);
+    if (amax == 0.0f) {
+      scrow[b] = 0u;
+      std::memset(qb, 0, 16);
+      continue;
+    }
+    const float base_d = amax / 15.0f;
+    const uint16_t fallback_h = f32_to_f16_bits(base_d);
+    const float fallback_d = f16_bits_to_f32_fast(fallback_h);
+    float best_err = 1e38f;
+    uint16_t best_h = fallback_h;
+    int best_q[32] = {};
+    for (int ai = 0; ai < 7; ++ai) {
+      const float dt = base_d * kAlphas[ai];
+      if (dt <= 0.0f) continue;
+      const float invt = 0.5f / dt;
+      float sum_wv = 0.0f, sum_vv = 0.0f;
+      for (int i = 0; i < 32; ++i) {
+        const int q = clamp_q(static_cast<int>(std::floor(w[i] * invt + 8.0f)), 0, 15);
+        const float vq = static_cast<float>(2 * q - 15);
+        sum_wv += w[i] * vq;
+        sum_vv += vq * vq;
+      }
+      if (sum_vv <= 0.0f) continue;
+      float d_opt = std::fabs(sum_wv / sum_vv);
+      if (!std::isfinite(d_opt) || d_opt <= 0.0f) d_opt = base_d;
+      uint16_t dh = f32_to_f16_bits(d_opt);
+      float d_f16 = f16_bits_to_f32_fast(dh);
+      if (d_f16 <= 0.0f) {
+        dh = fallback_h;
+        d_f16 = fallback_d;
+        if (d_f16 <= 0.0f) continue;
+      }
+      const float inv2 = 0.5f / d_f16;
+      int q2[32];
+      float err = 0.0f;
+      for (int i = 0; i < 32; ++i) {
+        const int q = clamp_q(static_cast<int>(std::floor(w[i] * inv2 + 8.0f)), 0, 15);
+        q2[i] = q;
+        const float diff = w[i] - static_cast<float>(2 * q - 15) * d_f16;
+        err += diff * diff;
+      }
+      if (err < best_err) {
+        best_err = err;
+        best_h = dh;
+        for (int i = 0; i < 32; ++i) best_q[i] = q2[i];
+      }
+    }
+    if (best_err >= 1e37f) {
+      best_h = fallback_h;
+      const float invf = (fallback_d > 0.0f) ? (0.5f / fallback_d) : 0.0f;
+      for (int i = 0; i < 32; ++i) {
+        best_q[i] = clamp_q(static_cast<int>(std::floor(w[i] * invf + 8.0f)), 0, 15);
+      }
+    }
+    scrow[b] = best_h;
+    for (int j = 0; j < 16; ++j) {
+      qb[j] = static_cast<uint8_t>((best_q[j] & 0x0F) | ((best_q[16 + j] & 0x0F) << 4));
+    }
+  }
+}
+
+void pack_f32_row_q6(const float* wrow, int K, uint8_t* qlrow, uint8_t* qhrow, uint16_t* scrow) {
+  const int nblk = K >> 5;
+  for (int b = 0; b < nblk; ++b) {
+    const float* w = wrow + (b << 5);
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      const float av = std::fabs(w[i]);
+      if (av > amax) amax = av;
+    }
+    uint8_t* qlb = qlrow + (b << 4);
+    uint8_t* qhb = qhrow + (b << 3);
+    if (amax == 0.0f) {
+      scrow[b] = 0u;
+      std::memset(qlb, 0, 16);
+      std::memset(qhb, 0, 8);
+      continue;
+    }
+    const float d0 = amax / 31.5f;
+    const float inv0 = 1.0f / d0;
+    float sum_wq = 0.0f, sum_qq = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      const int q = clamp_q(static_cast<int>(std::lrintf(w[i] * inv0)), -32, 31);
+      sum_wq += w[i] * static_cast<float>(q);
+      sum_qq += static_cast<float>(q * q);
+    }
+    float d_opt = (sum_qq > 0.0f) ? std::fabs(sum_wq / sum_qq) : d0;
+    if (!std::isfinite(d_opt) || d_opt <= 0.0f) d_opt = d0;
+    uint16_t dh = f32_to_f16_bits(d_opt);
+    float d_f16 = f16_bits_to_f32_fast(dh);
+    if (d_f16 <= 0.0f) {
+      dh = f32_to_f16_bits(d0);
+      d_f16 = f16_bits_to_f32_fast(dh);
+    }
+    const float inv = (d_f16 > 0.0f) ? (1.0f / d_f16) : 0.0f;
+    int u[32];
+    for (int i = 0; i < 32; ++i) {
+      const int q = clamp_q(static_cast<int>(std::lrintf(w[i] * inv)), -32, 31);
+      u[i] = q + 32;
+    }
+    scrow[b] = dh;
+    for (int j = 0; j < 16; ++j) {
+      qlb[j] = static_cast<uint8_t>((u[j] & 0x0F) | ((u[16 + j] & 0x0F) << 4));
+    }
+    for (int j = 0; j < 8; ++j) {
+      qhb[j] = static_cast<uint8_t>(((u[j] >> 4) & 3) |
+                                    (((u[8 + j] >> 4) & 3) << 2) |
+                                    (((u[16 + j] >> 4) & 3) << 4) |
+                                    (((u[24 + j] >> 4) & 3) << 6));
+    }
+  }
+}
+
+void pack_packed_bands(const FitqFile& ff, const TensorRecord& rec, uint32_t kind,
+                       int b0, int b1, int K,
+                       uint8_t* qs_dst, uint8_t* qh_dst, uint16_t* sc_dst) {
+  const CodeSpec* cs = code_spec(rec.code);
+  const auto* streams = reinterpret_cast<const uint32_t*>(ff.part_ptr(rec.streams));
+  const auto* s_row = reinterpret_cast<const uint16_t*>(ff.part_ptr(rec.s_row));
+  const int tc_n = K / 16;
+  const float unit = rec.unit;
+  const float centre = cs->centre;
+  std::vector<float> band_w(static_cast<size_t>(16) * K);
+  uint8_t q[256];
+  for (int tr = b0; tr < b1; ++tr) {
+    for (int tc = 0; tc < tc_n; ++tc) {
+      const uint32_t* tw = streams + static_cast<size_t>(tr * tc_n + tc) * cs->W;
+      decode_ring_256_ref(tw, rec.code, q);
+      for (int lr = 0; lr < 16; ++lr) {
+        const float sr_u = f16_bits_to_f32_fast(s_row[tr * 16 + lr]) * unit;
+        float* dst = band_w.data() + static_cast<size_t>(lr) * K + tc * 16;
+        for (int lc = 0; lc < 16; ++lc) {
+          dst[lc] = (static_cast<float>(q[lr * 16 + lc]) - centre) * sr_u;
+        }
+      }
+    }
+    for (int lr = 0; lr < 16; ++lr) {
+      const int r = tr * 16 + lr;
+      const float* wrow = band_w.data() + static_cast<size_t>(lr) * K;
+      if (kind == kQuantQ6) {
+        pack_f32_row_q6(wrow, K,
+                        qs_dst + static_cast<size_t>(r) * (K >> 1),
+                        qh_dst + static_cast<size_t>(r) * (K >> 2),
+                        sc_dst + static_cast<size_t>(r) * (K >> 5));
+      } else {
+        pack_f32_row_q4_mr(wrow, K,
+                           qs_dst + static_cast<size_t>(r) * (K >> 1),
+                           sc_dst + static_cast<size_t>(r) * (K >> 5));
+      }
+    }
+  }
+}
 
 }  // namespace
 
@@ -403,8 +577,8 @@ bool Q4Sidecar::open_or_build(const FitqFile& ff, const std::string& sidecar_pat
     it.kind = kind;
     for (const auto& sn : src_names) {
       const auto* r = ff.find(sn);
-      if (!r || r->kind != StorageKind::Plain8) {
-        if (err) *err = "q4_pack: missing plain8 tensor: " + sn;
+      if (!r || (r->kind != StorageKind::Plain8 && r->kind != StorageKind::Packed)) {
+        if (err) *err = "q4_pack: missing plain8/packed dense tensor: " + sn;
         return false;
       }
       const int m = static_cast<int>(r->shape[0]);
@@ -514,8 +688,13 @@ bool Q4Sidecar::open_or_build(const FitqFile& ff, const std::string& sidecar_pat
       const int m = static_cast<int>(r->shape[0]);
       RowTask rt;
       rt.kind = it.kind;
-      rt.u8 = ff.part_ptr(r->u8);
-      rt.s_row = reinterpret_cast<const uint16_t*>(ff.part_ptr(r->s_row));
+      if (r->kind == StorageKind::Packed) {
+        rt.ff = &ff;
+        rt.packed_rec = r;
+      } else {
+        rt.u8 = ff.part_ptr(r->u8);
+        rt.s_row = reinterpret_cast<const uint16_t*>(ff.part_ptr(r->s_row));
+      }
       rt.qs_dst = wbytes + it.qs_offset + static_cast<size_t>(row_off) * (it.K >> 1);
       rt.qh_dst = (it.kind == kQuantQ6) ? (wbytes + it.qh_offset + static_cast<size_t>(row_off) * (it.K >> 2)) : nullptr;
       rt.sc_dst = reinterpret_cast<uint16_t*>(wbytes + it.sc_offset) + static_cast<size_t>(row_off) * (it.K >> 5);
@@ -533,6 +712,16 @@ bool Q4Sidecar::open_or_build(const FitqFile& ff, const std::string& sidecar_pat
   pool.parallel_for([](void* c, int tid, int nth) {
     const auto& tasks_ref = *static_cast<const PackCtx*>(c)->tasks;
     for (const auto& rt : tasks_ref) {
+      if (rt.packed_rec != nullptr) {
+        const int nb = rt.M / 16;
+        const int b0 = (nb * tid) / nth;
+        const int b1 = (nb * (tid + 1)) / nth;
+        if (b1 > b0) {
+          pack_packed_bands(*rt.ff, *rt.packed_rec, rt.kind, b0, b1, rt.K,
+                            rt.qs_dst, rt.qh_dst, rt.sc_dst);
+        }
+        continue;
+      }
       const int r0 = (rt.M * tid) / nth;
       const int r1 = (rt.M * (tid + 1)) / nth;
       if (r1 <= r0) continue;

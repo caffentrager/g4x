@@ -112,8 +112,9 @@ void launch_qk_norm_rope_kv_store_i8(const float* d_q_raw, const float* d_k_raw,
 
 // Unified unscaled GQA Attention reading INT8 KV (SWA K+V or Global single-buffer k_eq_v with on-the-fly RoPE!).
 // - Supports R >= 1 causal rows (row r attends up to `kv_end0 + r`; for MTP drafter pass R=1, kv_end0=seen).
-// - When R == 1 and attended length > 512 and d_split_buf != nullptr, uses multi-block Split-K across all 46 SMs!
-inline constexpr int kAttnMaxSplits = 8;
+// - When R <= kMaxVerifyRows and d_split_buf != nullptr (sized >= R*n_q*kAttnMaxSplits*(hd+2) floats),
+//   uses multi-block Split-K across all 46 SMs (including indirect d_kv_end for MTP Global CUDA Graphs)!
+inline constexpr int kAttnMaxSplits = 16;
 void launch_gqa_attn_i8(const float* d_q,
                         const int8_t* d_k_i8, const __half* d_k_sc,
                         const int8_t* d_v_i8, const __half* d_v_sc,
@@ -133,6 +134,10 @@ void launch_kv_compact_tree_i8(int8_t* d_k_i8, __half* d_k_sc,
                                int8_t* d_v_i8, __half* d_v_sc,
                                int n_kv, int hd, int pos0, int kv_cap, bool k_eq_v,
                                const int32_t* d_path, int n_acc, cudaStream_t s);
+
+void launch_kv_compact_tree_fp16(__half* d_k_cache, __half* d_v_cache,
+                                 int n_kv, int hd, int pos0, int kv_cap, bool k_eq_v,
+                                 const int32_t* d_path, int n_acc, cudaStream_t s);
 
 // Phase 5: 3.95x faster Global k_eq_v FlashAttention-2 prefill (R >= 16, zero extra VRAM):
 // Pre-converts INT8 V -> FP16 + one-time __sincosf RoPE K_rot in caller-provided scratch strips
@@ -181,7 +186,7 @@ void launch_plain8_lm_head_argmax(const uint8_t* d_u8, const uint16_t* d_s_row,
                                   float* d_out_val, int32_t* d_out_idx,
                                   cudaStream_t s);
 
-// Exact FP32 variant for Plain8 LM Head + Softcap + Argmax.
+// Exact FP32 variant for Plain8 LM Head + Softcap + Argmax / full logits.
 void launch_plain8_lm_head_f32_argmax(const uint8_t* d_u8, const uint16_t* d_s_row,
                                       int V, int K,
                                       const float* d_x_rot,
@@ -189,6 +194,11 @@ void launch_plain8_lm_head_f32_argmax(const uint8_t* d_u8, const uint16_t* d_s_r
                                       float* d_blk_val, int32_t* d_blk_idx,
                                       float* d_out_val, int32_t* d_out_idx,
                                       cudaStream_t s);
+
+void launch_plain8_lm_head_f32_logits(const uint8_t* d_u8, const uint16_t* d_s_row,
+                                      int V, int K,
+                                      const float* d_x_rot,
+                                      float softcap, float* d_logits_out, cudaStream_t s);
 
 // Coalesced Plain8 LM Head [V, K] + Softcap writing full FP32 logits[V] (for temp/top-k/top-p sampling).
 void launch_plain8_lm_head_logits(const uint8_t* d_u8, const uint16_t* d_s_row,

@@ -75,8 +75,9 @@ class Eagle3Drafter {
 
   void run_project_tap_batch(const float* d_tap_in, int R, float* d_h_out, cudaStream_t s);
   void run_inject_pairs(const Gemma4Engine& target, const int32_t* h_toks,
-                        const float* d_h_rows, int R, int kv_pos0, cudaStream_t s);
-  void run_single_step_core(const Gemma4Engine& target, const int32_t* d_tok_id,
+                        const float* d_h_rows, int R, int kv_pos0, cudaStream_t s,
+                        int tok_slot_off = 0);
+  void run_single_step_core(const Gemma4Engine& target, const int32_t* d_tok_id, int32_t h_tok_id,
                             const float* d_h_in, int kv_pos, bool need_lm_head,
                             cudaStream_t s);
 
@@ -104,7 +105,9 @@ class Eagle3Drafter {
   std::vector<int32_t> vocab_to_draft_;  // [262144] -> draft index or -1
   bool has_pending_h_ = false;
   bool prefill_carry_valid_ = false;
+  int kv_max_written_ = 0;
   std::vector<float> h_prefill_carry_;  // [kDim] fc(tap[last]) carried across multi-chunk prefill
+  std::vector<float> h_emb_fallback_;   // CPU embedding fallback if zero-copy GPU mapping failed
 
   void* d_slab_ = nullptr;
   DevQ4 fc_;

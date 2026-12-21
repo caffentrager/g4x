@@ -1058,12 +1058,18 @@ void add_mtp_step_gate_node(cudaGraph_t graph,
 
 __global__ void apply_repeat_penalty_kernel(float* __restrict__ logits, int V,
                                             const int32_t* __restrict__ uniq_ids, int n_uniq,
-                                            float repeat_penalty) {
+                                            float repeat_penalty, float presence_penalty) {
   for (int i = threadIdx.x; i < n_uniq; i += blockDim.x) {
     const int32_t tid = uniq_ids[i];
     if (tid >= 0 && tid < V) {
       float lg = logits[tid];
-      logits[tid] = (lg > 0.0f) ? (lg / repeat_penalty) : (lg * repeat_penalty);
+      if (repeat_penalty > 1.0f) {
+        lg = (lg > 0.0f) ? (lg / repeat_penalty) : (lg * repeat_penalty);
+      }
+      if (presence_penalty != 0.0f) {
+        lg -= presence_penalty;
+      }
+      logits[tid] = lg;
     }
   }
 }
@@ -1133,17 +1139,28 @@ __global__ void logits_compact_cutoff_kernel(const float* __restrict__ logits, i
 
 void launch_apply_repeat_penalty(float* d_logits, int V,
                                  const int32_t* d_uniq_ids, int n_uniq,
-                                 float repeat_penalty, cudaStream_t s) {
-  if (n_uniq <= 0 || repeat_penalty <= 1.0f) return;
+                                 float repeat_penalty, cudaStream_t s,
+                                 float presence_penalty) {
+  if (n_uniq <= 0 || (repeat_penalty <= 1.0f && presence_penalty == 0.0f)) return;
   const int threads = (n_uniq <= 64) ? 64 : ((n_uniq <= 128) ? 128 : 256);
-  apply_repeat_penalty_kernel<<<1, threads, 0, s>>>(d_logits, V, d_uniq_ids, n_uniq, repeat_penalty);
+  apply_repeat_penalty_kernel<<<1, threads, 0, s>>>(
+      d_logits, V, d_uniq_ids, n_uniq, repeat_penalty, presence_penalty);
 }
 
 void launch_logits_compact_cutoff(const float* d_logits, int V, float temperature,
                                   float* d_blk_max, float* d_max_out,
-                                  StochCandPacket* d_pkt, cudaStream_t s) {
+                                  StochCandPacket* d_pkt, cudaStream_t s,
+                                  float min_p) {
   constexpr int nblk = 256;
-  const float margin = 18.0f * fmaxf(0.05f, temperature);
+  float margin = 18.0f * fmaxf(0.05f, temperature);
+  if (min_p > 0.0f && temperature > 0.0f) {
+    if (min_p >= 1.0f) {
+      margin = fminf(margin, 1e-3f);
+    } else {
+      const float mp_margin = -temperature * logf(min_p) + 1e-3f;
+      margin = fminf(margin, mp_margin);
+    }
+  }
   logits_max_s1_kernel<<<nblk, 256, 0, s>>>(d_logits, V, d_blk_max);
   logits_max_s2_kernel<<<1, 256, 0, s>>>(d_blk_max, nblk, d_max_out, d_pkt);
   logits_compact_cutoff_kernel<<<nblk, 256, 0, s>>>(d_logits, V, d_max_out, margin, d_pkt);

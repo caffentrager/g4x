@@ -30,6 +30,10 @@ class Tokenizer {
   int32_t bos_id() const { return bos_id_; }
   int32_t eos_id() const { return eos_id_; }
   int32_t turn_end_id() const { return turn_end_id_; }
+  int32_t tool_response_id() const { return tool_response_id_; }
+  bool is_stop_id(int32_t id) const {
+    return id == eos_id_ || id == turn_end_id_ || (tool_response_id_ >= 0 && id == tool_response_id_);
+  }
 
  private:
   struct PairHash {
@@ -59,6 +63,7 @@ class Tokenizer {
   int32_t bos_id_ = 2;
   int32_t eos_id_ = 1;
   int32_t turn_end_id_ = 106;
+  int32_t tool_response_id_ = 50;
   int32_t unk_id_ = 3;
 };
 

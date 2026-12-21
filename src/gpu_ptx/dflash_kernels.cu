@@ -31,7 +31,9 @@ __device__ __forceinline__ float block_sum_256(float v) {
     if (lane == 0) sm[0] = tot;
   }
   __syncthreads();
-  return sm[0];
+  const float res = sm[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ __forceinline__ float block_max_256(float v) {
@@ -46,7 +48,9 @@ __device__ __forceinline__ float block_max_256(float v) {
     if (lane == 0) sm[0] = tot;
   }
   __syncthreads();
-  return sm[0];
+  const float res = sm[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ __forceinline__ float block_sum_128(float v) {
@@ -61,7 +65,9 @@ __device__ __forceinline__ float block_sum_128(float v) {
     if (lane == 0) sm[0] = tot;
   }
   __syncthreads();
-  return sm[0];
+  const float res = sm[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ __forceinline__ float block_max_128(float v) {
@@ -76,7 +82,9 @@ __device__ __forceinline__ float block_max_128(float v) {
     if (lane == 0) sm[0] = tot;
   }
   __syncthreads();
-  return sm[0];
+  const float res = sm[0];
+  __syncthreads();
+  return res;
 }
 
 __global__ void tap_pack_kernel(const float* __restrict__ x, int hidden, int tap_idx, int n_taps,

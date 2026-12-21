@@ -142,20 +142,182 @@ void inv_rot_out(float* y, const uint32_t* out_signs, int M, int rot_out) {
   rotate<true>(y, y, out_signs, M, rot_out);
 }
 
+// Fast AVX2 generic FITQ 1.0 band kernels (supports T2/T2P5/T3/T3P5/T6 with bit-exact acc_diff == 0).
+// Uses cvtepu8_epi16 + cvtepi8_epi16 + vpmaddwd to guarantee zero int16 saturation for q up to 255.
+inline void dot_tile_16x16_avx2_1x(const uint8_t q[256], const int8_t* x16, __m256i acc[8]) {
+  const __m256i xv16 = _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x16)));
+  for (int i = 0; i < 8; ++i) {
+    const __m256i q0 = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q + (2 * i) * 16)));
+    const __m256i q1 = _mm256_cvtepu8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(q + (2 * i + 1) * 16)));
+    const __m256i p0 = _mm256_madd_epi16(q0, xv16);
+    const __m256i p1 = _mm256_madd_epi16(q1, xv16);
+    const __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(p0), _mm256_extracti128_si256(p0, 1));
+    const __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(p1), _mm256_extracti128_si256(p1, 1));
+    acc[i] = _mm256_add_epi32(acc[i], _mm256_set_m128i(s1, s0));
+  }
+}
+
+inline void finish_band_acc_avx2(const __m256i acc[8], int32_t out[16]) {
+  for (int i = 0; i < 8; ++i) {
+    // Low 128b holds 4 int32 partial sums for row 2*i; high 128b holds 4 int32 partial sums for row 2*i+1
+    __m128i lo = _mm256_castsi256_si128(acc[i]);
+    __m128i hi = _mm256_extracti128_si256(acc[i], 1);
+    lo = _mm_add_epi32(lo, _mm_shuffle_epi32(lo, _MM_SHUFFLE(1, 0, 3, 2)));
+    lo = _mm_add_epi32(lo, _mm_shuffle_epi32(lo, _MM_SHUFFLE(2, 3, 0, 1)));
+    hi = _mm_add_epi32(hi, _mm_shuffle_epi32(hi, _MM_SHUFFLE(1, 0, 3, 2)));
+    hi = _mm_add_epi32(hi, _mm_shuffle_epi32(hi, _MM_SHUFFLE(2, 3, 0, 1)));
+    out[2 * i + 0] = _mm_cvtsi128_si32(lo);
+    out[2 * i + 1] = _mm_cvtsi128_si32(hi);
+  }
+}
+
+// Fast inlined zero-division FITQ 1.0 tile decoders (bit-exact with decode_ring_256_ref)
+inline void decode_tile_fast(const uint32_t* tw, CodeType code, uint8_t q[256]) {
+  auto* q32 = reinterpret_cast<uint32_t*>(q);
+  if (code == CodeType::T6) {
+    const uint32_t* wf = tw + 16;
+    for (int lr = 0; lr < 16; ++lr) {
+      const uint32_t prev = tw[(lr + 15) & 15];
+      const uint32_t cur = tw[lr];
+      const uint32_t f_lo = wf[2 * lr];
+      const uint32_t f_hi = wf[2 * lr + 1];
+      const uint32_t st[4] = {
+          (prev << 8) | (cur >> 24),
+          (prev << 16) | (cur >> 16),
+          (prev << 24) | (cur >> 8),
+          cur,
+      };
+      const uint32_t fn[4] = {
+          f_lo & 0x0F0F0F0Fu,
+          (f_lo >> 4) & 0x0F0F0F0Fu,
+          f_hi & 0x0F0F0F0Fu,
+          (f_hi >> 4) & 0x0F0F0F0Fu,
+      };
+      for (int s = 0; s < 4; ++s) {
+        const uint32_t A = st[s] * kFitqK0[s];
+        const uint32_t B = st[s] * kFitqK1[s];
+        const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
+        q32[lr * 4 + s] = 4u * c + 3u * fn[s];
+      }
+    }
+    return;
+  }
+  if (code == CodeType::T3P5) {
+    const uint32_t* wf = tw + 12;
+    for (int t = 0; t < 64; ++t) {
+      int s0 = (t + 1) * 6 - 24;
+      if (s0 < 0) s0 += 384;
+      const int j = s0 >> 5;
+      const int off = s0 & 31;
+      const int j1 = (j == 11) ? 0 : (j + 1);
+      const uint64_t comb = (static_cast<uint64_t>(tw[j]) << 32) | static_cast<uint64_t>(tw[j1]);
+      const uint32_t state = static_cast<uint32_t>((comb >> (40 - off)) & 0xFFFFFFu);
+      const uint32_t A = state * kFitqK0[t & 3];
+      const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+      const uint32_t f = (wf[t >> 2] >> (2 * (t & 3))) & 0x03030303u;
+      q32[t] = c + 4u * f;
+    }
+    return;
+  }
+  if (code == CodeType::T3) {
+    for (int t = 0; t < 64; ++t) {
+      int s0 = (t + 1) * 12 - 32;
+      if (s0 < 0) s0 += 768;
+      const int j = s0 >> 5;
+      const int off = s0 & 31;
+      const int j1 = (j == 23) ? 0 : (j + 1);
+      const uint64_t comb = (static_cast<uint64_t>(tw[j]) << 32) | static_cast<uint64_t>(tw[j1]);
+      const uint32_t state = static_cast<uint32_t>(comb >> (32 - off));
+      const uint32_t r1 = state * kSyAvK[t & 3];
+      q32[t] = (r1 & 0x87878787u) * 0x11u + r1;
+    }
+    return;
+  }
+  decode_ring_256_ref(tw, code, q);
+}
+
+inline void dot_tile_16x16_avx2_t3p5(const uint8_t q[256], const int8_t* x16, __m256i acc[8]) {
+  // T3P5 has max q = 42, so 42*127*2 = 10,668 <= 32,767 -> vpmaddubsw never saturates!
+  const __m256i ones = _mm256_set1_epi16(1);
+  const __m256i xv = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x16)));
+  for (int i = 0; i < 8; ++i) {
+    const __m256i qv = _mm256_load_si256(reinterpret_cast<const __m256i*>(q + i * 32));
+    const __m256i p16 = _mm256_maddubs_epi16(qv, xv);
+    acc[i] = _mm256_add_epi32(acc[i], _mm256_madd_epi16(p16, ones));
+  }
+}
+
+void generic_fitq_band_a8_1x(CodeType code, int W, const uint32_t* band_streams,
+                             const int8_t* x_i8, int K, int32_t out[16]) {
+  __m256i acc[8];
+  for (int i = 0; i < 8; ++i) acc[i] = _mm256_setzero_si256();
+  alignas(32) uint8_t q[256];
+  const int ntiles = K / 16;
+  const bool use_u8_madd = (code == CodeType::T3P5);
+  for (int tc = 0; tc < ntiles; ++tc) {
+    decode_tile_fast(band_streams + static_cast<size_t>(tc) * W, code, q);
+    if (use_u8_madd) dot_tile_16x16_avx2_t3p5(q, x_i8 + tc * 16, acc);
+    else dot_tile_16x16_avx2_1x(q, x_i8 + tc * 16, acc);
+  }
+  finish_band_acc_avx2(acc, out);
+}
+
+void generic_fitq_band_a8_nx(CodeType code, int W, const uint32_t* band_streams,
+                             const int8_t* const* x_ptrs, int nx, int K, int32_t* out) {
+  __m256i acc[4][8];
+  for (int t = 0; t < nx; ++t) {
+    for (int i = 0; i < 8; ++i) acc[t][i] = _mm256_setzero_si256();
+  }
+  alignas(32) uint8_t q[256];
+  const int ntiles = K / 16;
+  const bool use_u8_madd = (code == CodeType::T3P5);
+  for (int tc = 0; tc < ntiles; ++tc) {
+    decode_tile_fast(band_streams + static_cast<size_t>(tc) * W, code, q);
+    for (int t = 0; t < nx; ++t) {
+      if (use_u8_madd) dot_tile_16x16_avx2_t3p5(q, x_ptrs[t] + tc * 16, acc[t]);
+      else dot_tile_16x16_avx2_1x(q, x_ptrs[t] + tc * 16, acc[t]);
+    }
+  }
+  for (int t = 0; t < nx; ++t) finish_band_acc_avx2(acc[t], out + t * 16);
+}
+
+void generic_fitq_band_f32(CodeType code, int W, const uint32_t* band_streams,
+                           const float* x_rot, int K, float out[16]) {
+  double acc[16] = {};
+  uint8_t q[256];
+  const int ntiles = K / 16;
+  for (int tc = 0; tc < ntiles; ++tc) {
+    decode_ring_256_ref(band_streams + static_cast<size_t>(tc) * W, code, q);
+    const float* x = x_rot + tc * 16;
+    for (int lr = 0; lr < 16; ++lr) {
+      double s = 0.0;
+      for (int lc = 0; lc < 16; ++lc) s += static_cast<double>(q[lr * 16 + lc]) * static_cast<double>(x[lc]);
+      acc[lr] += s;
+    }
+  }
+  for (int lr = 0; lr < 16; ++lr) out[lr] = static_cast<float>(acc[lr]);
+}
+
 void packed_gemv_a8_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* streams, const uint16_t* s_row,
                                float unit, int M, int K, const int8_t* x_i8, float x_scale, int32_t x_sum,
                                int32_t* acc_out, float* y_rot_out) {
-  assert(code == CodeType::T4 || code == CodeType::T5);
   assert(M % 16 == 0 && K > 0 && K % 16 == 0);
   const CodeSpec* cs = code_spec(code);
-  const size_t stride = static_cast<size_t>(K / 16) * cs->W;
+  assert(cs != nullptr);
+  const int W = cs->W;
+  const size_t stride = static_cast<size_t>(K / 16) * W;
   const int64_t bias = static_cast<int64_t>(cs->c256) * x_sum;
-  const auto band = code == CodeType::T4 ? g4x_zen3_t4_band_a8 : g4x_zen3_t5_band_a8;
+  const bool use_nasm = (code == CodeType::T4 || code == CodeType::T5);
+  const auto band = (code == CodeType::T4) ? g4x_zen3_t4_band_a8 : g4x_zen3_t5_band_a8;
   parallel_bands(pool, M, [=](int b) {
     alignas(32) int32_t local[16];
     const int r = 16 * b;
     int32_t* acc = acc_out ? acc_out + r : local;
-    band(streams + b * stride, x_i8, K, acc);
+    if (use_nasm) {
+      band(streams + b * stride, x_i8, K, acc);
+    } else {
+      generic_fitq_band_a8_1x(code, W, streams + b * stride, x_i8, K, acc);
+    }
     if (!y_rot_out) return;
     for (int i = 0; i < 16; ++i) {
       const int64_t centered = 256LL * acc[i] - bias;
@@ -167,17 +329,23 @@ void packed_gemv_a8_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* st
 
 void packed_gemv_f32_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* streams, const uint16_t* s_row,
                                 float unit, int M, int K, const float* x_rot, float* y_rot_out) {
-  assert(code == CodeType::T4 || code == CodeType::T5);
   assert(M % 16 == 0 && K > 0 && K % 16 == 0);
   const CodeSpec* cs = code_spec(code);
-  const size_t stride = static_cast<size_t>(K / 16) * cs->W;
+  assert(cs != nullptr);
+  const int W = cs->W;
+  const size_t stride = static_cast<size_t>(K / 16) * W;
   double sum = 0.0;
   for (int i = 0; i < K; ++i) sum += x_rot[i];
   const float bias = cs->centre * static_cast<float>(sum);
-  const auto band = code == CodeType::T4 ? g4x_zen3_t4_band_f32 : g4x_zen3_t5_band_f32;
+  const bool use_nasm = (code == CodeType::T4 || code == CodeType::T5);
+  const auto band = (code == CodeType::T4) ? g4x_zen3_t4_band_f32 : g4x_zen3_t5_band_f32;
   parallel_bands(pool, M, [=](int b) {
     alignas(32) float dot[16];
-    band(streams + b * stride, x_rot, K, dot);
+    if (use_nasm) {
+      band(streams + b * stride, x_rot, K, dot);
+    } else {
+      generic_fitq_band_f32(code, W, streams + b * stride, x_rot, K, dot);
+    }
     const int r = 16 * b;
     for (int i = 0; i < 16; ++i) {
       const float sr = _cvtsh_ss(s_row[r + i]);
@@ -208,11 +376,13 @@ void packed_gemm_a8_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* st
                                float unit, int M, int K, int cnt,
                                const int8_t* const* x_i8_ptrs, const float* x_scales, const int32_t* x_sums,
                                float* const* y_rot_ptrs) {
-  assert(code == CodeType::T4 || code == CodeType::T5);
   assert(M % 16 == 0 && K > 0 && K % 16 == 0 && cnt > 0);
   const CodeSpec* cs = code_spec(code);
-  const size_t stride = static_cast<size_t>(K / 16) * cs->W;
+  assert(cs != nullptr);
+  const int W = cs->W;
+  const size_t stride = static_cast<size_t>(K / 16) * W;
   const int64_t c256 = static_cast<int64_t>(cs->c256);
+  const bool use_nasm = (code == CodeType::T4 || code == CodeType::T5);
   const auto band1 = (code == CodeType::T4) ? g4x_zen3_t4_band_a8 : g4x_zen3_t5_band_a8;
   const auto band2 = (code == CodeType::T4) ? g4x_zen3_t4_band_a8_2x : g4x_zen3_t5_band_a8_2x;
   const auto band4 = (code == CodeType::T4) ? g4x_zen3_t4_band_a8_4x : g4x_zen3_t5_band_a8_4x;
@@ -233,7 +403,8 @@ void packed_gemm_a8_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* st
     };
     int t = 0;
     while (t + 4 <= cnt) {
-      band4(band_ptr, x_i8_ptrs + t, K, local);
+      if (use_nasm) band4(band_ptr, x_i8_ptrs + t, K, local);
+      else generic_fitq_band_a8_nx(code, W, band_ptr, x_i8_ptrs + t, 4, K, local);
       write_tok(t + 0, local + 0);
       write_tok(t + 1, local + 16);
       write_tok(t + 2, local + 32);
@@ -241,13 +412,15 @@ void packed_gemm_a8_pre_rot_mt(SpinPool& pool, CodeType code, const uint32_t* st
       t += 4;
     }
     if (t + 2 <= cnt) {
-      band2(band_ptr, x_i8_ptrs + t, K, local);
+      if (use_nasm) band2(band_ptr, x_i8_ptrs + t, K, local);
+      else generic_fitq_band_a8_nx(code, W, band_ptr, x_i8_ptrs + t, 2, K, local);
       write_tok(t + 0, local + 0);
       write_tok(t + 1, local + 16);
       t += 2;
     }
     if (t < cnt) {
-      band1(band_ptr, x_i8_ptrs[t], K, local);
+      if (use_nasm) band1(band_ptr, x_i8_ptrs[t], K, local);
+      else generic_fitq_band_a8_1x(code, W, band_ptr, x_i8_ptrs[t], K, local);
       write_tok(t, local);
     }
   });

@@ -1,4 +1,6 @@
 #include "gpu_ptx/turboquant_kv.h"
+#include "g4x/gemma4_ops.h"
+#include "g4x/spec.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -65,7 +67,9 @@ __device__ __forceinline__ float block_sum(float v) {
     if (lane == 0) sm[0] = tot;
   }
   __syncthreads();
-  return sm[0];
+  const float res = sm[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ __forceinline__ float apply_sign_bit(float v, uint32_t word, int bit) {
@@ -532,7 +536,7 @@ __global__ void gqa_attn_tq4_swa_kernel(
 #pragma unroll
       for (int i = 0; i < 8; ++i) outr[lane * 8 + i] = out_v[i] * inv_l;
     } else {
-      float* sb = split_buf + static_cast<size_t>(qh * n_splits + sp) * (kHd + 2);
+      float* sb = split_buf + static_cast<size_t>((row * n_q + qh) * n_splits + sp) * (kHd + 2);
       if (lane == 0) { sb[0] = g_m; sb[1] = g_l; }
 #pragma unroll
       for (int i = 0; i < 8; ++i) sb[2 + lane * 8 + i] = out_v[i];
@@ -676,7 +680,7 @@ __global__ void gqa_attn_tq4_glob_keqv_kernel(
         outr[lane * 16 + j] = vv * inv_l;
       }
     } else {
-      float* sb = split_buf + static_cast<size_t>(qh * n_splits + sp) * (kHd + 2);
+      float* sb = split_buf + static_cast<size_t>((row * n_q + qh) * n_splits + sp) * (kHd + 2);
       if (lane == 0) { sb[0] = g_m; sb[1] = g_l; }
 #pragma unroll
       for (int j = 0; j < 16; ++j) {
@@ -690,25 +694,38 @@ __global__ void gqa_attn_tq4_glob_keqv_kernel(
 }
 
 __global__ void tq_split_merge_kernel(const float* __restrict__ split_buf,
-                                      int hd, int n_splits, float* __restrict__ out) {
+                                      int n_q, int hd, int n_splits, float* __restrict__ out) {
   const int qh = blockIdx.x;
+  const int row = blockIdx.y;
   const int tid = threadIdx.x;
-  float g_m = -FLT_MAX;
-  for (int sp = 0; sp < n_splits; ++sp) {
-    g_m = fmaxf(g_m, split_buf[static_cast<size_t>(qh * n_splits + sp) * (hd + 2)]);
+  const size_t base = static_cast<size_t>(row * n_q + qh) * n_splits;
+  __shared__ float sm_w[g4x::ops::kAttnMaxSplits];
+  __shared__ float sm_inv_l;
+  if (tid == 0) {
+    float g_m = -FLT_MAX;
+    for (int sp = 0; sp < n_splits; ++sp) {
+      g_m = fmaxf(g_m, split_buf[(base + sp) * (hd + 2)]);
+    }
+    float g_l = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+      const float* sb = split_buf + (base + sp) * (hd + 2);
+      const float w = (sb[0] > -FLT_MAX) ? expf(sb[0] - g_m) : 0.0f;
+      sm_w[sp] = w;
+      g_l += sb[1] * w;
+    }
+    sm_inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
   }
-  float g_l = 0.0f;
-  for (int sp = 0; sp < n_splits; ++sp) {
-    const float* sb = split_buf + static_cast<size_t>(qh * n_splits + sp) * (hd + 2);
-    if (sb[0] > -FLT_MAX) g_l += sb[1] * expf(sb[0] - g_m);
-  }
-  const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
-  float* outr = out + static_cast<size_t>(qh) * hd;
+  __syncthreads();
+  const float inv_l = sm_inv_l;
+  float* outr = out + (static_cast<size_t>(row) * n_q + qh) * hd;
   for (int d = tid; d < hd; d += blockDim.x) {
     float v = 0.0f;
     for (int sp = 0; sp < n_splits; ++sp) {
-      const float* sb = split_buf + static_cast<size_t>(qh * n_splits + sp) * (hd + 2);
-      if (sb[0] > -FLT_MAX) v += sb[2 + d] * expf(sb[0] - g_m);
+      const float w = sm_w[sp];
+      if (w != 0.0f) {
+        const float* sb = split_buf + (base + sp) * (hd + 2);
+        v += sb[2 + d] * w;
+      }
     }
     outr[d] = v * inv_l;
   }
@@ -1095,10 +1112,20 @@ void launch_gqa_attn_tq4(
     }
   }
   int n_splits = 1;
-  if (R == 1 && d_split_buf != nullptr && d_kv_end == nullptr && d_tree_mask == nullptr) {
-    const int n_tok = (window > 0) ? std::min(kv_end0 + 1, window) : (kv_end0 + 1);
-    if (n_tok >= 4096) n_splits = 8;
-    else if (n_tok >= 512) n_splits = 4;
+  if (d_split_buf != nullptr && R <= spec::kMaxVerifyRows) {
+    if (d_kv_end != nullptr) {
+      if (k_eq_v) n_splits = (R <= 2) ? 8 : 4;
+    } else {
+      const int n_tok = (window > 0) ? std::min(kv_end0 + R, window) : (kv_end0 + R);
+      if (k_eq_v) {
+        if (n_tok >= 2048)      n_splits = (R <= 2) ? 16 : ((R <= 4) ? 8 : 4);
+        else if (n_tok >= 512)  n_splits = (R <= 2) ? 8  : ((R <= 6) ? 4 : 2);
+        else if (n_tok >= 256 && R == 1) n_splits = 4;
+      } else {
+        if (n_tok >= 512 && R <= 2) n_splits = 4;
+        else if (n_tok >= 512 && R <= 4) n_splits = 2;
+      }
+    }
   }
   const dim3 grid(n_q, R, n_splits);
   if (k_eq_v) {
@@ -1111,7 +1138,7 @@ void launch_gqa_attn_tq4(
         d_kv_end, bidir_start, bidir_end, kv_end_fixed, d_tree_pos, d_tree_mask, tree_R, d_out, d_split_buf);
   }
   if (n_splits > 1) {
-    tq_split_merge_kernel<<<n_q, 128, 0, s>>>(d_split_buf, hd, n_splits, d_out);
+    tq_split_merge_kernel<<<dim3(n_q, R), 128, 0, s>>>(d_split_buf, n_q, hd, n_splits, d_out);
   }
 }
 

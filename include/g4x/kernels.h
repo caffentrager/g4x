@@ -165,8 +165,8 @@ struct GroupedMoEParams {
   float gu_unit[kMaxExp] = {};
   float dn_unit[kMaxExp] = {};
   float weight[kMaxExp] = {};
-  uint8_t gu_code[kMaxExp] = {};  // 0 = T4, 1 = T5, 2 = Q2_LM
-  uint8_t dn_code[kMaxExp] = {};  // 0 = T4, 1 = T5, 2 = Q2_LM
+  uint8_t gu_code[kMaxExp] = {};  // 0=T4, 1=T5, 2=Q2_LM, 3=T6, 4=T3P5, 5=T3
+  uint8_t dn_code[kMaxExp] = {};  // 0=T4, 1=T5, 2=Q2_LM, 3=T6, 4=T3P5, 5=T3
   int n_gpu = 0;
 };
 
@@ -212,8 +212,8 @@ struct alignas(16) BatchedExpWork {
   int32_t cnt;        // 1..8 tokens in this work item
   int32_t tok[8];     // batch row index r in [0..R-1]
   float w[8];         // router weight
-  uint8_t gu_code;    // 0=T4, 1=T5, 2=Q2_LM
-  uint8_t dn_code;    // 0=T4, 1=T5, 2=Q2_LM
+  uint8_t gu_code;    // 0=T4, 1=T5, 2=Q2_LM, 3=T6, 4=T3P5, 5=T3
+  uint8_t dn_code;    // 0=T4, 1=T5, 2=Q2_LM, 3=T6, 4=T3P5, 5=T3
   uint16_t pad;
 };
 
@@ -242,7 +242,9 @@ void launch_batched_moe_a8(const BatchedExpWork* d_work, const int32_t* d_gu_t4_
                            const int32_t* d_gu_q2_idx = nullptr, int n_gu_q2 = 0,
                            const int32_t* d_dn_q2_idx = nullptr, int n_dn_q2 = 0,
                            const int32_t* d_gu_q2_1_idx = nullptr, int n_gu_q2_1 = 0,
-                           const int32_t* d_dn_q2_1_idx = nullptr, int n_dn_q2_1 = 0);
+                           const int32_t* d_dn_q2_1_idx = nullptr, int n_dn_q2_1 = 0,
+                           const int32_t* d_gu_any_idx = nullptr, int n_gu_any = 0,
+                           const int32_t* d_dn_any_idx = nullptr, int n_dn_any = 0);
 
 // Single-expert batched GPU execution (for PCIe-staged cold experts during large R>=16 prefill!):
 // Computes ALL `cnt` tokens (Tensor Core BN=32/64 for cnt>=9, dp4a slices of 8 for cnt<=8) for ONE staged expert
@@ -284,8 +286,8 @@ struct alignas(16) PrefillExpDesc {
   float dn_unit;
   int32_t pair_base;
   int32_t cnt;
-  uint8_t gu_code;   // 0 = T4, 1 = T5, 2 = Q2_LM
-  uint8_t dn_code;   // 0 = T4, 1 = T5, 2 = Q2_LM
+  uint8_t gu_code;   // 0=T4, 1=T5, 2=Q2_LM, 3=T6, 4=T3P5, 5=T3
+  uint8_t dn_code;   // 0=T4, 1=T5, 2=Q2_LM, 3=T6, 4=T3P5, 5=T3
   uint16_t pad;
 };
 
@@ -318,7 +320,12 @@ void launch_prefill_moe_tc_a8(const PrefillExpDesc* d_descs,
                               const PrefillTileRef* d_gu_q2_64 = nullptr, int n_gu_q2_64 = 0,
                               const PrefillTileRef* d_gu_q2_128 = nullptr, int n_gu_q2_128 = 0,
                               const PrefillTileRef* d_dn_q2_32 = nullptr, int n_dn_q2_32 = 0,
-                              const PrefillTileRef* d_dn_q2_64 = nullptr, int n_dn_q2_64 = 0);
+                              const PrefillTileRef* d_dn_q2_64 = nullptr, int n_dn_q2_64 = 0,
+                              const PrefillTileRef* d_gu_any_32 = nullptr, int n_gu_any_32 = 0,
+                              const PrefillTileRef* d_gu_any_64 = nullptr, int n_gu_any_64 = 0,
+                              const PrefillTileRef* d_gu_any_128 = nullptr, int n_gu_any_128 = 0,
+                              const PrefillTileRef* d_dn_any_32 = nullptr, int n_dn_any_32 = 0,
+                              const PrefillTileRef* d_dn_any_64 = nullptr, int n_dn_any_64 = 0);
 
 // Direct single-expert FITQ Tensor Core matmul helper (used for staged cold experts and unit tests).
 // When is_gate_up=true: M=1408, K=2816, gathers rows of d_x_i8 via d_toks[0..cnt-1].

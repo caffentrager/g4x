@@ -142,6 +142,8 @@ bool Tokenizer::load(const char* path, std::string* err) {
   if (auto it = tok_to_id_.find("<eos>"); it != tok_to_id_.end()) eos_id_ = it->second;
   if (auto it = tok_to_id_.find("<unk>"); it != tok_to_id_.end()) unk_id_ = it->second;
   if (auto it = tok_to_id_.find("<turn|>"); it != tok_to_id_.end()) turn_end_id_ = it->second;
+  if (auto it = tok_to_id_.find("<|tool_response>"); it != tok_to_id_.end()) tool_response_id_ = it->second;
+  else tool_response_id_ = -1;
 
   merge_ranks_.clear();
   if (const auto* merges = model->find("merges"); merges && merges->is_array()) {

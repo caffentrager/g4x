@@ -25,9 +25,31 @@ struct alignas(8) ColdQ2Header {
   uint32_t group_size;
   uint64_t fitq_file_size;
   uint64_t total_bytes;
-  uint8_t pad[24];
+  uint64_t src_fingerprint;
+  uint8_t pad[16];
 };
 static_assert(sizeof(ColdQ2Header) == ColdQ2Sidecar::kHeaderBytes);
+
+uint64_t compute_fitq_fingerprint(const FitqFile& ff) {
+  const uint8_t* p = ff.raw_base();
+  const uint64_t sz = ff.file_size();
+  if (!p || sz == 0) return 0;
+  auto upd = [](uint64_t h, const uint8_t* d, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+      h ^= static_cast<uint64_t>(d[i]);
+      h *= 1099511628211ULL;
+    }
+    return h;
+  };
+  uint64_t h = 14695981039346656037ULL;
+  h = upd(h, reinterpret_cast<const uint8_t*>(&sz), sizeof(sz));
+  h = upd(h, p, static_cast<size_t>(std::min<uint64_t>(65536ULL, sz)));
+  if (sz > 131072ULL) {
+    h = upd(h, p + (sz / 2ULL) - 32768ULL, 65536ULL);
+    h = upd(h, p + (sz - 65536ULL), 65536ULL);
+  }
+  return h;
+}
 
 inline uint16_t f32_to_fp16_bits(float v) {
   uint32_t x = 0;
@@ -191,10 +213,11 @@ bool ColdQ2Sidecar::open_or_build(const std::string& model_dir, const FitqFile& 
     }
     ColdQ2Header hdr{};
     std::memcpy(&hdr, m, sizeof(hdr));
+    const uint64_t fp = compute_fitq_fingerprint(ff);
     if (std::memcmp(hdr.magic, "G4XCQ2\0\0", 8) != 0 ||
-        hdr.version != 2 || hdr.n_layers != kLayers || hdr.n_experts != kExperts ||
+        hdr.version != 3 || hdr.n_layers != kLayers || hdr.n_experts != kExperts ||
         hdr.group_size != kGroupSize || hdr.fitq_file_size != ff.file_size() ||
-        hdr.total_bytes != expected_total) {
+        hdr.src_fingerprint != fp || hdr.total_bytes != expected_total) {
       ::munmap(m, static_cast<size_t>(expected_total));
       ::close(fd);
       return false;
@@ -238,12 +261,13 @@ bool ColdQ2Sidecar::open_or_build(const std::string& model_dir, const FitqFile& 
   auto* dst_base = static_cast<uint8_t*>(out_m);
   ColdQ2Header hdr{};
   std::memcpy(hdr.magic, "G4XCQ2\0\0", 8);
-  hdr.version = 2;
+  hdr.version = 3;
   hdr.n_layers = kLayers;
   hdr.n_experts = kExperts;
   hdr.group_size = kGroupSize;
   hdr.fitq_file_size = ff.file_size();
   hdr.total_bytes = expected_total;
+  hdr.src_fingerprint = compute_fitq_fingerprint(ff);
   std::memcpy(dst_base, &hdr, sizeof(hdr));
 
   struct BuildCtx {

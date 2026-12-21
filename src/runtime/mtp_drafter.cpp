@@ -553,7 +553,7 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
   const size_t o_ps = take_scr(2 * sizeof(int32_t));
   const size_t o_ls = take_scr(sizeof(mtp::MtpLoopState));
   const size_t o_ct = take_scr(kMaxTreeB * sizeof(int32_t));
-  const size_t o_rp = take_scr(256 * sizeof(int32_t));
+  const size_t o_rp = take_scr(kMaxTreeB * 256 * sizeof(int32_t));
   const size_t o_mx = take_scr(sizeof(float));
   const size_t o_fh0 = take_scr(kMaxTreeB * kBackbone * sizeof(float));
   const size_t o_fh1 = take_scr(kMaxTreeB * kBackbone * sizeof(float));
@@ -590,7 +590,7 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
   cuda_chk(cudaMallocHost(&h_pos_seen_, 2 * sizeof(int32_t)), "mtp pin h_pos_seen");
   cuda_chk(cudaMallocHost(&h_loop_state_, sizeof(mtp::MtpLoopState)), "mtp pin h_loop_state");
   cuda_chk(cudaMallocHost(&h_cur_tok_, kMaxTreeB * sizeof(int32_t)), "mtp pin h_cur_tok");
-  cuda_chk(cudaMallocHost(&h_rep_ids_, 256 * sizeof(int32_t)), "mtp pin h_rep_ids");
+  cuda_chk(cudaMallocHost(&h_rep_ids_, kMaxTreeB * 256 * sizeof(int32_t)), "mtp pin h_rep_ids");
   cuda_chk(cudaMallocHost(&h_stoch_pkt_, kMaxTreeB * sizeof(mtp::StochCandPacket)), "mtp pin h_stoch_pkt");
 
   vram_bytes_ = slab_bytes + scr_off;
@@ -682,16 +682,17 @@ int MtpDrafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, const f
           mtp::launch_q4_0_gemv(lw.wq.qs, lw.wq.sc, lw.wq.M, lw.wq.K, d_xq_, d_xd_, d_xs_, d_q_raw_, s);
           ops::launch_q_norm_rope_only(d_q_raw_, lw.d_q_norm, lw.n_q, lw.hd, lw.rot_pairs, spec::kRmsNormEps, 0,
                                        d_q_rot_, s, &d_st->pos_seen[0]);
+          float* split_buf = lw.is_global ? target.d_attn_split_buf() : nullptr;
           if (kv.is_tq) {
             tq::launch_gqa_attn_tq4(
                 d_q_rot_, kv.k_tq4, kv.k_sc, kv.k_qjl_sc, kv.v_tq4, kv.v_sc, kv.k_norm,
                 1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-                d_att_, nullptr, s, &d_st->pos_seen[1]);
+                d_att_, split_buf, s, &d_st->pos_seen[1]);
           } else {
             ops::launch_gqa_attn_i8(
                 d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
                 1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-                d_att_, nullptr, s, &d_st->pos_seen[1]);
+                d_att_, split_buf, s, &d_st->pos_seen[1]);
           }
           mtp::launch_quantize_q8_1(d_att_, lw.wo.K, d_xq_, d_xd_, d_xs_, s);
           mtp::launch_q4_0_gemv(lw.wo.qs, lw.wo.sc, lw.wo.M, lw.wo.K, d_xq_, d_xd_, d_xs_, d_tmp_, s);
@@ -827,16 +828,17 @@ int MtpDrafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, const f
       mtp::launch_q4_0_gemv(lw.wq.qs, lw.wq.sc, lw.wq.M, lw.wq.K, d_xq_, d_xd_, d_xs_, d_q_raw_, s);
       ops::launch_q_norm_rope_only(d_q_raw_, lw.d_q_norm, lw.n_q, lw.hd, lw.rot_pairs, spec::kRmsNormEps, 0,
                                    d_q_rot_, s, d_pos_seen_);
+      float* split_buf = lw.is_global ? target.d_attn_split_buf() : nullptr;
       if (kv.is_tq) {
         tq::launch_gqa_attn_tq4(
             d_q_rot_, kv.k_tq4, kv.k_sc, kv.k_qjl_sc, kv.v_tq4, kv.v_sc, kv.k_norm,
             1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-            d_att_, nullptr, s, d_pos_seen_ + 1);
+            d_att_, split_buf, s, d_pos_seen_ + 1);
       } else {
         ops::launch_gqa_attn_i8(
             d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
             1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-            d_att_, nullptr, s, d_pos_seen_ + 1);
+            d_att_, split_buf, s, d_pos_seen_ + 1);
       }
       mtp::launch_quantize_q8_1(d_att_, lw.wo.K, d_xq_, d_xd_, d_xs_, s);
       mtp::launch_q4_0_gemv(lw.wo.qs, lw.wo.sc, lw.wo.M, lw.wo.K, d_xq_, d_xd_, d_xs_, d_tmp_, s);
@@ -958,16 +960,17 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
       mtp::launch_q4_0_gemv(lw.wq.qs, lw.wq.sc, lw.wq.M, lw.wq.K, d_xq_, d_xd_, d_xs_, d_q_raw_, s);
       ops::launch_q_norm_rope_only(d_q_raw_, lw.d_q_norm, lw.n_q, lw.hd, lw.rot_pairs, spec::kRmsNormEps, 0,
                                    d_q_rot_, s, d_pos_seen_);
+      float* split_buf = lw.is_global ? target.d_attn_split_buf() : nullptr;
       if (kv.is_tq) {
         tq::launch_gqa_attn_tq4(
             d_q_rot_, kv.k_tq4, kv.k_sc, kv.k_qjl_sc, kv.v_tq4, kv.v_sc, kv.k_norm,
             1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-            d_att_, nullptr, s, d_pos_seen_ + 1);
+            d_att_, split_buf, s, d_pos_seen_ + 1);
       } else {
         ops::launch_gqa_attn_i8(
             d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
             1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-            d_att_, nullptr, s, d_pos_seen_ + 1);
+            d_att_, split_buf, s, d_pos_seen_ + 1);
       }
       mtp::launch_quantize_q8_1(d_att_, lw.wo.K, d_xq_, d_xd_, d_xs_, s);
       mtp::launch_q4_0_gemv(lw.wo.qs, lw.wo.sc, lw.wo.M, lw.wo.K, d_xq_, d_xd_, d_xs_, d_tmp_, s);
@@ -1026,9 +1029,9 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
 
     cuda_chk(cudaGraphLaunch(graph_stoch_exec_, s), "mtp stoch graph launch");
 
-    // Apply deduplicated repeat penalty on GPU so compaction sees exact penalized logits!
-    bool rep_gpu_ok = true;
-    if (sp.repeat_penalty > 1.0f && sp.repeat_last_n > 0 && !hist_tail.empty()) {
+    // Apply deduplicated repeat/presence penalty on GPU so compaction sees exact penalized logits!
+    bool rep_gpu_ok = (sp.temperature > 0.0f && sp.frequency_penalty == 0.0f);
+    if (rep_gpu_ok && sp.has_penalties() && !hist_tail.empty()) {
       const size_t start = (hist_tail.size() > static_cast<size_t>(sp.repeat_last_n))
                                ? (hist_tail.size() - static_cast<size_t>(sp.repeat_last_n))
                                : 0;
@@ -1049,7 +1052,8 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
           cuda_chk(cudaMemcpyAsync(d_rep_ids_, h_rep_ids_, uniq_rep.size() * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, s), "mtp stoch H2D rep");
           mtp::launch_apply_repeat_penalty(d_logits_scratch, v_eff_, d_rep_ids_,
-                                           static_cast<int>(uniq_rep.size()), sp.repeat_penalty, s);
+                                           static_cast<int>(uniq_rep.size()), sp.repeat_penalty, s,
+                                           sp.presence_penalty);
         }
       } else {
         rep_gpu_ok = false;
@@ -1059,7 +1063,7 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
     SparseDist q_dist;
     if (rep_gpu_ok) {
       mtp::launch_logits_compact_cutoff(d_logits_scratch, v_eff_, sp.temperature,
-                                        d_blk_val_, d_max_out_, d_pkt, s);
+                                        d_blk_val_, d_max_out_, d_pkt, s, sp.min_p);
       cuda_chk(cudaMemcpyAsync(h_pkt, d_pkt, sizeof(mtp::StochCandPacket), cudaMemcpyDeviceToHost, s),
                "mtp stoch D2H pkt");
       cuda_chk(cudaStreamSynchronize(s), "mtp stoch sync pkt");
@@ -1084,9 +1088,12 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
                                cudaMemcpyDeviceToHost, s), "mtp stoch full D2H");
       cuda_chk(cudaStreamSynchronize(s), "mtp stoch full sync");
       if (use_short) {
+        const size_t keep_n = static_cast<size_t>(std::max(0, sp.repeat_last_n));
+        const size_t start = (hist_tail.size() > keep_n) ? (hist_tail.size() - keep_n) : 0;
         std::vector<int32_t> short_hist;
-        short_hist.reserve(hist_tail.size());
-        for (int32_t tid : hist_tail) {
+        short_hist.reserve(hist_tail.size() - start);
+        for (size_t i = start; i < hist_tail.size(); ++i) {
+          const int32_t tid = hist_tail[i];
           if (tid >= 0 && tid < kVocab && vocab_to_short_[static_cast<size_t>(tid)] >= 0) {
             short_hist.push_back(vocab_to_short_[static_cast<size_t>(tid)]);
           }
@@ -1166,16 +1173,17 @@ bool MtpDrafter::draft_tree(const Gemma4Engine& target, int32_t anchor, const fl
         mtp::launch_q4_0_mm_batch(lw.wq.qs, lw.wq.sc, lw.wq.M, lw.wq.K, B, d_xq_, d_xd_, d_xs_, d_q_raw_, s);
         ops::launch_q_norm_rope_only(d_q_raw_, lw.d_q_norm, lw.n_q, lw.hd, lw.rot_pairs, spec::kRmsNormEps, 0,
                                      d_q_rot_, s, d_pos_seen_, B);
+        float* split_buf = lw.is_global ? target.d_attn_split_buf() : nullptr;
         if (kv.is_tq) {
           tq::launch_gqa_attn_tq4(
               d_q_rot_, kv.k_tq4, kv.k_sc, kv.k_qjl_sc, kv.v_tq4, kv.v_sc, kv.k_norm,
               B, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-              d_att_, nullptr, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
+              d_att_, split_buf, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
         } else {
           ops::launch_gqa_attn_i8(
               d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
               B, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-              d_att_, nullptr, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
+              d_att_, split_buf, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
         }
         mtp::launch_quantize_q8_1_batch(d_att_, B, lw.wo.K, lw.wo.K, d_xq_, d_xd_, d_xs_, s);
         mtp::launch_q4_0_mm_batch(lw.wo.qs, lw.wo.sc, lw.wo.M, lw.wo.K, B, d_xq_, d_xd_, d_xs_, d_tmp_, s);
@@ -1258,16 +1266,17 @@ bool MtpDrafter::draft_tree(const Gemma4Engine& target, int32_t anchor, const fl
         mtp::launch_q4_0_mm_batch(lw.wq.qs, lw.wq.sc, lw.wq.M, lw.wq.K, B, d_xq_, d_xd_, d_xs_, d_q_raw_, s);
         ops::launch_q_norm_rope_only(d_q_raw_, lw.d_q_norm, lw.n_q, lw.hd, lw.rot_pairs, spec::kRmsNormEps, 0,
                                      d_q_rot_, s, d_pos_seen_, B);
+        float* split_buf = lw.is_global ? target.d_attn_split_buf() : nullptr;
         if (kv.is_tq) {
           tq::launch_gqa_attn_tq4(
               d_q_rot_, kv.k_tq4, kv.k_sc, kv.k_qjl_sc, kv.v_tq4, kv.v_sc, kv.k_norm,
               B, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-              d_att_, nullptr, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
+              d_att_, split_buf, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
         } else {
           ops::launch_gqa_attn_i8(
               d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
               B, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-              d_att_, nullptr, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
+              d_att_, split_buf, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
         }
         mtp::launch_quantize_q8_1_batch(d_att_, B, lw.wo.K, lw.wo.K, d_xq_, d_xd_, d_xs_, s);
         mtp::launch_q4_0_mm_batch(lw.wo.qs, lw.wo.sc, lw.wo.M, lw.wo.K, B, d_xq_, d_xd_, d_xs_, d_tmp_, s);
@@ -1437,16 +1446,17 @@ bool MtpDrafter::draft_tree_stochastic(const Gemma4Engine& target, int32_t ancho
       mtp::launch_q4_0_mm_batch(lw.wq.qs, lw.wq.sc, lw.wq.M, lw.wq.K, B, d_xq_, d_xd_, d_xs_, d_q_raw_, s);
       ops::launch_q_norm_rope_only(d_q_raw_, lw.d_q_norm, lw.n_q, lw.hd, lw.rot_pairs, spec::kRmsNormEps, 0,
                                    d_q_rot_, s, d_pos_seen_, B);
+      float* split_buf = lw.is_global ? target.d_attn_split_buf() : nullptr;
       if (kv.is_tq) {
         tq::launch_gqa_attn_tq4(
             d_q_rot_, kv.k_tq4, kv.k_sc, kv.k_qjl_sc, kv.v_tq4, kv.v_sc, kv.k_norm,
             B, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-            d_att_, nullptr, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
+            d_att_, split_buf, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
       } else {
         ops::launch_gqa_attn_i8(
             d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
             B, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
-            d_att_, nullptr, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
+            d_att_, split_buf, s, d_pos_seen_ + 1, 0, 0, /*kv_end_fixed=*/true);
       }
       mtp::launch_quantize_q8_1_batch(d_att_, B, lw.wo.K, lw.wo.K, d_xq_, d_xd_, d_xs_, s);
       mtp::launch_q4_0_mm_batch(lw.wo.qs, lw.wo.sc, lw.wo.M, lw.wo.K, B, d_xq_, d_xd_, d_xs_, d_tmp_, s);
@@ -1471,13 +1481,14 @@ bool MtpDrafter::draft_tree_stochastic(const Gemma4Engine& target, int32_t ancho
     bool rep_gpu_ok[kMaxTreeB] = {};
     for (int b = 0; b < B; ++b) {
       float* d_row = d_logits_scratch + static_cast<size_t>(b) * v_eff_;
-      rep_gpu_ok[b] = true;
-      if (sp.repeat_penalty > 1.0f && sp.repeat_last_n > 0) {
+      rep_gpu_ok[b] = (sp.temperature > 0.0f && sp.frequency_penalty == 0.0f);
+      if (rep_gpu_ok[b] && sp.has_penalties()) {
         path_toks.clear();
         int anc = frontier[static_cast<size_t>(b)].node_idx;
         while (anc > 0) { path_toks.push_back(out_tree.tokens[anc]); anc = out_tree.parent[anc]; }
         std::reverse(path_toks.begin(), path_toks.end());
         const size_t keep_n = static_cast<size_t>(sp.repeat_last_n);
+        const size_t p_start = (path_toks.size() > keep_n) ? (path_toks.size() - keep_n) : 0;
         const size_t need_hist = (path_toks.size() < keep_n) ? (keep_n - path_toks.size()) : 0;
         const size_t h_start = (history.size() > need_hist) ? (history.size() - need_hist) : 0;
         uniq_rep.clear();
@@ -1488,32 +1499,38 @@ bool MtpDrafter::draft_tree_stochastic(const Gemma4Engine& target, int32_t ancho
           }
         };
         for (size_t i = h_start; i < history.size(); ++i) add_id(history[i]);
-        for (int32_t tid : path_toks) add_id(tid);
+        for (size_t i = p_start; i < path_toks.size(); ++i) add_id(path_toks[i]);
         std::sort(uniq_rep.begin(), uniq_rep.end());
         uniq_rep.erase(std::unique(uniq_rep.begin(), uniq_rep.end()), uniq_rep.end());
         if (uniq_rep.size() <= 256) {
           if (!uniq_rep.empty()) {
-            std::memcpy(h_rep_ids_, uniq_rep.data(), uniq_rep.size() * sizeof(int32_t));
-            cuda_chk(cudaMemcpyAsync(d_rep_ids_, h_rep_ids_, uniq_rep.size() * sizeof(int32_t),
+            int32_t* h_slot = h_rep_ids_ + static_cast<size_t>(b) * 256;
+            int32_t* d_slot = d_rep_ids_ + static_cast<size_t>(b) * 256;
+            std::memcpy(h_slot, uniq_rep.data(), uniq_rep.size() * sizeof(int32_t));
+            cuda_chk(cudaMemcpyAsync(d_slot, h_slot, uniq_rep.size() * sizeof(int32_t),
                                      cudaMemcpyHostToDevice, s), "mtp stree H2D rep");
-            mtp::launch_apply_repeat_penalty(d_row, v_eff_, d_rep_ids_,
-                                             static_cast<int>(uniq_rep.size()), sp.repeat_penalty, s);
+            mtp::launch_apply_repeat_penalty(d_row, v_eff_, d_slot,
+                                             static_cast<int>(uniq_rep.size()), sp.repeat_penalty, s,
+                                             sp.presence_penalty);
           }
         } else {
           rep_gpu_ok[b] = false;
         }
       }
       if (rep_gpu_ok[b]) {
-        mtp::launch_logits_compact_cutoff(d_row, v_eff_, sp.temperature, d_blk_val_, d_max_out_, d_pkts + b, s);
+        mtp::launch_logits_compact_cutoff(d_row, v_eff_, sp.temperature, d_blk_val_, d_max_out_, d_pkts + b, s, sp.min_p);
       }
     }
     cuda_chk(cudaMemcpyAsync(h_pkts, d_pkts, static_cast<size_t>(B) * sizeof(mtp::StochCandPacket),
                              cudaMemcpyDeviceToHost, s), "mtp stree D2H pkts");
     cuda_chk(cudaStreamSynchronize(s), "mtp stree sync pkts");
 
-    struct SCand { int parent_node; int parent_slot; int32_t tok; float joint; SparseDist q_cond; };
-    std::vector<SCand> cands;
-    for (int b = 0; b < B; ++b) {
+    // Lossless SpecInfer tree expansion: commit siblings immediately in exact sequential
+    // without-replacement draw order (NEVER reorder or drop earlier siblings after sampling!).
+    const int depth_budget = std::min(max_nodes - out_tree.n_nodes, 3);
+    int depth_added = 0;
+    std::vector<FrontNode> next_frontier;
+    for (int b = 0; b < B && depth_added < depth_budget; ++b) {
       const auto& fn = frontier[static_cast<size_t>(b)];
       SparseDist q_rem;
       if (rep_gpu_ok[b] && h_pkts[b].count <= mtp::kStochMaxCand) {
@@ -1528,21 +1545,56 @@ bool MtpDrafter::draft_tree_stochastic(const Gemma4Engine& target, int32_t ancho
                                  static_cast<size_t>(v_eff_) * sizeof(float), cudaMemcpyDeviceToHost, s),
                  "mtp stree fallback D2H");
         cuda_chk(cudaStreamSynchronize(s), "mtp stree fallback sync");
-        build_sparse_dist(h_logits_buf, v_eff_, sp, nullptr, 0, q_rem);
+        if (rep_gpu_ok[b]) {
+          build_sparse_dist(h_logits_buf, v_eff_, sp, nullptr, 0, q_rem);
+        } else {
+          std::vector<int32_t> fb_hist;
+          path_toks.clear();
+          int anc = fn.node_idx;
+          while (anc > 0) { path_toks.push_back(out_tree.tokens[anc]); anc = out_tree.parent[anc]; }
+          std::reverse(path_toks.begin(), path_toks.end());
+          const size_t keep_n = static_cast<size_t>(std::max(0, sp.repeat_last_n));
+          const size_t p_start = (path_toks.size() > keep_n) ? (path_toks.size() - keep_n) : 0;
+          const size_t need_hist = (path_toks.size() < keep_n) ? (keep_n - path_toks.size()) : 0;
+          const size_t h_start = (history.size() > need_hist) ? (history.size() - need_hist) : 0;
+          auto push_m = [&](int32_t tid) {
+            if (tid >= 0 && tid < kVocab) {
+              const int32_t m = use_short ? vocab_to_short_[static_cast<size_t>(tid)] : tid;
+              if (m >= 0) fb_hist.push_back(m);
+            }
+          };
+          for (size_t i = h_start; i < history.size(); ++i) push_m(history[i]);
+          for (size_t i = p_start; i < path_toks.size(); ++i) push_m(path_toks[i]);
+          build_sparse_dist(h_logits_buf, v_eff_, sp, fb_hist.data(), fb_hist.size(), q_rem);
+        }
         if (use_short) {
           for (auto& it : q_rem.items) it.id = h_short_to_vocab_[static_cast<size_t>(it.id)];
         }
       }
       if (q_rem.items.empty()) continue;
-      // Sample up to max_sib distinct siblings WITHOUT replacement (exact SpecInfer conditional q_c!)
-      const int max_sib = (d == 0) ? 3 : 2;
+      // Deterministic sibling quota based solely on prior-depth frontier order & remaining budget.
+      const int parent_cap = (d == 0) ? 3 : ((B == 1 || b == 0) ? 2 : 1);
+      const int max_sib = std::min(parent_cap, depth_budget - depth_added);
       float cum_mass = 0.0f;
       for (int j = 0; j < max_sib && !q_rem.items.empty(); ++j) {
         const int32_t tok_s = sample_from_dist(q_rem, rng_state);
         const float q_prob = q_rem.prob_of(tok_s);
-        cands.push_back({fn.node_idx, b, tok_s, fn.joint_prob * q_prob, q_rem});
+        const float joint = fn.joint_prob * q_prob;
+
+        const int idx = out_tree.n_nodes++;
+        out_tree.tokens[idx] = tok_s;
+        out_tree.parent[idx] = static_cast<int8_t>(fn.node_idx);
+        out_tree.depth[idx] = static_cast<int8_t>(d + 1);
+        out_tree.mask[idx] = static_cast<uint16_t>(out_tree.mask[fn.node_idx] | (1u << idx));
+        out_tree.joint_prob[idx] = joint;
+        out_q_dists.push_back(q_rem);
+        ++depth_added;
+        if (tok_s != eos_id && tok_s != turn_end_id) {
+          next_frontier.push_back({idx, tok_s, joint, b});
+        }
+
         cum_mass += q_prob * (1.0f - cum_mass);
-        if (j >= 0 && cum_mass >= 0.85f) break;
+        if (cum_mass >= 0.85f) break;
         double sum = 0.0;
         SparseDist q_next;
         q_next.items.reserve(q_rem.items.size());
@@ -1558,25 +1610,10 @@ bool MtpDrafter::draft_tree_stochastic(const Gemma4Engine& target, int32_t ancho
       }
     }
 
-    std::sort(cands.begin(), cands.end(), [](const SCand& a, const SCand& b) {
-      return a.joint > b.joint;
+    // Order next-depth parent expansion by descending joint probability (does NOT mutate committed tree!).
+    std::sort(next_frontier.begin(), next_frontier.end(), [](const FrontNode& a, const FrontNode& b) {
+      return a.joint_prob > b.joint_prob;
     });
-    const int rem = max_nodes - out_tree.n_nodes;
-    const int keep = std::min({rem, 3, static_cast<int>(cands.size())});
-    std::vector<FrontNode> next_frontier;
-    for (int i = 0; i < keep; ++i) {
-      auto& c = cands[static_cast<size_t>(i)];
-      const int idx = out_tree.n_nodes++;
-      out_tree.tokens[idx] = c.tok;
-      out_tree.parent[idx] = static_cast<int8_t>(c.parent_node);
-      out_tree.depth[idx] = static_cast<int8_t>(d + 1);
-      out_tree.mask[idx] = static_cast<uint16_t>(out_tree.mask[c.parent_node] | (1u << idx));
-      out_tree.joint_prob[idx] = c.joint;
-      out_q_dists.push_back(std::move(c.q_cond));
-      if (c.tok != eos_id && c.tok != turn_end_id) {
-        next_frontier.push_back({idx, c.tok, c.joint, c.parent_slot});
-      }
-    }
     frontier = std::move(next_frontier);
   }
 

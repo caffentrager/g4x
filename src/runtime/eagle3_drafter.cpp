@@ -197,6 +197,7 @@ void Eagle3Drafter::unload() {
 void Eagle3Drafter::reset_kv() {
   has_pending_h_ = false;
   prefill_carry_valid_ = false;
+  kv_max_written_ = 0;
   stoch_acc_ema_ = 0.45f;
 }
 
@@ -456,7 +457,7 @@ bool Eagle3Drafter::load(const std::string& model_dir, int max_ctx, bool rebuild
   const size_t o_bl    = carve(eagle3::kE3LmMaxBlocks * sizeof(float));
   const size_t o_otok  = carve(sizeof(int32_t));
   const size_t o_oprb  = carve(sizeof(float));
-  const size_t o_tin   = carve(kMaxChunk * sizeof(int32_t));
+  const size_t o_tin   = carve((kMaxChunk + 1) * sizeof(int32_t));
   const size_t o_log   = carve(static_cast<size_t>(draft_vocab_) * sizeof(float));
   const size_t o_sbm   = carve(256 * sizeof(float));
   const size_t o_smx   = carve(sizeof(float));
@@ -498,11 +499,12 @@ bool Eagle3Drafter::load(const std::string& model_dir, int max_ctx, bool rebuild
 
   cuda_chk(cudaHostAlloc(&h_tok_out_, sizeof(int32_t), cudaHostAllocDefault), "h_tok_out");
   cuda_chk(cudaHostAlloc(&h_prob_out_, sizeof(float), cudaHostAllocDefault), "h_prob_out");
-  cuda_chk(cudaHostAlloc(&h_toks_in_, kMaxChunk * sizeof(int32_t), cudaHostAllocDefault), "h_toks_in");
+  cuda_chk(cudaHostAlloc(&h_toks_in_, (kMaxChunk + 1) * sizeof(int32_t), cudaHostAllocDefault), "h_toks_in");
   cuda_chk(cudaHostAlloc(&h_rep_ids_, 4096 * sizeof(int32_t), cudaHostAllocDefault), "h_rep_ids");
   cuda_chk(cudaHostAlloc(&h_stoch_pkt_, sizeof(mtp::StochCandPacket), cudaHostAllocDefault), "h_stoch_pkt");
 
   h_prefill_carry_.assign(kDim, 0.0f);
+  h_emb_fallback_.assign(static_cast<size_t>(kMaxChunk) * kDim, 0.0f);
   vram_bytes_ = slab_bytes + 2 * (kv_bytes_i8 + kv_bytes_sc) + off;
   load_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   loaded_ = true;
@@ -521,19 +523,33 @@ void Eagle3Drafter::run_project_tap_batch(const float* d_tap_in, int R, float* d
 }
 
 void Eagle3Drafter::run_inject_pairs(const Gemma4Engine& target, const int32_t* h_toks,
-                                     const float* d_h_rows, int R, int kv_pos0, cudaStream_t s) {
+                                     const float* d_h_rows, int R, int kv_pos0, cudaStream_t s,
+                                     int tok_slot_off) {
   if (R <= 0) return;
-  for (int i = 0; i < R; ++i) h_toks_in_[i] = h_toks[i];
-  cuda_chk(cudaMemcpyAsync(d_tok_in_, h_toks_in_, static_cast<size_t>(R) * sizeof(int32_t),
-                           cudaMemcpyHostToDevice, s), "e3 inj toks");
-  mtp::launch_embed_lookup_i8_scaled_batch(target.emb_u8_dev(), target.emb_scale_dev(),
-                                           d_tok_in_, R, kDim, 1.0f, d_emb_, kDim, s);
+  if (target.emb_u8_dev() && target.emb_scale_dev()) {
+    for (int i = 0; i < R; ++i) h_toks_in_[tok_slot_off + i] = h_toks[i];
+    cuda_chk(cudaMemcpyAsync(d_tok_in_ + tok_slot_off, h_toks_in_ + tok_slot_off,
+                             static_cast<size_t>(R) * sizeof(int32_t),
+                             cudaMemcpyHostToDevice, s), "e3 inj toks");
+    mtp::launch_embed_lookup_i8_scaled_batch(target.emb_u8_dev(), target.emb_scale_dev(),
+                                             d_tok_in_ + tok_slot_off, R, kDim, 1.0f, d_emb_, kDim, s);
+  } else {
+    for (int i = 0; i < R; ++i) {
+      int8row_lookup_f32_ref(target.emb_u8(), target.emb_scale(), h_toks[i], kDim,
+                             h_emb_fallback_.data() + static_cast<size_t>(i) * kDim);
+    }
+    cuda_chk(cudaMemcpyAsync(d_emb_, h_emb_fallback_.data(),
+                             static_cast<size_t>(R) * kDim * sizeof(float),
+                             cudaMemcpyHostToDevice, s), "e3 inj emb fallback");
+    cuda_chk(cudaStreamSynchronize(s), "e3 inj emb fallback sync");
+  }
   eagle3::launch_norm_concat_q8_1_batch(d_emb_, d_h_rows, d_in_norm_, d_h_norm_,
                                         R, kDim, rms_eps_, d_xq_, d_xd_, d_xs_, s);
   eagle3::launch_q4_0_mm_batch(k_proj_.qs, k_proj_.sc, kKvDim, 2 * kDim, R, d_xq_, d_xd_, d_xs_, d_k_, s);
   eagle3::launch_q4_0_mm_batch(v_proj_.qs, v_proj_.sc, kKvDim, 2 * kDim, R, d_xq_, d_xd_, d_xs_, d_v_, s);
   eagle3::launch_rope_kv_write_i8_batch(d_k_, d_v_, R, kNumKv, kHd, kv_pos0, kv_cap_, rope_theta_,
                                         d_k_i8_, d_k_sc_, d_v_i8_, d_v_sc_, s);
+  kv_max_written_ = std::max(kv_max_written_, kv_pos0 + R);
 }
 
 void Eagle3Drafter::inject_prefill_from_host(const Gemma4Engine& target, const int32_t* tokens,
@@ -543,6 +559,7 @@ void Eagle3Drafter::inject_prefill_from_host(const Gemma4Engine& target, const i
   if (pos0 == 0) {
     prefill_carry_valid_ = false;
     has_pending_h_ = false;
+    kv_max_written_ = 0;
   }
 
   // Project all R tap rows -> d_h_tmp_ in chunks of kMaxChunk.
@@ -558,10 +575,10 @@ void Eagle3Drafter::inject_prefill_from_host(const Gemma4Engine& target, const i
     if (prefill_carry_valid_) {
       cuda_chk(cudaMemcpyAsync(d_pending_h_, h_prefill_carry_.data(),
                                kDim * sizeof(float), cudaMemcpyHostToDevice, s), "e3 carry H2D");
-      run_inject_pairs(target, tokens + i0, d_pending_h_, 1, pos0 + i0 - 1, s);
+      run_inject_pairs(target, tokens + i0, d_pending_h_, 1, pos0 + i0 - 1, s, /*tok_slot_off=*/0);
     }
     if (rc >= 2) {
-      run_inject_pairs(target, tokens + i0 + 1, d_h_tmp_, rc - 1, pos0 + i0, s);
+      run_inject_pairs(target, tokens + i0 + 1, d_h_tmp_, rc - 1, pos0 + i0, s, /*tok_slot_off=*/1);
     }
     cuda_chk(cudaMemcpyAsync(h_prefill_carry_.data(),
                              d_h_tmp_ + static_cast<size_t>(rc - 1) * kDim,
@@ -585,18 +602,25 @@ void Eagle3Drafter::inject_verified_from_device(const Gemma4Engine& target,
   run_project_tap_batch(d_tap_rows, n_rows, d_h_tmp_, s);
   if (acc > 0 && h_accepted_drafts != nullptr) {
     // Draft i was verified at target position pos0+1+i; its pair is (draft[i], h_verify[i]) at slot pos0+i.
-    run_inject_pairs(target, h_accepted_drafts, d_h_tmp_, acc, pos0, s);
+    // Offset by 1 so any preceding async H2D from slot 0 is never clobbered.
+    run_inject_pairs(target, h_accepted_drafts, d_h_tmp_, acc, pos0, s, /*tok_slot_off=*/1);
   }
   cuda_chk(cudaMemcpyAsync(d_pending_h_, d_h_tmp_ + static_cast<size_t>(acc) * kDim,
                            kDim * sizeof(float), cudaMemcpyDeviceToDevice, s), "e3 save pending_h");
   has_pending_h_ = true;
 }
 
-void Eagle3Drafter::run_single_step_core(const Gemma4Engine& target, const int32_t* d_tok_id,
+void Eagle3Drafter::run_single_step_core(const Gemma4Engine& target, const int32_t* d_tok_id, int32_t h_tok_id,
                                          const float* d_h_in, int kv_pos, bool need_lm_head,
                                          cudaStream_t s) {
-  mtp::launch_embed_lookup_i8_scaled(target.emb_u8_dev(), target.emb_scale_dev(),
-                                     d_tok_id, kDim, 1.0f, d_emb_, s);
+  if (target.emb_u8_dev() && target.emb_scale_dev()) {
+    mtp::launch_embed_lookup_i8_scaled(target.emb_u8_dev(), target.emb_scale_dev(),
+                                       d_tok_id, kDim, 1.0f, d_emb_, s);
+  } else {
+    int8row_lookup_f32_ref(target.emb_u8(), target.emb_scale(), h_tok_id, kDim, h_emb_fallback_.data());
+    cuda_chk(cudaMemcpyAsync(d_emb_, h_emb_fallback_.data(), kDim * sizeof(float),
+                             cudaMemcpyHostToDevice, s), "e3 step emb fallback");
+  }
   eagle3::launch_norm_concat_q8_1(d_emb_, d_h_in, d_in_norm_, d_h_norm_,
                                   kDim, rms_eps_, d_res_, d_xq_, d_xd_, d_xs_, s);
   eagle3::launch_q4_0_gemv(q_proj_.qs, q_proj_.sc, kQDim, 2 * kDim, d_xq_, d_xd_, d_xs_, d_q_, s);
@@ -604,9 +628,11 @@ void Eagle3Drafter::run_single_step_core(const Gemma4Engine& target, const int32
   eagle3::launch_q4_0_gemv(v_proj_.qs, v_proj_.sc, kKvDim, 2 * kDim, d_xq_, d_xd_, d_xs_, d_v_, s);
   eagle3::launch_rope_kv_write_i8(d_q_, d_k_, d_v_, kNumQ, kNumKv, kHd, kv_pos, kv_cap_, rope_theta_,
                                   d_k_i8_, d_k_sc_, d_v_i8_, d_v_sc_, s);
+  kv_max_written_ = std::max(kv_max_written_, kv_pos + 1);
+  const int min_kv_pos = std::max(0, kv_max_written_ - kv_cap_);
   const float scale = 1.0f / std::sqrt(static_cast<float>(kHd));
   eagle3::launch_causal_gqa_i8(d_q_, d_k_i8_, d_k_sc_, d_v_i8_, d_v_sc_,
-                               kv_pos, kv_cap_, kNumQ, kNumKv, kHd, scale, d_attn_, s);
+                               kv_pos, kv_cap_, kNumQ, kNumKv, kHd, scale, d_attn_, s, min_kv_pos);
   eagle3::launch_quantize_q8_1_batch(d_attn_, 1, kQDim, d_xq_, d_xd_, d_xs_, s);
   eagle3::launch_q4_0_gemv(o_proj_.qs, o_proj_.sc, kDim, kQDim, d_xq_, d_xd_, d_xs_, d_o_, s);
   eagle3::launch_res_norm_q8_1(d_res_, d_o_, d_post_attn_norm_, kDim, rms_eps_,
@@ -641,7 +667,7 @@ int Eagle3Drafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, int 
     cuda_chk(cudaMemcpyAsync(d_tok_in_, h_toks_in_, sizeof(int32_t), cudaMemcpyHostToDevice, s), "e3 tok H2D");
     const float* h_in = (k == 0) ? d_pending_h_ : d_h_cur_;
     const int kv_pos = (pos0 - 1) + k;
-    run_single_step_core(target, d_tok_in_, h_in, kv_pos, true, s);
+    run_single_step_core(target, d_tok_in_, cur_tok, h_in, kv_pos, true, s);
     cuda_chk(cudaMemcpyAsync(h_tok_out_, d_out_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost, s), "e3 tok D2H");
     cuda_chk(cudaMemcpyAsync(h_prob_out_, d_out_prob_, sizeof(float), cudaMemcpyDeviceToHost, s), "e3 prob D2H");
     cuda_chk(cudaStreamSynchronize(s), "e3 step sync");
@@ -680,127 +706,114 @@ int Eagle3Drafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t a
                                                  : std::min(max_k, 5);
   const float step1_thr = (stoch_acc_ema_ < 0.30f) ? 0.44f : 0.36f;
 
-  // Map recent unique history tokens into draft vocab indices for repeat penalty
-  std::vector<int32_t> rep_draft;
-  if (sp.repeat_penalty > 1.0f) {
-    const int win = std::min(static_cast<int>(history.size()), 64);
-    rep_draft.reserve(static_cast<size_t>(win));
-    for (int i = static_cast<int>(history.size()) - win; i < static_cast<int>(history.size()); ++i) {
-      const int32_t t = history[static_cast<size_t>(i)];
-      if (t >= 0 && t < kVocab) {
-        const int32_t di = vocab_to_draft_[static_cast<size_t>(t)];
-        if (di >= 0) rep_draft.push_back(di);
-      }
-    }
-    std::sort(rep_draft.begin(), rep_draft.end());
-    rep_draft.erase(std::unique(rep_draft.begin(), rep_draft.end()), rep_draft.end());
+  // Maintain recent draft-vocab history tail for repeat / presence / frequency penalties
+  std::vector<int32_t> hist_tail;
+  if (sp.repeat_last_n > 0 && !history.empty()) {
+    const size_t keep_n = static_cast<size_t>(sp.repeat_last_n);
+    const size_t start = (history.size() > keep_n) ? (history.size() - keep_n) : 0;
+    hist_tail.assign(history.begin() + static_cast<ptrdiff_t>(start), history.end());
   }
+  hist_tail.reserve(hist_tail.size() + static_cast<size_t>(eff_max_k));
 
+  std::vector<int32_t> rep_draft;
   int32_t cur_tok = anchor;
-  const float inv_t = (sp.temperature > 0.0f) ? (1.0f / sp.temperature) : 1.0f;
   for (int k = 0; k < eff_max_k; ++k) {
     h_toks_in_[0] = cur_tok;
-    cuda_chk(cudaMemcpyAsync(d_tok_in_, h_toks_in_, sizeof(int32_t), cudaMemcpyHostToDevice, s), "e3 st tok H2D");
+    cuda_chk(cudaMemcpyAsync(d_tok_in_, h_toks_in_, sizeof(int32_t), cudaMemcpyHostToDevice, s), "e3 tok H2D");
     const float* h_in = (k == 0) ? d_pending_h_ : d_h_cur_;
     const int kv_pos = (pos0 - 1) + k;
-    run_single_step_core(target, d_tok_in_, h_in, kv_pos, false, s);
+    run_single_step_core(target, d_tok_in_, cur_tok, h_in, kv_pos, false, s);
     eagle3::launch_q4_0_lm_head_logits(lm_head_.qs, lm_head_.sc, draft_vocab_, kDim,
                                        d_xq_, d_xd_, d_xs_, d_logits_, s);
-    if (sp.repeat_penalty > 1.0f && !rep_draft.empty()) {
-      const int nr = std::min(static_cast<int>(rep_draft.size()), 4096);
-      std::memcpy(h_rep_ids_, rep_draft.data(), static_cast<size_t>(nr) * sizeof(int32_t));
-      cuda_chk(cudaMemcpyAsync(d_rep_ids_, h_rep_ids_, static_cast<size_t>(nr) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, s), "e3 rep H2D");
-      mtp::launch_apply_repeat_penalty(d_logits_, draft_vocab_, d_rep_ids_, nr, sp.repeat_penalty, s);
-    }
-    mtp::launch_logits_compact_cutoff(d_logits_, draft_vocab_, sp.temperature > 0.0f ? sp.temperature : 1.0f,
-                                      d_stoch_bmax_, d_stoch_max_,
-                                      static_cast<mtp::StochCandPacket*>(d_stoch_pkt_), s);
-    cuda_chk(cudaMemcpyAsync(h_stoch_pkt_, d_stoch_pkt_, sizeof(mtp::StochCandPacket),
-                             cudaMemcpyDeviceToHost, s), "e3 pkt D2H");
-    cuda_chk(cudaStreamSynchronize(s), "e3 st sync");
 
-    const auto* pkt = static_cast<const mtp::StochCandPacket*>(h_stoch_pkt_);
-    int nc = pkt->count;
-    std::vector<std::pair<float, int32_t>> cand;
-    if (nc > 0 && nc <= mtp::kStochMaxCand) {
-      cand.reserve(static_cast<size_t>(nc));
-      for (int i = 0; i < nc; ++i) {
-        const int32_t di = pkt->ids[i];
-        if (di >= 0 && di < draft_vocab_) {
-          cand.emplace_back(pkt->vals[i] * inv_t, h_d2t_vocab_[static_cast<size_t>(di)]);
+    bool rep_gpu_ok = (sp.temperature > 0.0f && sp.frequency_penalty == 0.0f);
+    if (rep_gpu_ok && sp.has_penalties() && !hist_tail.empty()) {
+      const size_t start = (hist_tail.size() > static_cast<size_t>(sp.repeat_last_n))
+                               ? (hist_tail.size() - static_cast<size_t>(sp.repeat_last_n))
+                               : 0;
+      rep_draft.clear();
+      rep_draft.reserve(hist_tail.size() - start);
+      for (size_t i = start; i < hist_tail.size(); ++i) {
+        const int32_t t = hist_tail[i];
+        if (t >= 0 && t < kVocab) {
+          const int32_t di = vocab_to_draft_[static_cast<size_t>(t)];
+          if (di >= 0) rep_draft.push_back(di);
         }
       }
-    } else if (nc > mtp::kStochMaxCand) {
-      // Exact fallback for flat distributions (>1024 tokens within cutoff): D2H 125 KiB logits
-      std::vector<float> h_lg(static_cast<size_t>(draft_vocab_));
-      cuda_chk(cudaMemcpyAsync(h_lg.data(), d_logits_, static_cast<size_t>(draft_vocab_) * sizeof(float),
-                               cudaMemcpyDeviceToHost, s), "e3 logits fallback D2H");
-      cuda_chk(cudaStreamSynchronize(s), "e3 logits fallback sync");
-      const int tk = (sp.top_k > 0) ? std::min(sp.top_k, draft_vocab_) : std::min(128, draft_vocab_);
-      std::vector<int> idx(static_cast<size_t>(draft_vocab_));
-      for (int i = 0; i < draft_vocab_; ++i) idx[static_cast<size_t>(i)] = i;
-      std::partial_sort(idx.begin(), idx.begin() + tk, idx.end(),
-                        [&](int a, int b) { return h_lg[static_cast<size_t>(a)] > h_lg[static_cast<size_t>(b)]; });
-      cand.reserve(static_cast<size_t>(tk));
-      for (int i = 0; i < tk; ++i) {
-        const int di = idx[static_cast<size_t>(i)];
-        cand.emplace_back(h_lg[static_cast<size_t>(di)] * inv_t, h_d2t_vocab_[static_cast<size_t>(di)]);
+      std::sort(rep_draft.begin(), rep_draft.end());
+      rep_draft.erase(std::unique(rep_draft.begin(), rep_draft.end()), rep_draft.end());
+      if (rep_draft.size() <= 4096) {
+        if (!rep_draft.empty()) {
+          const int nr = static_cast<int>(rep_draft.size());
+          std::memcpy(h_rep_ids_, rep_draft.data(), static_cast<size_t>(nr) * sizeof(int32_t));
+          cuda_chk(cudaMemcpyAsync(d_rep_ids_, h_rep_ids_, static_cast<size_t>(nr) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, s), "e3 rep H2D");
+          mtp::launch_apply_repeat_penalty(d_logits_, draft_vocab_, d_rep_ids_, nr,
+                                           sp.repeat_penalty, s, sp.presence_penalty);
+        }
+      } else {
+        rep_gpu_ok = false;
       }
-    } else {
-      break;
-    }
-    if (cand.empty()) break;
-    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    if (sp.top_k > 0 && static_cast<int>(cand.size()) > sp.top_k) cand.resize(static_cast<size_t>(sp.top_k));
-    const float mx = cand[0].first;
-    float sum = 0.0f;
-    for (auto& kv : cand) { kv.first = std::exp(kv.first - mx); sum += kv.first; }
-    for (auto& kv : cand) kv.first /= sum;
-    if (sp.top_p < 1.0f) {
-      float cs = 0.0f;
-      size_t keep = 0;
-      for (size_t i = 0; i < cand.size(); ++i) {
-        cs += cand[i].first;
-        keep = i + 1;
-        if (cs >= sp.top_p) break;
-      }
-      cand.resize(keep);
-      float s2 = 0.0f;
-      for (const auto& kv : cand) s2 += kv.first;
-      for (auto& kv : cand) kv.first /= s2;
-    }
-
-    // Sample token from normalized SparseDist
-    rng_state = rng_state * 6364136223846793005ULL + 1442695040888963407ULL;
-    const float u = static_cast<float>((rng_state >> 40) & 0xFFFFFFULL) / static_cast<float>(1ULL << 24);
-    float acc_p = 0.0f;
-    int32_t chosen = cand.back().second;
-    float chosen_p = cand.back().first;
-    for (const auto& kv : cand) {
-      acc_p += kv.first;
-      if (u <= acc_p) { chosen = kv.second; chosen_p = kv.first; break; }
     }
 
     SparseDist qd;
-    qd.items.reserve(cand.size());
-    for (const auto& kv : cand) qd.items.push_back({kv.second, kv.first});
+    if (rep_gpu_ok) {
+      mtp::launch_logits_compact_cutoff(d_logits_, draft_vocab_, sp.temperature > 0.0f ? sp.temperature : 1.0f,
+                                        d_stoch_bmax_, d_stoch_max_,
+                                        static_cast<mtp::StochCandPacket*>(d_stoch_pkt_), s, sp.min_p);
+      cuda_chk(cudaMemcpyAsync(h_stoch_pkt_, d_stoch_pkt_, sizeof(mtp::StochCandPacket),
+                               cudaMemcpyDeviceToHost, s), "e3 pkt D2H");
+      cuda_chk(cudaStreamSynchronize(s), "e3 st sync");
+
+      auto* pkt = static_cast<mtp::StochCandPacket*>(h_stoch_pkt_);
+      if (pkt->count > 0 && pkt->count <= mtp::kStochMaxCand) {
+        for (int i = 0; i < pkt->count; ++i) {
+          const int32_t di = pkt->ids[i];
+          pkt->ids[i] = (di >= 0 && di < draft_vocab_) ? h_d2t_vocab_[static_cast<size_t>(di)] : 0;
+        }
+        build_sparse_dist_from_cands(pkt->vals, pkt->ids, pkt->count, sp, qd);
+      } else if (pkt->count > mtp::kStochMaxCand) {
+        std::vector<float> h_lg(static_cast<size_t>(draft_vocab_));
+        cuda_chk(cudaMemcpyAsync(h_lg.data(), d_logits_, static_cast<size_t>(draft_vocab_) * sizeof(float),
+                                 cudaMemcpyDeviceToHost, s), "e3 logits fallback D2H");
+        cuda_chk(cudaStreamSynchronize(s), "e3 logits fallback sync");
+        build_sparse_dist(h_lg.data(), draft_vocab_, sp, nullptr, 0, qd);
+        for (auto& it : qd.items) it.id = h_d2t_vocab_[static_cast<size_t>(it.id)];
+      } else {
+        break;
+      }
+    } else {
+      std::vector<float> h_lg(static_cast<size_t>(draft_vocab_));
+      cuda_chk(cudaMemcpyAsync(h_lg.data(), d_logits_, static_cast<size_t>(draft_vocab_) * sizeof(float),
+                               cudaMemcpyDeviceToHost, s), "e3 logits full D2H");
+      cuda_chk(cudaStreamSynchronize(s), "e3 logits full sync");
+      const size_t keep_n = static_cast<size_t>(std::max(0, sp.repeat_last_n));
+      const size_t start = (hist_tail.size() > keep_n) ? (hist_tail.size() - keep_n) : 0;
+      std::vector<int32_t> draft_hist;
+      draft_hist.reserve(hist_tail.size() - start);
+      for (size_t i = start; i < hist_tail.size(); ++i) {
+        const int32_t t = hist_tail[i];
+        if (t >= 0 && t < kVocab && vocab_to_draft_[static_cast<size_t>(t)] >= 0) {
+          draft_hist.push_back(vocab_to_draft_[static_cast<size_t>(t)]);
+        }
+      }
+      build_sparse_dist(h_lg.data(), draft_vocab_, sp, draft_hist.data(), draft_hist.size(), qd);
+      for (auto& it : qd.items) it.id = h_d2t_vocab_[static_cast<size_t>(it.id)];
+    }
+
+    if (qd.items.empty()) break;
+    const int32_t chosen = sample_from_dist(qd, rng_state);
+    const float chosen_p = qd.prob_of(chosen);
+
     out_tokens.push_back(chosen);
     out_q_dists.push_back(std::move(qd));
+    hist_tail.push_back(chosen);
 
     if (chosen == eos_id || chosen == turn_end_id) break;
     if (k == 0 && chosen_p < step1_thr && eff_max_k > 1) break;
     if (k + 1 < eff_max_k) {
       std::swap(d_h_cur_, d_h_next_);
       cur_tok = chosen;
-      if (sp.repeat_penalty > 1.0f) {
-        const int32_t di = vocab_to_draft_[static_cast<size_t>(chosen)];
-        if (di >= 0) {
-          rep_draft.push_back(di);
-          std::sort(rep_draft.begin(), rep_draft.end());
-          rep_draft.erase(std::unique(rep_draft.begin(), rep_draft.end()), rep_draft.end());
-        }
-      }
     }
   }
 

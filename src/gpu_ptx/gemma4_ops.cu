@@ -1,4 +1,5 @@
 #include "g4x/gemma4_ops.h"
+#include "g4x/spec.h"
 #include "gpu_ptx/turboquant_kv.h"
 
 #include <algorithm>
@@ -133,7 +134,9 @@ __device__ __forceinline__ float block_sum(float v) {
     if (lane == 0) smem[0] = tot;
   }
   __syncthreads();
-  return smem[0];
+  const float res = smem[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
@@ -473,7 +476,9 @@ __device__ __forceinline__ float block_max(float v) {
     if (lane == 0) smem[0] = tot;
   }
   __syncthreads();
-  return smem[0];
+  const float res = smem[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ __forceinline__ float unpack_s8(uint32_t w, int byte_idx) {
@@ -776,7 +781,7 @@ __global__ void gqa_attn_i8_swa_kernel(const float* __restrict__ q,
         outr[lane * 8 + i] = v * inv_l;
       }
     } else {
-      float* sb = split_buf + static_cast<size_t>(qh * n_splits + sp) * (kHd + 2);
+      float* sb = split_buf + static_cast<size_t>((row * n_q + qh) * n_splits + sp) * (kHd + 2);
       if (lane == 0) { sb[0] = g_m; sb[1] = g_l; }
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
@@ -876,7 +881,7 @@ __global__ void gqa_attn_i8_glob_keqv_kernel(const float* __restrict__ q,
       for (int j = 0; j < 8; ++j) {
         const int d = lane * 8 + j;
         float si, co;
-        sincosf(tf * c_inv_freq_glob[d], &si, &co);
+        __sincosf(tf * c_inv_freq_glob[d], &si, &co);
         const float a = vlo[j] * sm_kn[d];
         const float b = vhi[j] * sm_kn[d + 256];
         dot = fmaf(q_lo[j], a * co - b * si, dot);
@@ -943,7 +948,7 @@ __global__ void gqa_attn_i8_glob_keqv_kernel(const float* __restrict__ q,
         outr[256 + lane * 8 + j] = vh * inv_l;
       }
     } else {
-      float* sb = split_buf + static_cast<size_t>(qh * n_splits + sp) * (kHd + 2);
+      float* sb = split_buf + static_cast<size_t>((row * n_q + qh) * n_splits + sp) * (kHd + 2);
       if (lane == 0) { sb[0] = g_m; sb[1] = g_l; }
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
@@ -956,6 +961,160 @@ __global__ void gqa_attn_i8_glob_keqv_kernel(const float* __restrict__ q,
         sb[2 + lane * 8 + j] = vl;
         sb[2 + 256 + lane * 8 + j] = vh;
       }
+    }
+  }
+}
+
+// KV-head-shared Global Single-Buffer INT8 k_eq_v GQA-8 Split-K kernel (n_q=16, n_kv=2, hd=512).
+// 1 block (256 threads = 8 warps) processes ALL 8 Q-heads sharing 1 KV head simultaneously:
+// - Loads 4 KV tokens ONCE into SMEM (6 KiB total) -> 8x less DRAM traffic!
+// - Computes 64 RoPE __sincosf pairs ONCE across all 256 threads -> 8x fewer trig ops!
+// - Grid dim3(R, n_kv=2, n_splits) schedules all R rows of the same (kvh, sp) adjacent in L2 cache!
+__global__ void gqa_attn_i8_glob_keqv_gqa8_kernel(const float* __restrict__ q,
+                                                  const int8_t* __restrict__ v_i8,
+                                                  const __half* __restrict__ v_sc,
+                                                  const float* __restrict__ k_norm,
+                                                  int n_q, int n_kv, int kv_end0, int kv_cap, int n_splits,
+                                                  const int32_t* __restrict__ d_kv_end,
+                                                  int bidir_start, int bidir_end,
+                                                  bool kv_end_fixed,
+                                                  float* __restrict__ out, float* __restrict__ split_buf) {
+  if (d_kv_end) kv_end0 = *d_kv_end;
+  constexpr int kHd = 512;
+  const int row = blockIdx.x;
+  const int kvh = blockIdx.y;
+  const int sp = blockIdx.z;
+  const int tid = threadIdx.x;  // 0..255 (8 warps = 8 Q-heads per KV head)
+  const int lane = tid & 31;
+  const int wid = tid >> 5;     // 0..7
+  const int qh = kvh * 8 + wid;
+
+  __shared__ float sm_kn[kHd];          // 2,048 B
+  __shared__ int8_t sm_v[4][kHd];       // 2,048 B
+  __shared__ float sm_sc[4];            //    16 B
+  __shared__ float sm_kr_lo[4][64];     // 1,024 B
+  __shared__ float sm_kr_hi[4][64];     // 1,024 B
+
+  sm_kn[tid] = k_norm[tid];
+  sm_kn[tid + 256] = k_norm[tid + 256];
+  __syncthreads();
+
+  float q_lo[8], q_hi[8];
+  const float* qr = q + (static_cast<size_t>(row) * n_q + qh) * kHd;
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    const int d = lane * 8 + j;
+    const float ql = qr[d];
+    const float qh_v = qr[d + 256];
+    if (lane >= 8) {
+      q_lo[j] = ql * sm_kn[d];
+      q_hi[j] = qh_v * sm_kn[d + 256];
+    } else {
+      q_lo[j] = ql;
+      q_hi[j] = qh_v;
+    }
+  }
+
+  float acc_lo[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float acc_hi[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float m_w = -FLT_MAX;
+  float l_w = 0.0f;
+
+  int kv_end = kv_end_fixed ? kv_end0 : (kv_end0 + row);
+  if (!kv_end_fixed && bidir_end > bidir_start && kv_end >= bidir_start && kv_end < bidir_end) {
+    kv_end = bidir_end - 1;
+  }
+  const int n_tok = kv_end + 1;
+  const int t0 = (n_tok * sp) / n_splits;
+  const int t1 = (n_tok * (sp + 1)) / n_splits;
+
+  const int tk = tid >> 6;  // 0..3
+  const int c = tid & 63;   // 0..63
+
+  for (int tb = t0; tb < t1; tb += 4) {
+    const int n_cur = min(4, t1 - tb);
+    const int lt = tb + tk;
+    if (tk < n_cur) {
+      const int slot = lt % kv_cap;
+      const size_t hidx = static_cast<size_t>(slot) * n_kv + kvh;
+      const uint2 vw = __ldg(reinterpret_cast<const uint2*>(v_i8 + hidx * kHd) + c);
+      *reinterpret_cast<uint2*>(&sm_v[tk][c * 8]) = vw;
+      if (c == 0) sm_sc[tk] = __half2float(__ldg(v_sc + hidx));
+    }
+    __syncthreads();
+
+    if (tk < n_cur) {
+      float si, co;
+      __sincosf(static_cast<float>(lt) * c_inv_freq_glob[c], &si, &co);
+      const float a = static_cast<float>(sm_v[tk][c]) * sm_kn[c];
+      const float b = static_cast<float>(sm_v[tk][c + 256]) * sm_kn[c + 256];
+      sm_kr_lo[tk][c] = a * co - b * si;
+      sm_kr_hi[tk][c] = b * co + a * si;
+    }
+    __syncthreads();
+
+    for (int k = 0; k < n_cur; ++k) {
+      const uint2 vlo_w = *reinterpret_cast<const uint2*>(&sm_v[k][lane * 8]);
+      const uint2 vhi_w = *reinterpret_cast<const uint2*>(&sm_v[k][256 + lane * 8]);
+      float vlo[8], vhi[8];
+      vlo[0] = unpack_s8(vlo_w.x, 0); vlo[1] = unpack_s8(vlo_w.x, 1);
+      vlo[2] = unpack_s8(vlo_w.x, 2); vlo[3] = unpack_s8(vlo_w.x, 3);
+      vlo[4] = unpack_s8(vlo_w.y, 0); vlo[5] = unpack_s8(vlo_w.y, 1);
+      vlo[6] = unpack_s8(vlo_w.y, 2); vlo[7] = unpack_s8(vlo_w.y, 3);
+      vhi[0] = unpack_s8(vhi_w.x, 0); vhi[1] = unpack_s8(vhi_w.x, 1);
+      vhi[2] = unpack_s8(vhi_w.x, 2); vhi[3] = unpack_s8(vhi_w.x, 3);
+      vhi[4] = unpack_s8(vhi_w.y, 0); vhi[5] = unpack_s8(vhi_w.y, 1);
+      vhi[6] = unpack_s8(vhi_w.y, 2); vhi[7] = unpack_s8(vhi_w.y, 3);
+
+      float dot = 0.0f;
+      if (lane < 8) {
+        const float* kl = &sm_kr_lo[k][lane * 8];
+        const float* kh = &sm_kr_hi[k][lane * 8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          dot = fmaf(q_lo[j], kl[j], dot);
+          dot = fmaf(q_hi[j], kh[j], dot);
+        }
+      } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          dot = fmaf(q_lo[j], vlo[j], dot);
+          dot = fmaf(q_hi[j], vhi[j], dot);
+        }
+      }
+      const float sc = sm_sc[k];
+      const float score = warp_sum(dot) * sc;
+      const float m_new = fmaxf(m_w, score);
+      const float alpha = (m_w == -FLT_MAX) ? 0.0f : __expf(m_w - m_new);
+      const float p = __expf(score - m_new);
+      l_w = l_w * alpha + p;
+      m_w = m_new;
+
+      const float pv = p * sc;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        acc_lo[j] = fmaf(pv, vlo[j], acc_lo[j] * alpha);
+        acc_hi[j] = fmaf(pv, vhi[j], acc_hi[j] * alpha);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (n_splits == 1) {
+    const float inv_l = (l_w > 0.0f) ? (1.0f / l_w) : 0.0f;
+    float* outr = out + (static_cast<size_t>(row) * n_q + qh) * kHd;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      outr[lane * 8 + j] = acc_lo[j] * inv_l;
+      outr[256 + lane * 8 + j] = acc_hi[j] * inv_l;
+    }
+  } else {
+    float* sb = split_buf + static_cast<size_t>((row * n_q + qh) * n_splits + sp) * (kHd + 2);
+    if (lane == 0) { sb[0] = m_w; sb[1] = l_w; }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      sb[2 + lane * 8 + j] = acc_lo[j];
+      sb[2 + 256 + lane * 8 + j] = acc_hi[j];
     }
   }
 }
@@ -1405,31 +1564,43 @@ __global__ void gqa_prefill_glob_keqv_tc_kernel(const float* __restrict__ q,
   }
 }
 
-__global__ void gqa_split_merge_kernel(const float* __restrict__ split_buf, int hd, int n_splits,
+__global__ void gqa_split_merge_kernel(const float* __restrict__ split_buf,
+                                       int n_q, int hd, int n_splits,
                                        float* __restrict__ out) {
   const int qh = blockIdx.x;
+  const int row = blockIdx.y;
   const int tid = threadIdx.x;
-  float g_m = -FLT_MAX;
-  float ms[kAttnMaxSplits], ls[kAttnMaxSplits];
-  for (int sp = 0; sp < n_splits; ++sp) {
-    const float* sb = split_buf + static_cast<size_t>(qh * n_splits + sp) * (hd + 2);
-    ms[sp] = sb[0];
-    ls[sp] = sb[1];
-    g_m = fmaxf(g_m, ms[sp]);
+  const size_t base = static_cast<size_t>(row * n_q + qh) * n_splits;
+  __shared__ float sm_w[kAttnMaxSplits];
+  __shared__ float sm_inv_l;
+  if (tid == 0) {
+    float g_m = -FLT_MAX;
+    float ms[kAttnMaxSplits], ls[kAttnMaxSplits];
+    for (int sp = 0; sp < n_splits; ++sp) {
+      const float* sb = split_buf + (base + sp) * (hd + 2);
+      ms[sp] = sb[0];
+      ls[sp] = sb[1];
+      g_m = fmaxf(g_m, ms[sp]);
+    }
+    float g_l = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+      const float w = (ms[sp] == -FLT_MAX) ? 0.0f : expf(ms[sp] - g_m);
+      sm_w[sp] = w;
+      g_l += ls[sp] * w;
+    }
+    sm_inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
   }
-  float g_l = 0.0f;
-  float ws[kAttnMaxSplits];
-  for (int sp = 0; sp < n_splits; ++sp) {
-    ws[sp] = (ms[sp] == -FLT_MAX) ? 0.0f : expf(ms[sp] - g_m);
-    g_l += ls[sp] * ws[sp];
-  }
-  const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
-  float* outr = out + static_cast<size_t>(qh) * hd;
+  __syncthreads();
+  const float inv_l = sm_inv_l;
+  float* outr = out + (static_cast<size_t>(row) * n_q + qh) * hd;
   for (int i = tid; i < hd; i += blockDim.x) {
     float v = 0.0f;
     for (int sp = 0; sp < n_splits; ++sp) {
-      const float* sb = split_buf + static_cast<size_t>(qh * n_splits + sp) * (hd + 2);
-      v += sb[2 + i] * ws[sp];
+      const float w = sm_w[sp];
+      if (w != 0.0f) {
+        const float* sb = split_buf + (base + sp) * (hd + 2);
+        v += sb[2 + i] * w;
+      }
     }
     outr[i] = v * inv_l;
   }
@@ -2381,6 +2552,43 @@ __global__ void plain8_lm_logits_softcap_kernel(const uint8_t* __restrict__ u8,
   }
 }
 
+__global__ void plain8_lm_logits_f32_softcap_kernel(const uint8_t* __restrict__ u8,
+                                                    const uint16_t* __restrict__ s_row,
+                                                    int V, int K,
+                                                    const float* __restrict__ x_rot,
+                                                    float softcap,
+                                                    float* __restrict__ logits_out) {
+  constexpr int kWarps = 8;
+  const int r = blockIdx.x * kWarps + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (r >= V) return;
+  const int k16 = K >> 4;
+  const uint4* wrow = reinterpret_cast<const uint4*>(u8 + static_cast<size_t>(r) * K);
+  const float sr = __half2float(__ushort_as_half(__ldg(s_row + r)));
+  double acc = 0.0;
+  for (int c = lane; c < k16; c += 32) {
+    const uint4 wv = __ldg(wrow + c);
+    const uint32_t ws[4] = {wv.x, wv.y, wv.z, wv.w};
+    const int base = c << 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t wd = ws[i];
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float w = sr * (static_cast<float>((wd >> (8 * b)) & 0xFFu) - 128.0f);
+        acc += static_cast<double>(w) * static_cast<double>(x_rot[base + i * 4 + b]);
+      }
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+  if (lane == 0) {
+    float v = static_cast<float>(acc);
+    if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+    logits_out[r] = v;
+  }
+}
+
 template <int kR>
 __global__ void plain8_lm_batch_logits_kernel(const uint8_t* __restrict__ u8,
                                               const uint16_t* __restrict__ s_row,
@@ -2697,6 +2905,41 @@ void launch_kv_compact_tree_i8(int8_t* d_k_i8, __half* d_k_sc,
       d_k_i8, d_k_sc, d_v_i8, d_v_sc, n_kv, hd, pos0, kv_cap, k_eq_v, d_path, n_acc);
 }
 
+__global__ void kv_compact_tree_fp16_kernel(__half* __restrict__ k_cache,
+                                            __half* __restrict__ v_cache,
+                                            int n_kv, int hd, int pos0, int kv_cap, bool k_eq_v,
+                                            const int32_t* __restrict__ path, int n_acc) {
+  if (blockIdx.x != 0) return;
+  for (int d = 1; d <= n_acc; ++d) {
+    const int src_rel = path[d];
+    if (src_rel == d) continue;
+    const int src_slot = (pos0 + src_rel) % kv_cap;
+    const int dst_slot = (pos0 + d) % kv_cap;
+    const int n_u4 = (hd * static_cast<int>(sizeof(__half))) >> 4;
+    for (int h = 0; h < n_kv; ++h) {
+      const size_t si = static_cast<size_t>(src_slot) * n_kv + h;
+      const size_t di = static_cast<size_t>(dst_slot) * n_kv + h;
+      const uint4* vs = reinterpret_cast<const uint4*>(v_cache + si * hd);
+      uint4* vd = reinterpret_cast<uint4*>(v_cache + di * hd);
+      for (int i = threadIdx.x; i < n_u4; i += blockDim.x) vd[i] = vs[i];
+      if (!k_eq_v && k_cache) {
+        const uint4* ks = reinterpret_cast<const uint4*>(k_cache + si * hd);
+        uint4* kd = reinterpret_cast<uint4*>(k_cache + di * hd);
+        for (int i = threadIdx.x; i < n_u4; i += blockDim.x) kd[i] = ks[i];
+      }
+    }
+    __syncthreads();
+  }
+}
+
+void launch_kv_compact_tree_fp16(__half* d_k_cache, __half* d_v_cache,
+                                 int n_kv, int hd, int pos0, int kv_cap, bool k_eq_v,
+                                 const int32_t* d_path, int n_acc, cudaStream_t s) {
+  if (n_acc <= 0) return;
+  kv_compact_tree_fp16_kernel<<<1, 128, 0, s>>>(
+      d_k_cache, d_v_cache, n_kv, hd, pos0, kv_cap, k_eq_v, d_path, n_acc);
+}
+
 void launch_gqa_attn_i8(const float* d_q,
                         const int8_t* d_k_i8, const __half* d_k_sc,
                         const int8_t* d_v_i8, const __half* d_v_sc,
@@ -2725,11 +2968,45 @@ void launch_gqa_attn_i8(const float* d_q,
       return;
     }
   }
+  // Fast KV-head-shared GQA-8 Split-K path for Global k_eq_v (n_q=16, n_kv=2, hd=512):
+  // Cuts Global KV DRAM reads and RoPE trig ops by 8x (and aligns R verify rows in L2 cache!).
+  if (k_eq_v && n_q == 16 && n_kv == 2 && hd == 512 && d_tree_mask == nullptr) {
+    int n_splits = 1;
+    if (d_split_buf != nullptr && R <= spec::kMaxVerifyRows) {
+      if (d_kv_end != nullptr) {
+        n_splits = (R <= 4) ? 16 : 8;
+      } else {
+        const int n_tok = kv_end0 + R;
+        if (n_tok >= 1024)               n_splits = (R <= 4) ? 16 : 8;
+        else if (n_tok >= 256)           n_splits = (R <= 2) ? 16 : ((R <= 6) ? 8 : 4);
+        else if (n_tok >= 64 && R <= 2)  n_splits = 4;
+      }
+    }
+    const dim3 grid_g8(R, n_kv, n_splits);
+    gqa_attn_i8_glob_keqv_gqa8_kernel<<<grid_g8, 256, 0, s>>>(
+        d_q, d_v_i8, d_v_sc, d_k_norm, n_q, n_kv, kv_end0, kv_cap, n_splits, d_kv_end,
+        bidir_start, bidir_end, kv_end_fixed, d_out, d_split_buf);
+    if (n_splits > 1) {
+      gqa_split_merge_kernel<<<dim3(n_q, R), 128, 0, s>>>(d_split_buf, n_q, hd, n_splits, d_out);
+    }
+    return;
+  }
+
   int n_splits = 1;
-  if (R == 1 && d_split_buf != nullptr && d_kv_end == nullptr && d_tree_mask == nullptr) {
-    const int n_tok = (window > 0) ? std::min(kv_end0 + 1, window) : (kv_end0 + 1);
-    if (n_tok >= 4096) n_splits = 8;
-    else if (n_tok >= 512) n_splits = 4;
+  if (d_split_buf != nullptr && R <= spec::kMaxVerifyRows) {
+    if (d_kv_end != nullptr) {
+      if (k_eq_v) n_splits = (R <= 2) ? 8 : 4;
+    } else {
+      const int n_tok = (window > 0) ? std::min(kv_end0 + R, window) : (kv_end0 + R);
+      if (k_eq_v) {
+        if (n_tok >= 2048)      n_splits = (R <= 2) ? 16 : ((R <= 4) ? 8 : 4);
+        else if (n_tok >= 512)  n_splits = (R <= 2) ? 8  : ((R <= 6) ? 4 : 2);
+        else if (n_tok >= 256 && R == 1) n_splits = 4;
+      } else {
+        if (n_tok >= 512 && R <= 2) n_splits = 4;
+        else if (n_tok >= 512 && R <= 4) n_splits = 2;
+      }
+    }
   }
   const dim3 grid(n_q, R, n_splits);
   if (k_eq_v) {
@@ -2742,7 +3019,7 @@ void launch_gqa_attn_i8(const float* d_q,
         bidir_start, bidir_end, kv_end_fixed, d_tree_pos, d_tree_mask, tree_R, d_out, d_split_buf);
   }
   if (n_splits > 1) {
-    gqa_split_merge_kernel<<<n_q, 128, 0, s>>>(d_split_buf, hd, n_splits, d_out);
+    gqa_split_merge_kernel<<<dim3(n_q, R), 128, 0, s>>>(d_split_buf, n_q, hd, n_splits, d_out);
   }
 }
 
@@ -2799,6 +3076,15 @@ void launch_plain8_lm_head_f32_argmax(const uint8_t* d_u8, const uint16_t* d_s_r
   plain8_lm_f32_argmax_s1_kernel<<<nblk, 256, 0, s>>>(
       d_u8, d_s_row, V, K, d_x_rot, softcap, d_blk_val, d_blk_idx);
   argmax_s2_kernel<<<1, 256, 0, s>>>(d_blk_val, d_blk_idx, nblk, softcap, d_out_val, d_out_idx);
+}
+
+void launch_plain8_lm_head_f32_logits(const uint8_t* d_u8, const uint16_t* d_s_row,
+                                      int V, int K,
+                                      const float* d_x_rot,
+                                      float softcap, float* d_logits_out, cudaStream_t s) {
+  const int blocks = (V + 7) / 8;
+  plain8_lm_logits_f32_softcap_kernel<<<blocks, 256, 0, s>>>(
+      d_u8, d_s_row, V, K, d_x_rot, softcap, d_logits_out);
 }
 
 void launch_plain8_lm_head_logits(const uint8_t* d_u8, const uint16_t* d_s_row,

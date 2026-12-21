@@ -49,12 +49,13 @@ void launch_rope_kv_write_i8(float* d_q, const float* d_k, const float* d_v,
                              int8_t* d_v_i8, __half* d_v_sc,
                              cudaStream_t s);
 
-// Causal GQA over INT8 KV cache for R=1 query Q[n_q, hd] attending keys [max(0, pos-kv_cap+1) .. pos].
+// Causal GQA over INT8 KV cache for R=1 query Q[n_q, hd] attending keys [max(min_kv_pos, pos-kv_cap+1) .. pos].
 void launch_causal_gqa_i8(const float* d_q,
                           const int8_t* d_k_i8, const __half* d_k_sc,
                           const int8_t* d_v_i8, const __half* d_v_sc,
                           int pos, int kv_cap, int n_q, int n_kv, int hd,
-                          float scale, float* d_out, cudaStream_t s);
+                          float scale, float* d_out, cudaStream_t s,
+                          int min_kv_pos = 0);
 
 // Batched Q8_1 quantization for R rows (row stride K).
 void launch_quantize_q8_1_batch(const float* d_x, int R, int K,

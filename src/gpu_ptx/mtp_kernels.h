@@ -102,11 +102,13 @@ struct alignas(16) StochCandPacket {
 
 void launch_apply_repeat_penalty(float* d_logits, int V,
                                  const int32_t* d_uniq_ids, int n_uniq,
-                                 float repeat_penalty, cudaStream_t s);
+                                 float repeat_penalty, cudaStream_t s,
+                                 float presence_penalty = 0.0f);
 
 void launch_logits_compact_cutoff(const float* d_logits, int V, float temperature,
                                   float* d_blk_max, float* d_max_out,
-                                  StochCandPacket* d_pkt, cudaStream_t s);
+                                  StochCandPacket* d_pkt, cudaStream_t s,
+                                  float min_p = 0.0f);
 
 // Device-side loop state for CUDA 13.1 Conditional WHILE Graph MTP drafting (1 launch for all K steps!).
 struct alignas(16) MtpLoopState {

@@ -9,11 +9,22 @@
 namespace g4x {
 
 struct SamplingParams {
-  float temperature = 0.0f;      // <= 0 = greedy argmax
-  int top_k = 64;                // <= 0 = disabled (capped to 256)
-  float top_p = 0.95f;           // >= 1.0 = disabled
-  float repeat_penalty = 1.0f;   // 1.0 = disabled
-  int repeat_last_n = 64;
+  float temperature = 0.0f;        // <= 0 = greedy argmax
+  int top_k = 64;                  // <= 0 = disabled (capped to 256)
+  float top_p = 0.95f;             // >= 1.0 = disabled
+  float min_p = 0.0f;              // <= 0.0 = disabled; keeps tokens with p >= min_p * p_max
+  float repeat_penalty = 1.0f;     // 1.0 = disabled
+  float presence_penalty = 0.0f;   // 0.0 = disabled; subtracted once from logits of seen tokens
+  float frequency_penalty = 0.0f;  // 0.0 = disabled; subtracted * count from logits of seen tokens
+  int repeat_last_n = 64;          // penalty lookback window (alias: penalty_last_n)
+
+  bool has_penalties() const {
+    return repeat_last_n > 0 &&
+           (repeat_penalty > 1.0f || presence_penalty != 0.0f || frequency_penalty != 0.0f);
+  }
+  bool is_stochastic() const {
+    return temperature > 0.0f || has_penalties();
+  }
 };
 
 struct ProbEntry {
@@ -46,29 +57,97 @@ inline double splitmix64_uniform01(uint64_t& rng_state) {
   return static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);
 }
 
+inline float compute_stoch_cutoff_margin(float temperature, float min_p) {
+  float margin = 18.0f * std::max(0.05f, temperature);
+  if (min_p > 0.0f && temperature > 0.0f) {
+    if (min_p >= 1.0f) {
+      margin = std::min(margin, 1e-3f);
+    } else {
+      // Any token with logit < max_v + T * ln(min_p) has exp((lg - max_v)/T) < min_p
+      // and is mathematically guaranteed to be pruned by min_p.
+      const float mp_margin = -temperature * std::log(min_p) + 1e-3f;
+      margin = std::min(margin, mp_margin);
+    }
+  }
+  return margin;
+}
+
+inline void finalize_sparse_dist_sorted(const std::vector<std::pair<float, int32_t>>& cands,
+                                        const SamplingParams& sp, SparseDist& out) {
+  out.items.clear();
+  if (cands.empty()) {
+    out.items.push_back({0, 1.0f});
+    return;
+  }
+  const size_t keep = cands.size();
+  const float inv_t = 1.0f / std::max(1e-5f, sp.temperature);
+
+  // Temperature-scaled unnormalized weights w[i] = exp((logit[i] - logit[0]) / T), with w[0] == 1.0.
+  thread_local std::vector<double> probs;
+  probs.resize(keep);
+  for (size_t i = 0; i < keep; ++i) {
+    probs[i] = std::exp(static_cast<double>(cands[i].first - cands[0].first) * static_cast<double>(inv_t));
+  }
+
+  // Exact min_p truncation: keep tokens with p[i] >= min_p * p[0] (equiv. w[i] >= min_p), preserving ties at max.
+  size_t n_mp = keep;
+  if (sp.min_p > 0.0f) {
+    const double mp_thr = std::min(1.0, static_cast<double>(sp.min_p));
+    n_mp = 1;
+    while (n_mp < keep && probs[n_mp] >= mp_thr) ++n_mp;
+  }
+
+  double sum = 0.0;
+  for (size_t i = 0; i < n_mp; ++i) sum += probs[i];
+  const double inv_s = (sum > 0.0) ? (1.0 / sum) : 0.0;
+
+  // Nucleus top-p truncation + exact renormalization to sum == 1.0
+  double cum = 0.0;
+  size_t n_p = 0;
+  for (size_t i = 0; i < n_mp; ++i) {
+    probs[i] *= inv_s;
+    cum += probs[i];
+    ++n_p;
+    if (sp.top_p < 1.0f && cum >= static_cast<double>(sp.top_p)) break;
+  }
+  const double renorm = (cum > 0.0) ? (1.0 / cum) : 0.0;
+  out.items.reserve(n_p);
+  for (size_t i = 0; i < n_p; ++i) {
+    out.items.push_back({cands[i].second, static_cast<float>(probs[i] * renorm)});
+  }
+}
+
 inline void build_sparse_dist(float* logits, int V, const SamplingParams& sp,
                               const int32_t* recent, size_t n_recent,
                               SparseDist& out) {
   out.items.clear();
   if (V <= 0 || !logits) return;
 
-  // Apply deduplicated repeat penalty over the last `repeat_last_n` tokens (in-place on caller's scratch logits)
-  if (sp.repeat_penalty > 1.0f && recent && n_recent > 0 && sp.repeat_last_n > 0) {
+  // Apply repeat / presence / frequency penalties over the last `repeat_last_n` tokens (in-place on scratch logits)
+  if (sp.has_penalties() && recent && n_recent > 0) {
     const size_t start = (n_recent > static_cast<size_t>(sp.repeat_last_n))
                              ? (n_recent - static_cast<size_t>(sp.repeat_last_n))
                              : 0;
-    thread_local std::vector<int32_t> uniq;
-    uniq.clear();
-    uniq.reserve(n_recent - start);
+    thread_local std::vector<int32_t> seen;
+    seen.clear();
+    seen.reserve(n_recent - start);
     for (size_t i = start; i < n_recent; ++i) {
       const int32_t tid = recent[i];
-      if (tid >= 0 && tid < V) uniq.push_back(tid);
+      if (tid >= 0 && tid < V) seen.push_back(tid);
     }
-    std::sort(uniq.begin(), uniq.end());
-    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-    for (int32_t tid : uniq) {
+    std::sort(seen.begin(), seen.end());
+    for (size_t i = 0; i < seen.size();) {
+      const int32_t tid = seen[i];
+      size_t j = i + 1;
+      while (j < seen.size() && seen[j] == tid) ++j;
+      const float cnt = static_cast<float>(j - i);
       float& lg = logits[tid];
-      lg = (lg > 0.0f) ? (lg / sp.repeat_penalty) : (lg * sp.repeat_penalty);
+      if (sp.repeat_penalty > 1.0f) {
+        lg = (lg > 0.0f) ? (lg / sp.repeat_penalty) : (lg * sp.repeat_penalty);
+      }
+      if (sp.presence_penalty != 0.0f) lg -= sp.presence_penalty;
+      if (sp.frequency_penalty != 0.0f) lg -= sp.frequency_penalty * cnt;
+      i = j;
     }
   }
 
@@ -87,13 +166,12 @@ inline void build_sparse_dist(float* logits, int V, const SamplingParams& sp,
   }
 
   // Top-K candidate selection (capped to 256 for sub-250us latency)
-  const int K = std::clamp(sp.top_k > 0 ? sp.top_k : 128, 1, std::min(V, 256));
+  const int K = std::clamp(sp.top_k > 0 ? sp.top_k : 256, 1, std::min(V, 256));
   float max_v = -1e30f;
   for (int i = 0; i < V; ++i) {
     if (logits[i] > max_v) max_v = logits[i];
   }
-  const float inv_t = 1.0f / std::max(1e-5f, sp.temperature);
-  const float cutoff = max_v - 18.0f * std::max(0.05f, sp.temperature);
+  const float cutoff = max_v - compute_stoch_cutoff_margin(sp.temperature, sp.min_p);
 
   thread_local std::vector<std::pair<float, int32_t>> cands;
   cands.clear();
@@ -112,32 +190,10 @@ inline void build_sparse_dist(float* logits, int V, const SamplingParams& sp,
                       return a.second < b.second;
                     });
   cands.resize(keep);
-
-  // Softmax + top-p nucleus truncation + exact renormalization to sum == 1.0
-  double sum = 0.0;
-  thread_local std::vector<double> probs;
-  probs.resize(keep);
-  for (size_t i = 0; i < keep; ++i) {
-    probs[i] = std::exp(static_cast<double>(cands[i].first - cands[0].first) * static_cast<double>(inv_t));
-    sum += probs[i];
-  }
-  const double inv_s = (sum > 0.0) ? (1.0 / sum) : 0.0;
-  double cum = 0.0;
-  size_t n_p = 0;
-  for (size_t i = 0; i < keep; ++i) {
-    probs[i] *= inv_s;
-    cum += probs[i];
-    ++n_p;
-    if (sp.top_p < 1.0f && cum >= static_cast<double>(sp.top_p)) break;
-  }
-  const double renorm = (cum > 0.0) ? (1.0 / cum) : 0.0;
-  out.items.reserve(n_p);
-  for (size_t i = 0; i < n_p; ++i) {
-    out.items.push_back({cands[i].second, static_cast<float>(probs[i] * renorm)});
-  }
+  finalize_sparse_dist_sorted(cands, sp, out);
 }
 
-// Identical Top-K / top-p / tie-breaking logic operating solely on GPU-compacted candidates above cutoff.
+// Identical Top-K / min_p / top-p / tie-breaking logic operating solely on GPU-compacted candidates above cutoff.
 inline void build_sparse_dist_from_cands(const float* cand_vals, const int32_t* cand_ids, int n_cands,
                                          const SamplingParams& sp, SparseDist& out) {
   out.items.clear();
@@ -159,7 +215,7 @@ inline void build_sparse_dist_from_cands(const float* cand_vals, const int32_t* 
     return;
   }
 
-  const int K = std::clamp(sp.top_k > 0 ? sp.top_k : 128, 1, std::min(n_cands, 256));
+  const int K = std::clamp(sp.top_k > 0 ? sp.top_k : 256, 1, std::min(n_cands, 256));
   thread_local std::vector<std::pair<float, int32_t>> cands;
   cands.clear();
   if (static_cast<int>(cands.capacity()) < n_cands) cands.reserve(static_cast<size_t>(n_cands));
@@ -173,29 +229,7 @@ inline void build_sparse_dist_from_cands(const float* cand_vals, const int32_t* 
                       return a.second < b.second;
                     });
   cands.resize(keep);
-
-  const float inv_t = 1.0f / std::max(1e-5f, sp.temperature);
-  double sum = 0.0;
-  thread_local std::vector<double> probs;
-  probs.resize(keep);
-  for (size_t i = 0; i < keep; ++i) {
-    probs[i] = std::exp(static_cast<double>(cands[i].first - cands[0].first) * static_cast<double>(inv_t));
-    sum += probs[i];
-  }
-  const double inv_s = (sum > 0.0) ? (1.0 / sum) : 0.0;
-  double cum = 0.0;
-  size_t n_p = 0;
-  for (size_t i = 0; i < keep; ++i) {
-    probs[i] *= inv_s;
-    cum += probs[i];
-    ++n_p;
-    if (sp.top_p < 1.0f && cum >= static_cast<double>(sp.top_p)) break;
-  }
-  const double renorm = (cum > 0.0) ? (1.0 / cum) : 0.0;
-  out.items.reserve(n_p);
-  for (size_t i = 0; i < n_p; ++i) {
-    out.items.push_back({cands[i].second, static_cast<float>(probs[i] * renorm)});
-  }
+  finalize_sparse_dist_sorted(cands, sp, out);
 }
 
 inline int32_t sample_from_dist(const SparseDist& d, uint64_t& rng_state) {

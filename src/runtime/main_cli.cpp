@@ -77,7 +77,11 @@ int main(int argc, char** argv) {
     else if (a == "--temp" && i + 1 < argc) sp.temperature = std::atof(argv[++i]);
     else if (a == "--top-k" && i + 1 < argc) sp.top_k = std::atoi(argv[++i]);
     else if (a == "--top-p" && i + 1 < argc) sp.top_p = std::atof(argv[++i]);
+    else if (a == "--min-p" && i + 1 < argc) sp.min_p = std::atof(argv[++i]);
     else if (a == "--repeat-penalty" && i + 1 < argc) sp.repeat_penalty = std::atof(argv[++i]);
+    else if (a == "--presence-penalty" && i + 1 < argc) sp.presence_penalty = std::atof(argv[++i]);
+    else if (a == "--frequency-penalty" && i + 1 < argc) sp.frequency_penalty = std::atof(argv[++i]);
+    else if ((a == "--penalty-last-n" || a == "--repeat-last-n") && i + 1 < argc) sp.repeat_last_n = std::max(0, std::atoi(argv[++i]));
     else if (a == "--seed" && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 10);
     else if (a == "--think") enable_thinking = true;
     else if (a == "--exact") cfg.exact_f32 = true;
@@ -188,11 +192,11 @@ int main(int argc, char** argv) {
     const auto suf_ids = tok.encode(suffix, false);
     ids.insert(ids.end(), suf_ids.begin(), suf_ids.end());
   }
-  const bool stochastic = (sp.temperature > 0.0f || sp.repeat_penalty > 1.0f);
+  const bool stochastic = sp.is_stochastic();
   const bool use_eagle3 = eagle3.is_loaded() && !cfg.exact_f32;
   const bool use_dflash = !use_eagle3 && dflash.is_loaded() && !cfg.exact_f32;
   const bool use_mtp = !use_eagle3 && !use_dflash && mtp.is_loaded() && !cfg.exact_f32;
-  const bool use_tree = use_mtp && tree_nodes > 1 && (tree_mode == 1 || (tree_mode == 0 && stochastic));
+  const bool use_tree = use_mtp && !cfg.kv_fp16 && tree_nodes > 1 && (tree_mode == 1 || (tree_mode == 0 && stochastic));
   std::printf("[g4x-cli] Prompt tokens: %zu | mode=%s%s%s\n",
               ids.size(), cfg.exact_f32 ? "EXACT-F32" : "FAST-A8",
               use_eagle3 ? (stochastic ? " + EAGLE3-STOCH" : " + EAGLE3")
@@ -237,7 +241,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> drafts, verify_in, verify_pred;
     std::vector<g4x::SparseDist> q_dists;
     while (static_cast<int>(out_ids.size()) < max_tokens) {
-      if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+      if (tok.is_stop_id(next_tok)) break;
       print_tok(next_tok);
       const int rem = max_tokens - static_cast<int>(out_ids.size());
       if (rem <= 0) break;
@@ -261,7 +265,7 @@ int main(int argc, char** argv) {
         bool hit_eos = false;
         for (int a = 0; a < vr.accepted; ++a) {
           const int32_t tid = drafts[static_cast<size_t>(a)];
-          if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+          if (tok.is_stop_id(tid)) { hit_eos = true; break; }
           print_tok(tid);
           if (static_cast<int>(out_ids.size()) >= max_tokens) break;
         }
@@ -291,7 +295,7 @@ int main(int argc, char** argv) {
       bool hit_eos = false;
       while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
         const int32_t tid = drafts[static_cast<size_t>(acc)];
-        if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+        if (tok.is_stop_id(tid)) { hit_eos = true; break; }
         print_tok(tid);
         ++acc;
         if (static_cast<int>(out_ids.size()) >= max_tokens) break;
@@ -307,7 +311,7 @@ int main(int argc, char** argv) {
     std::vector<g4x::SparseDist> q_dists;
     g4x::DFlashBlockController df_ctrl(dflash_block, 3);
     while (static_cast<int>(out_ids.size()) < max_tokens) {
-      if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+      if (tok.is_stop_id(next_tok)) break;
       print_tok(next_tok);
       const int rem = max_tokens - static_cast<int>(out_ids.size());
       if (rem <= 0) break;
@@ -333,7 +337,7 @@ int main(int argc, char** argv) {
         bool hit_eos = false;
         for (int a = 0; a < vr.accepted; ++a) {
           const int32_t tid = drafts[static_cast<size_t>(a)];
-          if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+          if (tok.is_stop_id(tid)) { hit_eos = true; break; }
           print_tok(tid);
           if (static_cast<int>(out_ids.size()) >= max_tokens) break;
         }
@@ -363,7 +367,7 @@ int main(int argc, char** argv) {
       bool hit_eos = false;
       while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
         const int32_t tid = drafts[static_cast<size_t>(acc)];
-        if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+        if (tok.is_stop_id(tid)) { hit_eos = true; break; }
         print_tok(tid);
         ++acc;
         if (static_cast<int>(out_ids.size()) >= max_tokens) break;
@@ -377,7 +381,7 @@ int main(int argc, char** argv) {
     }
   } else if (!use_mtp) {
     for (int g = 0; g < max_tokens; ++g) {
-      if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+      if (tok.is_stop_id(next_tok)) break;
       print_tok(next_tok);
       if (!engine.step_token(next_tok, pos++, true, &next_tok, &max_logit, &err,
                              stochastic ? &sp : nullptr, stochastic ? &seed : nullptr,
@@ -392,7 +396,7 @@ int main(int argc, char** argv) {
     std::vector<int32_t> drafts, verify_in, verify_pred;
     std::vector<g4x::SparseDist> q_dists;
     while (static_cast<int>(out_ids.size()) < max_tokens) {
-      if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+      if (tok.is_stop_id(next_tok)) break;
       print_tok(next_tok);
       const int rem = max_tokens - static_cast<int>(out_ids.size());
       if (rem <= 0) break;
@@ -433,7 +437,7 @@ int main(int argc, char** argv) {
           ++total_steps;
           bool hit_eos = false;
           for (int32_t tid : acc_toks) {
-            if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+            if (tok.is_stop_id(tid)) { hit_eos = true; break; }
             print_tok(tid);
             if (static_cast<int>(out_ids.size()) >= max_tokens) break;
           }
@@ -466,7 +470,7 @@ int main(int argc, char** argv) {
         bool hit_eos = false;
         for (int a = 0; a < vr.accepted; ++a) {
           const int32_t tid = drafts[static_cast<size_t>(a)];
-          if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+          if (tok.is_stop_id(tid)) { hit_eos = true; break; }
           print_tok(tid);
           if (static_cast<int>(out_ids.size()) >= max_tokens) break;
         }
@@ -508,7 +512,7 @@ int main(int argc, char** argv) {
       bool hit_eos = false;
       while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
         const int32_t tid = drafts[static_cast<size_t>(acc)];
-        if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+        if (tok.is_stop_id(tid)) { hit_eos = true; break; }
         print_tok(tid);
         ++acc;
         if (static_cast<int>(out_ids.size()) >= max_tokens) break;
@@ -544,5 +548,15 @@ int main(int argc, char** argv) {
                 static_cast<long long>(p.moespec_dropped));
   }
   std::printf("\n");
+  if (cfg.profile) {
+    const double denom = std::max<double>(1.0, static_cast<double>(total_steps ? total_steps : out_ids.size()));
+    std::printf(
+        "[g4x-prof] total=%.1f ms (%lld steps) | attn_proj=%.1f attn_kv=%.1f router=%.1f "
+        "mlp=%.1f gpu_exp=%.1f cpu_exp=%.1f combine=%.1f lm=%.1f ms (per-step: kv=%.2f gpu=%.2f cpu=%.2f lm=%.2f)\n",
+        dec_ms, static_cast<long long>(total_steps ? total_steps : out_ids.size()),
+        p.attn_proj_ms, p.attn_kv_ms, p.router_ms, p.shared_mlp_ms,
+        p.gpu_exp_ms, p.cpu_exp_wall_ms, p.combine_ms, p.lm_head_ms,
+        p.attn_kv_ms / denom, p.gpu_exp_ms / denom, p.cpu_exp_wall_ms / denom, p.lm_head_ms / denom);
+  }
   return 0;
 }

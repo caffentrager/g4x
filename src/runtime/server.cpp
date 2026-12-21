@@ -181,15 +181,61 @@ bool read_http_request(int fd, HttpRequest& req) {
   return true;
 }
 
+std::string_view trim_ws(std::string_view s) {
+  auto is_ws = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+  while (!s.empty() && is_ws(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+  while (!s.empty() && is_ws(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+  return s;
+}
+
+std::string strip_gemma4_thinking(std::string_view s) {
+  std::string out;
+  size_t pos = 0;
+  const std::string_view close_tag = "<channel|>";
+  const std::string_view open_tag = "<|channel>";
+  while (pos < s.size()) {
+    const size_t cpos = s.find(close_tag, pos);
+    const std::string_view part = (cpos == std::string_view::npos) ? s.substr(pos) : s.substr(pos, cpos - pos);
+    const size_t opos = part.find(open_tag);
+    if (opos != std::string_view::npos) {
+      out.append(part.data(), opos);
+    } else {
+      out.append(part.data(), part.size());
+    }
+    if (cpos == std::string_view::npos) break;
+    pos = cpos + close_tag.size();
+  }
+  const std::string_view tv = trim_ws(out);
+  return std::string(tv.data(), tv.size());
+}
+
 // Render OpenAI messages[] into Gemma 4 chat template (also extracts any image_url items!)
-// Matches official Gemma 4 chat_template.jinja: preserves leading AND trailing system/developer turns.
+// Matches official Gemma 4 chat_template.jinja: trims message content, strips thinking blocks
+// from historical assistant turns (no fake empty thought channels), preserves trailing system turns.
+// If the final message is a trailing system/developer turn (e.g. lorebook appended at end) preceded by
+// earlier messages, writes its byte offset into `out_trailing_sys_byte_off` for SWA KV checkpointing.
 std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable_thinking,
-                                   std::vector<std::string>* out_image_urls = nullptr) {
+                                   std::vector<std::string>* out_image_urls = nullptr,
+                                   size_t* out_trailing_sys_byte_off = nullptr) {
+  if (out_trailing_sys_byte_off) *out_trailing_sys_byte_off = 0;
   std::string out = "<bos>";
   bool emitted_think_header = false;
   bool first_role_checked = false;
 
-  for (const auto& m : msgs.arr_val) {
+  size_t last_valid_idx = msgs.arr_val.size();
+  for (size_t idx = msgs.arr_val.size(); idx > 0; --idx) {
+    const auto& m = msgs.arr_val[idx - 1];
+    if (m.is_object()) {
+      const auto* r_v = m.find("role");
+      if (r_v && r_v->is_string()) { last_valid_idx = idx - 1; break; }
+    }
+  }
+
+  size_t valid_seen = 0;
+  std::string prev_role;
+  bool open_model_turn = false;
+  for (size_t idx = 0; idx < msgs.arr_val.size(); ++idx) {
+    const auto& m = msgs.arr_val[idx];
     if (!m.is_object()) continue;
     const auto* r_v = m.find("role");
     const auto* c_v = m.find("content");
@@ -203,8 +249,19 @@ std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable
         emitted_think_header = true;
       }
     }
+    if (open_model_turn && role != "assistant") {
+      out += "<turn|>\n";
+      open_model_turn = false;
+    }
+    if (out_trailing_sys_byte_off && idx == last_valid_idx && valid_seen > 0 &&
+        (role == "system" || role == "developer")) {
+      *out_trailing_sys_byte_off = out.size();
+    }
+    const bool is_leading = (valid_seen == 0);
+    ++valid_seen;
 
     // Extract text and image_url parts from string content or OpenAI content-part array
+    // matching official Gemma 4 chat_template.jinja exact trimming & joining rules.
     std::string content;
     if (c_v && c_v->is_string()) {
       content = c_v->str_val;
@@ -228,34 +285,57 @@ std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable
         }
         const auto* tv = part.find("text");
         if (tv && tv->is_string()) {
-          if (!content.empty()) content += "\n";
-          content += tv->str_val;
+          if (role == "assistant") {
+            content += strip_gemma4_thinking(tv->str_val);
+          } else {
+            const std::string_view sv = trim_ws(tv->str_val);
+            content.append(sv.data(), sv.size());
+            if (is_leading && (role == "system" || role == "developer")) content += ' ';
+          }
         }
       }
     }
 
-    if (role == "system" || role == "developer") {
+    if (is_leading && (role == "system" || role == "developer")) {
       out += "<|turn>system\n";
       if (enable_thinking && !emitted_think_header) {
         out += "<|think|>\n";
         emitted_think_header = true;
       }
-      out += content;
-      out += "<turn|>\n";
-    } else if (role == "user") {
-      out += "<|turn>user\n";
-      out += content;
+      if (c_v && c_v->is_string()) {
+        const std::string_view tv = trim_ws(content);
+        out.append(tv.data(), tv.size());
+      } else {
+        out += content;
+      }
       out += "<turn|>\n";
     } else if (role == "assistant") {
-      out += "<|turn>model\n<|channel>thought\n<channel|>";
-      out += content;
+      if (!open_model_turn) {
+        out += "<|turn>model\n";
+        open_model_turn = true;
+      }
+      if (c_v && c_v->is_string()) {
+        out += strip_gemma4_thinking(content);
+      } else {
+        out += content;
+      }
+    } else {
+      out += "<|turn>" + role + "\n";
+      if (c_v && c_v->is_string()) {
+        const std::string_view tv = trim_ws(content);
+        out.append(tv.data(), tv.size());
+      } else {
+        out += content;
+      }
       out += "<turn|>\n";
     }
+    prev_role = role;
+  }
+  if (open_model_turn) {
+    out += "<turn|>\n";
   }
   out += "<|turn>model\n";
-  if (enable_thinking) {
-    out += "<|channel>thought\n";
-  } else {
+  if (!enable_thinking) {
     out += "<|channel>thought\n<channel|>";
   }
   return out;
@@ -482,9 +562,18 @@ int main(int argc, char** argv) {
               eagle3.is_loaded() ? "ON" : "OFF");
   std::fflush(stdout);
 
-  // Persistent KV prefix cache state across multi-turn requests
+  // Persistent KV prefix cache state across multi-turn requests (plus zero-VRAM SWA ring checkpoint)
   std::vector<int32_t> cached_tokens;
   size_t kv_written_max = 0;
+  size_t swa_valid_min = 0;
+  auto note_kv_written = [&](size_t end_pos) {
+    if (end_pos > kv_written_max) kv_written_max = end_pos;
+    if (kv_written_max > static_cast<size_t>(g4x::spec::kSwaKvCap)) {
+      swa_valid_min = std::max(swa_valid_min, kv_written_max - static_cast<size_t>(g4x::spec::kSwaKvCap));
+    }
+  };
+  g4x::Gemma4Engine::SwaKvSnapshot swa_ckpt;
+  std::vector<int32_t> swa_ckpt_tokens;
   uint64_t req_seq = 0;
 
   while (!g_stop_server.load(std::memory_order_relaxed)) {
@@ -574,10 +663,20 @@ int main(int argc, char** argv) {
         sp.top_p = static_cast<float>(v->as_double());
       if (const auto* v = root.find("top_k"); v && v->is_number())
         sp.top_k = static_cast<int>(v->as_double());
+      if (const auto* v = root.find("min_p"); v && v->is_number())
+        sp.min_p = static_cast<float>(v->as_double());
       if (const auto* v = root.find("repeat_penalty"); v && v->is_number())
         sp.repeat_penalty = static_cast<float>(v->as_double());
       else if (const auto* v2 = root.find("repetition_penalty"); v2 && v2->is_number())
         sp.repeat_penalty = static_cast<float>(v2->as_double());
+      if (const auto* v = root.find("presence_penalty"); v && v->is_number())
+        sp.presence_penalty = static_cast<float>(v->as_double());
+      if (const auto* v = root.find("frequency_penalty"); v && v->is_number())
+        sp.frequency_penalty = static_cast<float>(v->as_double());
+      if (const auto* v = root.find("penalty_last_n"); v && v->is_number())
+        sp.repeat_last_n = std::max(0, static_cast<int>(v->as_double()));
+      else if (const auto* v2 = root.find("repeat_last_n"); v2 && v2->is_number())
+        sp.repeat_last_n = std::max(0, static_cast<int>(v2->as_double()));
 
       bool stream = false;
       if (const auto* v = root.find("stream"); v && v->is_bool()) stream = v->bool_val;
@@ -603,15 +702,26 @@ int main(int argc, char** argv) {
       }
 
       std::vector<std::string> image_urls;
-      const std::string prompt_str = render_gemma4_messages(*msgs, enable_thinking, &image_urls);
+      size_t trailing_sys_byte_off = 0;
+      const std::string prompt_str =
+          render_gemma4_messages(*msgs, enable_thinking, &image_urls, &trailing_sys_byte_off);
       std::vector<int32_t> prompt_ids;
+      size_t stable_prefix_len = 0;
       std::vector<std::vector<float>> img_embs;
       std::vector<g4x::Gemma4Engine::ImageSpan> img_spans;
       bool img_err = false;
       std::string img_err_msg;
 
       if (image_urls.empty()) {
-        prompt_ids = tok.encode(prompt_str, false);
+        if (trailing_sys_byte_off > 0 && trailing_sys_byte_off < prompt_str.size()) {
+          // Exact tokenization boundary (trailing system turn starts with added token "<|turn>").
+          prompt_ids = tok.encode(std::string_view(prompt_str).substr(0, trailing_sys_byte_off), false);
+          stable_prefix_len = prompt_ids.size();
+          const auto tail_ids = tok.encode(std::string_view(prompt_str).substr(trailing_sys_byte_off), false);
+          prompt_ids.insert(prompt_ids.end(), tail_ids.begin(), tail_ids.end());
+        } else {
+          prompt_ids = tok.encode(prompt_str, false);
+        }
       } else {
         const std::string marker = "\x1eG4XIMG\x1e";
         size_t cur = 0, img_i = 0;
@@ -676,17 +786,37 @@ int main(int argc, char** argv) {
       }
       max_tokens = std::min(max_tokens, cfg.max_ctx - static_cast<int>(prompt_ids.size()) - 1);
 
-      // SWA-safe KV prefix cache reuse (disabled on multimodal, DFlash, or EAGLE-3 requests)
+      // SWA-safe KV prefix cache reuse (with zero-VRAM SWA ring checkpoint restore for trailing system turns)
       size_t lcp = 0;
+      bool restored_ckpt = false;
       if (img_spans.empty() && !dflash.is_loaded() && !eagle3.is_loaded()) {
         const size_t lim = std::min(cached_tokens.size(), prompt_ids.size());
         while (lcp < lim && cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
         if (lcp > 0) {
-          const bool swa_safe = (kv_written_max <= static_cast<size_t>(g4x::spec::kSwaKvCap)) ||
-                                (kv_written_max - lcp <= static_cast<size_t>(g4x::spec::kSwaKvCap - g4x::spec::kSwaWindow));
+          const size_t need_min = (lcp > static_cast<size_t>(g4x::spec::kSwaWindow))
+                                      ? (lcp - static_cast<size_t>(g4x::spec::kSwaWindow))
+                                      : 0;
+          const bool swa_safe = (need_min >= swa_valid_min) &&
+                                ((kv_written_max <= static_cast<size_t>(g4x::spec::kSwaKvCap)) ||
+                                 (need_min >= kv_written_max - static_cast<size_t>(g4x::spec::kSwaKvCap)));
           if (!swa_safe) lcp = 0;
         }
         if (lcp >= prompt_ids.size()) lcp = prompt_ids.size() - 1;
+
+        // If SWA ring wrapped past `lcp`, check if our host-RAM SWA checkpoint matches a longer stable prefix!
+        if (swa_ckpt.pos > 0 && static_cast<size_t>(swa_ckpt.pos) == swa_ckpt_tokens.size() &&
+            swa_ckpt_tokens.size() < prompt_ids.size() && swa_ckpt_tokens.size() > lcp) {
+          if (std::equal(swa_ckpt_tokens.begin(), swa_ckpt_tokens.end(), prompt_ids.begin())) {
+            if (engine.restore_swa_kv_snapshot(swa_ckpt)) {
+              lcp = swa_ckpt_tokens.size();
+              kv_written_max = lcp;
+              swa_valid_min = (lcp > static_cast<size_t>(g4x::spec::kSwaWindow))
+                                  ? (lcp - static_cast<size_t>(g4x::spec::kSwaWindow))
+                                  : 0;
+              restored_ckpt = true;
+            }
+          }
+        }
       }
       if (lcp == 0) {
         engine.reset_kv();
@@ -694,20 +824,51 @@ int main(int argc, char** argv) {
         if (dflash.is_loaded()) dflash.reset_kv();
         if (mtp.is_loaded()) mtp.reset_stochastic_ema();
         kv_written_max = 0;
+        swa_valid_min = 0;
+        swa_ckpt.pos = 0;
+        swa_ckpt_tokens.clear();
+      } else if (lcp < static_cast<size_t>(swa_ckpt.pos)) {
+        // Upcoming prefill will overwrite Global KV positions >= lcp, so invalidate any deeper checkpoint.
+        swa_ckpt.pos = 0;
+        swa_ckpt_tokens.clear();
       }
 
       const auto tp0 = std::chrono::steady_clock::now();
       int32_t next_tok = 0;
       const int n_eval = static_cast<int>(prompt_ids.size() - lcp);
       cur_prefill_toks = prompt_ids.data();
-      const bool pp_ok = img_spans.empty()
-          ? engine.prefill_tokens(prompt_ids.data() + lcp, n_eval, static_cast<int>(lcp), &next_tok, nullptr, &err)
-          : engine.prefill_multimodal(prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0,
-                                      img_spans, &next_tok, nullptr, &err);
+      bool pp_ok = false;
+      const bool want_ckpt = img_spans.empty() && !dflash.is_loaded() && !eagle3.is_loaded() &&
+                             stable_prefix_len >= 512 && stable_prefix_len < prompt_ids.size() &&
+                             (prompt_ids.size() - stable_prefix_len) >= 128 && lcp < stable_prefix_len;
+      if (!img_spans.empty()) {
+        pp_ok = engine.prefill_multimodal(prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0,
+                                          img_spans, &next_tok, nullptr, &err);
+      } else if (want_ckpt) {
+        const int n_pre = static_cast<int>(stable_prefix_len - lcp);
+        const int n_suf = static_cast<int>(prompt_ids.size() - stable_prefix_len);
+        pp_ok = engine.prefill_tokens(prompt_ids.data() + lcp, n_pre, static_cast<int>(lcp),
+                                      nullptr, nullptr, &err, /*compute_last_logits=*/false);
+        if (pp_ok && engine.save_swa_kv_snapshot(static_cast<int>(stable_prefix_len), swa_ckpt)) {
+          swa_ckpt_tokens.assign(prompt_ids.begin(),
+                                 prompt_ids.begin() + static_cast<ptrdiff_t>(stable_prefix_len));
+        }
+        if (pp_ok) {
+          pp_ok = engine.prefill_tokens(prompt_ids.data() + stable_prefix_len, n_suf,
+                                        static_cast<int>(stable_prefix_len),
+                                        &next_tok, nullptr, &err, /*compute_last_logits=*/true);
+        }
+      } else {
+        pp_ok = engine.prefill_tokens(prompt_ids.data() + lcp, n_eval, static_cast<int>(lcp),
+                                      &next_tok, nullptr, &err);
+      }
       cur_prefill_toks = nullptr;
       if (!pp_ok) {
         cached_tokens.clear();
         kv_written_max = 0;
+        swa_valid_min = 0;
+        swa_ckpt.pos = 0;
+        swa_ckpt_tokens.clear();
         send_json_response(cfd, 500, "Internal Server Error",
                            "{\"error\":{\"message\":\"Prefill failed: " + json_escape(err) + "\"}}");
         ::close(cfd);
@@ -717,9 +878,11 @@ int main(int argc, char** argv) {
         cached_tokens = prompt_ids;
       } else {
         cached_tokens.clear();  // don't cache raw <|image|> placeholder tokens across turns
+        swa_ckpt.pos = 0;
+        swa_ckpt_tokens.clear();
       }
-      kv_written_max = std::max(kv_written_max, prompt_ids.size());
-      const bool stochastic = (sp.temperature > 0.0f || sp.repeat_penalty > 1.0f);
+      note_kv_written(prompt_ids.size());
+      const bool stochastic = sp.is_stochastic();
       if (stochastic) {
         next_tok = engine.sample_last_logits(sp, rng, prompt_ids);
       }
@@ -761,7 +924,7 @@ int main(int argc, char** argv) {
       int64_t total_drafted = 0, total_accepted = 0;
 
       auto emit_token = [&](int32_t tid) -> bool {
-        if (tid == tok.eos_id() || tid == tok.turn_end_id()) {
+        if (tok.is_stop_id(tid)) {
           finish_reason = "stop";
           return false;
         }
@@ -837,7 +1000,7 @@ int main(int argc, char** argv) {
             g4x::StochasticVerifyResult vr;
             if (!engine.step_batch_verify_stochastic(
                     verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, rng, all_ids, vr, &err)) {
-              cached_tokens.clear(); kv_written_max = 0; break;
+              cached_tokens.clear(); kv_written_max = 0; swa_valid_min = 0; swa_ckpt.pos = 0; swa_ckpt_tokens.clear(); break;
             }
             bool keep_going = true;
             for (int a = 0; a < vr.accepted; ++a) {
@@ -861,7 +1024,7 @@ int main(int argc, char** argv) {
           for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
           verify_pred.resize(static_cast<size_t>(R));
           if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
-            cached_tokens.clear(); kv_written_max = 0; break;
+            cached_tokens.clear(); kv_written_max = 0; swa_ckpt.pos = 0; swa_ckpt_tokens.clear(); break;
           }
           int acc = 0;
           bool keep_going = true;
@@ -899,7 +1062,7 @@ int main(int argc, char** argv) {
             g4x::StochasticVerifyResult vr;
             if (!engine.step_batch_verify_stochastic(
                     verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, rng, all_ids, vr, &err)) {
-              cached_tokens.clear(); kv_written_max = 0; break;
+              cached_tokens.clear(); kv_written_max = 0; swa_valid_min = 0; swa_ckpt.pos = 0; swa_ckpt_tokens.clear(); break;
             }
             bool keep_going = true;
             for (int a = 0; a < vr.accepted; ++a) {
@@ -923,7 +1086,7 @@ int main(int argc, char** argv) {
           for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
           verify_pred.resize(static_cast<size_t>(R));
           if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
-            cached_tokens.clear(); kv_written_max = 0; break;
+            cached_tokens.clear(); kv_written_max = 0; swa_ckpt.pos = 0; swa_ckpt_tokens.clear(); break;
           }
           int acc = 0;
           bool keep_going = true;
@@ -948,10 +1111,13 @@ int main(int argc, char** argv) {
                                  stochastic ? &all_ids : nullptr)) {
             cached_tokens.clear();
             kv_written_max = 0;
+            swa_valid_min = 0;
+            swa_ckpt.pos = 0;
+            swa_ckpt_tokens.clear();
             break;
           }
           cached_tokens.push_back(fed_tok);
-          kv_written_max = std::max(kv_written_max, static_cast<size_t>(pos));
+          note_kv_written(static_cast<size_t>(pos));
         }
       } else {
         int tap_row_idx = 0;
@@ -967,7 +1133,8 @@ int main(int argc, char** argv) {
           const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
           const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
 
-          if ((tree_mode == 1 || (tree_mode == 0 && stochastic)) && tree_nodes > 1 && !(use_prompt_lookup && pl_cooldown == 0)) {
+          if (!cfg.kv_fp16 && !cfg.exact_f32 && (tree_mode == 1 || (tree_mode == 0 && stochastic)) &&
+              tree_nodes > 1 && !(use_prompt_lookup && pl_cooldown == 0)) {
             const int eff_nodes = std::min({tree_nodes, g4x::spec::kMaxVerifyRows, rem + 1});
             if (eff_nodes >= 2) {
               g4x::SpecTree tree;
@@ -988,10 +1155,13 @@ int main(int argc, char** argv) {
               if (!ok) {
                 cached_tokens.clear();
                 kv_written_max = 0;
+                swa_valid_min = 0;
+                swa_ckpt.pos = 0;
+                swa_ckpt_tokens.clear();
                 break;
               }
               total_drafted += (tree.n_nodes - 1);
-              kv_written_max = std::max(kv_written_max, static_cast<size_t>(pos + tree.n_nodes));
+              note_kv_written(static_cast<size_t>(pos + tree.n_nodes));
               cached_tokens.push_back(next_tok);
               bool keep_going = true;
               for (int32_t dtok : acc_toks) {
@@ -1022,9 +1192,12 @@ int main(int argc, char** argv) {
                     verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, rng, all_ids, vr, &err)) {
               cached_tokens.clear();
               kv_written_max = 0;
+              swa_valid_min = 0;
+              swa_ckpt.pos = 0;
+              swa_ckpt_tokens.clear();
               break;
             }
-            kv_written_max = std::max(kv_written_max, static_cast<size_t>(pos + R));
+            note_kv_written(static_cast<size_t>(pos + R));
             cached_tokens.push_back(verify_in[0]);
 
             bool keep_going = true;
@@ -1067,9 +1240,12 @@ int main(int argc, char** argv) {
           if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
             cached_tokens.clear();
             kv_written_max = 0;
+            swa_valid_min = 0;
+            swa_ckpt.pos = 0;
+            swa_ckpt_tokens.clear();
             break;
           }
-          kv_written_max = std::max(kv_written_max, static_cast<size_t>(pos + R));
+          note_kv_written(static_cast<size_t>(pos + R));
           cached_tokens.push_back(verify_in[0]);
 
           int acc = 0;
@@ -1097,13 +1273,17 @@ int main(int argc, char** argv) {
 
       if (stream) {
         if (client_alive && full_text.size() > emitted_bytes) {
-          const std::string_view rem_txt(full_text.data() + emitted_bytes, full_text.size() - emitted_bytes);
-          std::string chunk =
-              "data: {\"id\":\"" + comp_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
-              std::to_string(created_ts) + ",\"model\":\"" + esc_model +
-              "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + json_escape(rem_txt) +
-              "\"},\"finish_reason\":null}]}\n\n";
-          client_alive = send_all(cfd, chunk);
+          const std::string_view raw_rem(full_text.data() + emitted_bytes, full_text.size() - emitted_bytes);
+          const size_t ok_len = utf8_complete_len(raw_rem);
+          if (ok_len > 0) {
+            const std::string_view rem_txt = raw_rem.substr(0, ok_len);
+            std::string chunk =
+                "data: {\"id\":\"" + comp_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+                std::to_string(created_ts) + ",\"model\":\"" + esc_model +
+                "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" + json_escape(rem_txt) +
+                "\"},\"finish_reason\":null}]}\n\n";
+            client_alive = send_all(cfd, chunk);
+          }
         }
         if (client_alive) {
           const double pp_tps = (pp_ms > 0.0) ? (n_eval * 1000.0 / pp_ms) : 0.0;
@@ -1135,7 +1315,8 @@ int main(int argc, char** argv) {
             "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"",
             comp_id.c_str(), created_ts, esc_model.c_str());
         body += head;
-        body += json_escape(full_text);
+        const size_t valid_utf8_len = utf8_complete_len(full_text);
+        body += json_escape(std::string_view(full_text.data(), valid_utf8_len));
         char tail[1024];
         std::snprintf(
             tail, sizeof(tail),
@@ -1152,9 +1333,10 @@ int main(int argc, char** argv) {
       }
 
       const double dec_tps = (dec_ms > 0.0) ? (gen_ids.size() * 1000.0 / dec_ms) : 0.0;
-      std::printf("[g4x-serve] #%llu %s pt=%zu (hit=%zu eval=%d %.1fms) gen=%zu (%.2f tok/s) %s\n",
+      std::printf("[g4x-serve] #%llu %s pt=%zu (hit=%zu%s eval=%d %.1fms) gen=%zu (%.2f tok/s) %s\n",
                   static_cast<unsigned long long>(req_seq),
-                  stream ? "SSE" : "JSON", prompt_ids.size(), lcp, n_eval, pp_ms,
+                  stream ? "SSE" : "JSON", prompt_ids.size(), lcp,
+                  restored_ckpt ? ":ckpt" : "", n_eval, pp_ms,
                   gen_ids.size(), dec_tps, use_mtp ? "MTP" : (stochastic ? "SAMPLE" : "GREEDY"));
       std::fflush(stdout);
       ::close(cfd);

@@ -287,14 +287,17 @@ __global__ void causal_gqa_i8_kernel(const float* __restrict__ q,
                                      const __half* __restrict__ k_sc,
                                      const int8_t* __restrict__ v_i8,
                                      const __half* __restrict__ v_sc,
-                                     int pos, int kv_cap, int n_q, int n_kv, int hd,
+                                     int pos, int kv_cap, int min_kv_pos,
+                                     int n_q, int n_kv, int hd,
                                      float scale, float* __restrict__ out) {
   const int qh = blockIdx.x;
   const int g = n_q / n_kv;
   const int kvh = qh / g;
   const int tid = threadIdx.x;  // 0..255
   const int lane = tid & 31, wid = tid >> 5;
-  const int start = (pos + 1 > kv_cap) ? (pos + 1 - kv_cap) : 0;
+  int start = (pos + 1 > kv_cap) ? (pos + 1 - kv_cap) : 0;
+  if (min_kv_pos > start) start = min_kv_pos;
+  if (start > pos) start = pos;
 
   constexpr int kWarps = 8;
   __shared__ float sm_s[kWarps];
@@ -567,9 +570,10 @@ void launch_causal_gqa_i8(const float* d_q,
                           const int8_t* d_k_i8, const __half* d_k_sc,
                           const int8_t* d_v_i8, const __half* d_v_sc,
                           int pos, int kv_cap, int n_q, int n_kv, int hd,
-                          float scale, float* d_out, cudaStream_t s) {
+                          float scale, float* d_out, cudaStream_t s,
+                          int min_kv_pos) {
   causal_gqa_i8_kernel<<<n_q, hd, 0, s>>>(
-      d_q, d_k_i8, d_k_sc, d_v_i8, d_v_sc, pos, kv_cap, n_q, n_kv, hd, scale, d_out);
+      d_q, d_k_i8, d_k_sc, d_v_i8, d_v_sc, pos, kv_cap, min_kv_pos, n_q, n_kv, hd, scale, d_out);
 }
 
 void launch_quantize_q8_1_batch(const float* d_x, int R, int K,

@@ -458,6 +458,29 @@ int main(int argc, char** argv) {
           sig_in_ptr, sig_out_ptr, rng);
     }
 
+    // Auto-discover and verify at least one packed tensor for every CodeType present (t3/t3p5/t4/t5/t6)
+    const g4x::CodeType all_codes[] = {
+        g4x::CodeType::T3, g4x::CodeType::T3P5, g4x::CodeType::T4, g4x::CodeType::T5, g4x::CodeType::T6};
+    for (g4x::CodeType ct : all_codes) {
+      for (const auto& rec : ff.records()) {
+        if (rec.kind != g4x::StorageKind::Packed || rec.code != ct) continue;
+        const auto* sig_in = rec.sign_in_name.empty() ? nullptr : ff.find(rec.sign_in_name);
+        const uint32_t* sig_in_ptr = sig_in ? reinterpret_cast<const uint32_t*>(ff.part_ptr(sig_in->bits)) : nullptr;
+        const uint32_t* sig_out_ptr = rec.has_out_signs ? reinterpret_cast<const uint32_t*>(ff.part_ptr(rec.out_signs)) : nullptr;
+        const char* short_name = (rec.name.size() > 21 && rec.name.compare(0, 21, "model.language_model.") == 0)
+                                     ? (rec.name.c_str() + 21)
+                                     : rec.name.c_str();
+        all_ok &= test_packed_case(
+            pool, short_name, rec.code,
+            static_cast<int>(rec.shape[0]), static_cast<int>(rec.shape[1]),
+            rec.rot_in, rec.rot_out, rec.unit,
+            reinterpret_cast<const uint32_t*>(ff.part_ptr(rec.streams)),
+            reinterpret_cast<const uint16_t*>(ff.part_ptr(rec.s_row)),
+            sig_in_ptr, sig_out_ptr, rng);
+        break;
+      }
+    }
+
     const char* p8_names[] = {
         "model.language_model.layers.0.self_attn.q_proj.weight",
         "model.language_model.layers.0.self_attn.o_proj.weight",
@@ -510,11 +533,14 @@ int main(int argc, char** argv) {
     all_ok &= test_fwht_gpu_cpu(4096, 4096, rng);
     all_ok &= test_fwht_gpu_cpu(8192, 8192, rng);
 
-    // Synthetic Gemma 4 packed shapes (t4 & t5)
-    all_ok &= test_synthetic_packed(pool, "syn_exp_gate_up_t4", g4x::CodeType::T4, 1408, 2816, 256, 64, rng);
-    all_ok &= test_synthetic_packed(pool, "syn_exp_down_t4",    g4x::CodeType::T4, 2816,  704,  64, 128, rng);
-    all_ok &= test_synthetic_packed(pool, "syn_exp_gate_up_t5", g4x::CodeType::T5, 1408, 2816, 256, 64, rng);
-    all_ok &= test_synthetic_packed(pool, "syn_exp_down_t5",    g4x::CodeType::T5, 2816,  704,  64, 128, rng);
+    // Synthetic Gemma 4 packed shapes (t3, t3p5, t4, t5, t6)
+    all_ok &= test_synthetic_packed(pool, "syn_exp_gate_up_t3",   g4x::CodeType::T3,   1408, 2816, 256, 64, rng);
+    all_ok &= test_synthetic_packed(pool, "syn_exp_down_t3p5",    g4x::CodeType::T3P5, 2816,  704,  64, 128, rng);
+    all_ok &= test_synthetic_packed(pool, "syn_exp_gate_up_t4",   g4x::CodeType::T4,   1408, 2816, 256, 64, rng);
+    all_ok &= test_synthetic_packed(pool, "syn_exp_down_t4",      g4x::CodeType::T4,   2816,  704,  64, 128, rng);
+    all_ok &= test_synthetic_packed(pool, "syn_exp_gate_up_t5",   g4x::CodeType::T5,   1408, 2816, 256, 64, rng);
+    all_ok &= test_synthetic_packed(pool, "syn_exp_down_t5",      g4x::CodeType::T5,   2816,  704,  64, 128, rng);
+    all_ok &= test_synthetic_packed(pool, "syn_exp_down_t6",      g4x::CodeType::T6,   2816,  704,  64, 128, rng);
 
     // Synthetic Gemma 4 plain8 shapes
     all_ok &= test_synthetic_plain8("syn_swa_q_proj",   4096, 2816,  256, 128, rng);

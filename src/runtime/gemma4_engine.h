@@ -177,15 +177,30 @@ class Gemma4Engine {
     apex_extra_budget_ = (unc >= 0.65f) ? 2 : ((unc >= 0.40f) ? 1 : 0);
   }
 
-  // Scratch logits buffers for lossless stochastic MTP (reuses d_qkv_raw_ on GPU -> 0 extra VRAM!)
+  // Scratch logits & Split-K attention buffers for MTP (reuses d_qkv_raw_ / d_mlp_out_ -> 0 extra VRAM!)
   float* d_scratch_logits() const { return d_qkv_raw_; }
+  float* d_attn_split_buf() const { return d_attn_split_buf_; }
   float* h_batch_logits_buf() const { return h_batch_logits_; }
 
   // Fast batched prompt prefill for arbitrary prompt length `n_tokens` starting at `pos0`.
-  // Automatically chunks into kMaxPrefillChunk (128) using Tensor Core plain8 + 3-way MoE!
+  // Automatically chunks into kMaxPrefillChunk (1024) or borrowed-VRAM chunks (<=4096).
   bool prefill_tokens(const int32_t* tokens, int n_tokens, int pos0,
                       int32_t* next_token_out, float* max_logit_out = nullptr,
-                      std::string* err = nullptr);
+                      std::string* err = nullptr,
+                      bool compute_last_logits = true);
+
+  // Zero-VRAM-cost host RAM snapshot of the 25 SWA layers' live 1024-token ring window
+  // `[max(0, pos - kSwaWindow) .. pos - 1]` (~101 MiB INT8 / ~51 MiB TQ4, ~5 ms D2H/H2D).
+  // Enables multi-turn KV prefix reuse even when a large trailing system/lorebook turn
+  // exceeds `kSwaKvCap - kSwaWindow` (Global KV is linear up to max_ctx and remains intact).
+  struct SwaKvSnapshot {
+    int pos = 0;
+    bool is_tq = false;
+    bool is_fp16 = false;
+    std::vector<uint8_t> data;
+  };
+  bool save_swa_kv_snapshot(int pos, SwaKvSnapshot& out) const;
+  bool restore_swa_kv_snapshot(const SwaKvSnapshot& snap);
 
   // Phase 9B: Zero-permanent-VRAM bundled 27-layer Gemma 4 Vision Tower + multimodal prefill
   struct ImageSpan {
@@ -505,7 +520,7 @@ class Gemma4Engine {
   static constexpr int kMaxVerifyPairs = 128;
   static constexpr int kMaxPrefillWaves = 16;
   static constexpr int kMaxPrefillTiles = 512;
-  static constexpr int kNumPfTileLists = 17;  // {gu4, gu5, dn4, dn5} x {32,64,128} + gu_q2 x {32,64,128} + dn_q2 x {32,64}
+  static constexpr int kNumPfTileLists = 22;  // {gu4, gu5, dn4, dn5} x {32,64,128} + gu_q2 x {32,64,128} + dn_q2 x {32,64} + gu_any x {32,64,128} + dn_any x {32,64}
   static constexpr int kMaxBorrowPrefillChunk = 4096;
   static constexpr int kStageTokRing = 128;
 
@@ -613,10 +628,25 @@ class Gemma4Engine {
   void promote_worker_loop();
   void drain_all_promotions();
 
-  // Helpers for dynamic LRFU promotion
+  // Helpers for dynamic LRFU promotion & FITQ 1.0 GPU code dispatch
+  static inline uint8_t fitq_gpu_code(CodeType c) {
+    switch (c) {
+      case CodeType::T4:   return 0;
+      case CodeType::T5:   return 1;
+      case CodeType::T6:   return 3;
+      case CodeType::T3P5: return 4;
+      case CodeType::T3:   return 5;
+      default:             return 0;
+    }
+  }
   static int expert_bucket(CodeType gu_c, CodeType dn_c) {
-    const int n5 = (gu_c == CodeType::T5 ? 1 : 0) + (dn_c == CodeType::T5 ? 1 : 0);
-    return n5;  // 0=(t4,t4), 1=(t4,t5), 2=(t5,t5)
+    const CodeSpec* sg = code_spec(gu_c);
+    const CodeSpec* sd = code_spec(dn_c);
+    const int ws = (sg ? sg->W : 32) * 2 + (sd ? sd->W : 32);
+    if (ws <= 96) return 0;   // up to (t4, t4)
+    if (ws <= 112) return 1;  // up to (t5, t4)
+    if (ws <= 128) return 2;  // up to (t5, t5) / (t6, t4)
+    return 4;                 // (t6, t5) / (t6, t6) — bucket 3 stays reserved for Q2_LM
   }
   void poll_async_promote(bool launch_dmas = true, int cur_layer = -1);
   void maybe_promote_expert(int layer, int exp, const int32_t* protected_ids, int n_prot, int min_streak = 2);
