@@ -111,7 +111,9 @@ class Gemma4Engine {
   bool step_batch(const int32_t* tokens, int R, int pos0, int n_logits_tail,
                   int32_t* next_tokens_out, float* max_logits_out = nullptr,
                   std::string* err = nullptr,
-                  float* h_batch_logits_out = nullptr);
+                  float* h_batch_logits_out = nullptr,
+                  const float* h_override_emb = nullptr,
+                  int bidir_start = 0, int bidir_end = 0);
 
   // Speculative verify helper: forwards R (1 <= R <= 8) tokens and writes full softcapped logits[R, V]
   // into `h_logits_out` (pinned host buffer of size >= R * kVocabSize floats), saving `d_tap_rows()`.
@@ -127,6 +129,23 @@ class Gemma4Engine {
   bool prefill_tokens(const int32_t* tokens, int n_tokens, int pos0,
                       int32_t* next_token_out, float* max_logit_out = nullptr,
                       std::string* err = nullptr);
+
+  // Phase 9B: Zero-permanent-VRAM bundled 27-layer Gemma 4 Vision Tower + multimodal prefill
+  struct ImageSpan {
+    int start_idx = 0;   // index into `tokens` (relative to 0)
+    int n_tokens = 0;    // number of soft image tokens
+    const float* emb_2816 = nullptr;
+  };
+  bool encode_image_file(const std::string& path, std::vector<float>& out_emb,
+                         int& out_n_tokens, int& out_proc_w, int& out_proc_h,
+                         double& out_ms, std::string* err = nullptr) const;
+  bool encode_image_bytes(const uint8_t* data, size_t len, std::vector<float>& out_emb,
+                          int& out_n_tokens, int& out_proc_w, int& out_proc_h,
+                          double& out_ms, std::string* err = nullptr) const;
+  bool prefill_multimodal(const int32_t* tokens, int n_tokens, int pos0,
+                          const std::vector<ImageSpan>& images,
+                          int32_t* next_token_out, float* max_logit_out = nullptr,
+                          std::string* err = nullptr);
 
   // Device pointer to post-final-norm hidden states [n_logits_tail, 2816] from last step_token/step_batch.
   const float* d_tap_rows() const { return d_norm_; }

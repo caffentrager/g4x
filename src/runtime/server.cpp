@@ -23,6 +23,7 @@
 #include "runtime/gemma4_engine.h"
 #include "runtime/mtp_drafter.h"
 #include "runtime/tokenizer.h"
+#include "vision/gemma4_vision.h"
 
 namespace {
 
@@ -178,8 +179,9 @@ bool read_http_request(int fd, HttpRequest& req) {
   return true;
 }
 
-// Render OpenAI messages[] into Gemma 4 chat template
-std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable_thinking) {
+// Render OpenAI messages[] into Gemma 4 chat template (also extracts any image_url items!)
+std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable_thinking,
+                                   std::vector<std::string>* out_image_urls = nullptr) {
   std::string out = "<bos>";
   std::string sys_text;
   bool first_user = true;
@@ -191,13 +193,28 @@ std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable
     if (!r_v || !r_v->is_string()) continue;
     const std::string& role = r_v->str_val;
 
-    // Extract text from string content or OpenAI content-part array
+    // Extract text and image_url parts from string content or OpenAI content-part array
     std::string content;
     if (c_v && c_v->is_string()) {
       content = c_v->str_val;
     } else if (c_v && c_v->is_array()) {
       for (const auto& part : c_v->arr_val) {
         if (!part.is_object()) continue;
+        const auto* ty = part.find("type");
+        if (ty && ty->is_string() && (ty->str_val == "image_url" || ty->str_val == "image")) {
+          std::string url;
+          if (const auto* iu = part.find("image_url")) {
+            if (iu->is_string()) url = iu->str_val;
+            else if (iu->is_object()) {
+              if (const auto* u = iu->find("url"); u && u->is_string()) url = u->str_val;
+            }
+          }
+          if (!url.empty() && out_image_urls) {
+            out_image_urls->push_back(std::move(url));
+            content += "\x1eG4XIMG\x1e";
+          }
+          continue;
+        }
         const auto* tv = part.find("text");
         if (tv && tv->is_string()) {
           if (!content.empty()) content += "\n";
@@ -474,8 +491,72 @@ int main(int argc, char** argv) {
         }
       }
 
-      const std::string prompt_str = render_gemma4_messages(*msgs, enable_thinking);
-      const std::vector<int32_t> prompt_ids = tok.encode(prompt_str, false);
+      std::vector<std::string> image_urls;
+      const std::string prompt_str = render_gemma4_messages(*msgs, enable_thinking, &image_urls);
+      std::vector<int32_t> prompt_ids;
+      std::vector<std::vector<float>> img_embs;
+      std::vector<g4x::Gemma4Engine::ImageSpan> img_spans;
+      bool img_err = false;
+      std::string img_err_msg;
+
+      if (image_urls.empty()) {
+        prompt_ids = tok.encode(prompt_str, false);
+      } else {
+        const std::string marker = "\x1eG4XIMG\x1e";
+        size_t cur = 0, img_i = 0;
+        img_embs.resize(image_urls.size());
+        while (cur < prompt_str.size()) {
+          const size_t mp = prompt_str.find(marker, cur);
+          const std::string seg = prompt_str.substr(cur, (mp == std::string::npos) ? std::string::npos : (mp - cur));
+          if (!seg.empty()) {
+            const auto seg_ids = tok.encode(seg, false);
+            prompt_ids.insert(prompt_ids.end(), seg_ids.begin(), seg_ids.end());
+          }
+          if (mp == std::string::npos) break;
+          if (img_i < image_urls.size()) {
+            const std::string& url = image_urls[img_i];
+            int n_soft = 0, pw = 0, ph = 0;
+            double vms = 0.0;
+            bool ok = false;
+            if (url.rfind("data:", 0) == 0) {
+              const size_t comma = url.find(',');
+              if (comma != std::string::npos) {
+                std::vector<uint8_t> raw;
+                if (g4x::vision::decode_base64(url.substr(comma + 1), raw)) {
+                  ok = engine.encode_image_bytes(raw.data(), raw.size(), img_embs[img_i],
+                                                 n_soft, pw, ph, vms, &img_err_msg);
+                } else {
+                  img_err_msg = "Invalid base64 image data";
+                }
+              } else {
+                img_err_msg = "Malformed data URL";
+              }
+            } else if (url.rfind("file://", 0) == 0) {
+              ok = engine.encode_image_file(url.substr(7), img_embs[img_i], n_soft, pw, ph, vms, &img_err_msg);
+            } else {
+              img_err_msg = "Unsupported image_url scheme (use data:...;base64,... or file://...)";
+            }
+            if (!ok) {
+              img_err = true;
+              break;
+            }
+            std::printf("[g4x-serve] Vision encoded %dx%d -> %d soft tokens in %.1f ms\n", pw, ph, n_soft, vms);
+            prompt_ids.push_back(g4x::vision::kBoiTokenId);
+            const int start_idx = static_cast<int>(prompt_ids.size());
+            for (int k = 0; k < n_soft; ++k) prompt_ids.push_back(g4x::vision::kImageTokenId);
+            prompt_ids.push_back(g4x::vision::kEoiTokenId);
+            img_spans.push_back({start_idx, n_soft, img_embs[img_i].data()});
+            ++img_i;
+          }
+          cur = mp + marker.size();
+        }
+      }
+      if (img_err) {
+        send_json_response(cfd, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"Vision error: " + json_escape(img_err_msg) + "\"}}");
+        ::close(cfd);
+        continue;
+      }
       if (prompt_ids.empty() || static_cast<int>(prompt_ids.size()) >= cfg.max_ctx) {
         send_json_response(cfd, 400, "Bad Request",
                            "{\"error\":{\"message\":\"Prompt exceeds max_ctx\"}}");
@@ -484,19 +565,18 @@ int main(int argc, char** argv) {
       }
       max_tokens = std::min(max_tokens, cfg.max_ctx - static_cast<int>(prompt_ids.size()) - 1);
 
-      // SWA-safe KV prefix cache reuse!
-      // Ring buffer preserves positions [kv_written_max - kSwaKvCap .. kv_written_max - 1];
-      // reuse prefix `lcp` iff all SWA window slots [lcp - kSwaWindow .. lcp - 1] remain intact!
+      // SWA-safe KV prefix cache reuse (disabled on multimodal requests so image embeddings stay fresh!)
       size_t lcp = 0;
-      const size_t lim = std::min(cached_tokens.size(), prompt_ids.size());
-      while (lcp < lim && cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
-      if (lcp > 0) {
-        const bool swa_safe = (kv_written_max <= static_cast<size_t>(g4x::spec::kSwaKvCap)) ||
-                              (kv_written_max - lcp <= static_cast<size_t>(g4x::spec::kSwaKvCap - g4x::spec::kSwaWindow));
-        if (!swa_safe) lcp = 0;
+      if (img_spans.empty()) {
+        const size_t lim = std::min(cached_tokens.size(), prompt_ids.size());
+        while (lcp < lim && cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
+        if (lcp > 0) {
+          const bool swa_safe = (kv_written_max <= static_cast<size_t>(g4x::spec::kSwaKvCap)) ||
+                                (kv_written_max - lcp <= static_cast<size_t>(g4x::spec::kSwaKvCap - g4x::spec::kSwaWindow));
+          if (!swa_safe) lcp = 0;
+        }
+        if (lcp >= prompt_ids.size()) lcp = prompt_ids.size() - 1;
       }
-      // Always re-evaluate at least the final prompt token so next_tok & d_tap_rows() are fresh!
-      if (lcp >= prompt_ids.size()) lcp = prompt_ids.size() - 1;
       if (lcp == 0) {
         engine.reset_kv();
         kv_written_max = 0;
@@ -505,8 +585,11 @@ int main(int argc, char** argv) {
       const auto tp0 = std::chrono::steady_clock::now();
       int32_t next_tok = 0;
       const int n_eval = static_cast<int>(prompt_ids.size() - lcp);
-      if (!engine.prefill_tokens(prompt_ids.data() + lcp, n_eval, static_cast<int>(lcp),
-                                 &next_tok, nullptr, &err)) {
+      const bool pp_ok = img_spans.empty()
+          ? engine.prefill_tokens(prompt_ids.data() + lcp, n_eval, static_cast<int>(lcp), &next_tok, nullptr, &err)
+          : engine.prefill_multimodal(prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0,
+                                      img_spans, &next_tok, nullptr, &err);
+      if (!pp_ok) {
         cached_tokens.clear();
         kv_written_max = 0;
         send_json_response(cfd, 500, "Internal Server Error",
@@ -514,7 +597,11 @@ int main(int argc, char** argv) {
         ::close(cfd);
         continue;
       }
-      cached_tokens = prompt_ids;
+      if (img_spans.empty()) {
+        cached_tokens = prompt_ids;
+      } else {
+        cached_tokens.clear();  // don't cache raw <|image|> placeholder tokens across turns
+      }
       kv_written_max = std::max(kv_written_max, prompt_ids.size());
       const bool stochastic = (sp.temperature > 0.0f || sp.repeat_penalty > 1.0f);
       if (stochastic) {

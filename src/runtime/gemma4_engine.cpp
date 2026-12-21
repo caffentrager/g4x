@@ -16,6 +16,7 @@
 #include "g4x/gemma4_ops.h"
 #include "g4x/kernels.h"
 #include "loader/g4x_q4_pack.h"
+#include "vision/gemma4_vision.h"
 #include "loader/json_min.h"
 
 namespace g4x {
@@ -1534,7 +1535,7 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
         d_moe_in_, d_router_tmp_, d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
     if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
 
-    // 4. Router logits + top-8 + async D2H (overlapped with Shared MLP!)
+    // 4. Router logits + top-8 + tiny async D2H (64 B ids+w; d_moe_in_ D2H deferred only if n_cpu > 0!)
     ops::launch_router_logits_topk_gemma4(
         d_router_tmp_, lw.d_router_proj_bf16, lw.d_per_expert_scale,
         1, spec::kHiddenSize, spec::kNumExperts, spec::kTopK,
@@ -1545,8 +1546,6 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
                              cudaMemcpyDeviceToHost, stream_d2h_), "D2H ids");
     cuda_chk(cudaMemcpyAsync(h_top_w_, d_top_w_, spec::kTopK * sizeof(float),
                              cudaMemcpyDeviceToHost, stream_d2h_), "D2H w");
-    cuda_chk(cudaMemcpyAsync(h_moe_in_, d_moe_in_, spec::kHiddenSize * sizeof(float),
-                             cudaMemcpyDeviceToHost, stream_d2h_), "D2H moe_in");
     cuda_chk(cudaEventRecord(ev_moe_in_ready_, stream_d2h_), "rec moe_in");
 
     // 5. Shared MLP in 3 launches: contiguous(gate+up) -> fused(inv_rot+gelu+rot_in_a8) -> down (rotated)!
@@ -1614,6 +1613,10 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
 
     auto tcpu = now();
     if (n_cpu > 0) {
+      // Phase 9A: D2H d_moe_in_ ONLY on layers that actually have CPU misses (GPU MoE already running!)
+      cuda_chk(cudaMemcpyAsync(h_moe_in_, d_moe_in_, spec::kHiddenSize * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream_d2h_), "D2H cond moe_in");
+      cuda_chk(cudaStreamSynchronize(stream_d2h_), "sync cond moe_in");
       if (cpu_sum_inflight_) {
         cuda_chk(cudaEventSynchronize(ev_cpu_sum_sent_), "sync prev cpu_sum");
         cpu_sum_inflight_ = false;
@@ -1766,7 +1769,9 @@ Gemma4Engine::SharedKvView Gemma4Engine::shared_kv_view(int layer) const {
 bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logits_tail,
                               int32_t* next_tokens_out, float* max_logits_out,
                               std::string* err,
-                              float* h_batch_logits_out) {
+                              float* h_batch_logits_out,
+                              const float* h_override_emb,
+                              int bidir_start, int bidir_end) {
   if (R <= 0 || R > spec::kMaxPrefillChunk) {
     if (err) *err = "step_batch R out of range";
     return false;
@@ -1807,12 +1812,16 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
     drain_all_promotions();
   }
 
-  // 1. Embedding lookup on CPU for R tokens + H2D
-  const float emb_scale = std::sqrt(static_cast<float>(spec::kHiddenSize));
-  for (int r = 0; r < R; ++r) {
-    float* dst = h_embed_row_ + static_cast<size_t>(r) * emb_dim_;
-    int8row_lookup_f32_ref(emb_u8_, emb_scale_, tokens[r], emb_dim_, dst);
-    for (int i = 0; i < emb_dim_; ++i) dst[i] *= emb_scale;
+  // 1. Embedding lookup on CPU for R tokens + H2D (or direct multimodal override embeddings)
+  if (h_override_emb != nullptr) {
+    std::memcpy(h_embed_row_, h_override_emb, static_cast<size_t>(R) * emb_dim_ * sizeof(float));
+  } else {
+    const float emb_scale = std::sqrt(static_cast<float>(spec::kHiddenSize));
+    for (int r = 0; r < R; ++r) {
+      float* dst = h_embed_row_ + static_cast<size_t>(r) * emb_dim_;
+      int8row_lookup_f32_ref(emb_u8_, emb_scale_, tokens[r], emb_dim_, dst);
+      for (int i = 0; i < emb_dim_; ++i) dst[i] *= emb_scale;
+    }
   }
   cuda_chk(cudaMemcpyAsync(d_x_, h_embed_row_, static_cast<size_t>(R) * emb_dim_ * sizeof(float),
                            cudaMemcpyHostToDevice, stream_main_), "H2D batch embed");
@@ -1868,7 +1877,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, stream_main_,
         lw.q_proj.out_signs, lw.k_proj.out_signs, lw.is_global ? nullptr : lw.v_proj.out_signs,
         lw.qkv_concat.M, lw.qkv_concat.M);
-    if (lw.is_global && R >= 16 && !cfg_.kv_fp16) {
+    if (lw.is_global && R >= 16 && !cfg_.kv_fp16 && bidir_end <= bidir_start) {
       // Phase 5: 3.95x faster Global k_eq_v FP16 Tensor Core FlashAttention-2 (zero extra VRAM!)
       // Reuse d_mlp_out_ (11 MiB -> tile_cap=5632 V_fp16) and d_moe_in_ (11 MiB -> K_rot + d_m/d_l).
       constexpr int kGlobTileCap = 5632;  // 5632 * 2 * 512 * 2 = 11.0 MiB exact!
@@ -1884,7 +1893,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       ops::launch_gqa_attn_i8(
           d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
           R, spec::kNumHeads, lw.n_kv, lw.hd, pos0, lw.kv_cap, lw.window, lw.is_global,
-          d_attn_out_, nullptr, stream_main_);
+          d_attn_out_, nullptr, stream_main_, nullptr, bidir_start, bidir_end);
     }
     if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_kv_ms += ms_since(tp); tp = now(); }
 
@@ -1910,8 +1919,10 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
                              cudaMemcpyDeviceToHost, stream_d2h_), "D2H batch ids");
     cuda_chk(cudaMemcpyAsync(h_top_w_, d_top_w_, static_cast<size_t>(R) * spec::kTopK * sizeof(float),
                              cudaMemcpyDeviceToHost, stream_d2h_), "D2H batch w");
-    cuda_chk(cudaMemcpyAsync(h_moe_in_, d_moe_in_, static_cast<size_t>(R) * spec::kHiddenSize * sizeof(float),
-                             cudaMemcpyDeviceToHost, stream_d2h_), "D2H batch moe_in");
+    if (!is_verify) {
+      cuda_chk(cudaMemcpyAsync(h_moe_in_, d_moe_in_, static_cast<size_t>(R) * spec::kHiddenSize * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream_d2h_), "D2H batch moe_in");
+    }
     cuda_chk(cudaEventRecord(ev_moe_in_ready_, stream_d2h_), "rec batch moe_in");
     if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.router_ms += ms_since(tp); tp = now(); }
 
@@ -2137,6 +2148,10 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       // Run remaining cold experts on Zen 3 ASM concurrently (L1/L2 weight reuse across routed tokens!)
       if (static_cast<int>(cold_exps.size()) > n_dec_pcie) {
         auto tc0 = now();
+        // Phase 9A: D2H d_moe_in_ ONLY when verify batch actually runs CPU experts!
+        cuda_chk(cudaMemcpyAsync(h_moe_in_, d_moe_in_, static_cast<size_t>(R) * spec::kHiddenSize * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream_d2h_), "D2H cond batch moe_in");
+        cuda_chk(cudaStreamSynchronize(stream_d2h_), "sync cond batch moe_in");
         if (cpu_sum_inflight_) {
           cuda_chk(cudaEventSynchronize(ev_cpu_sum_sent_), "sync prev batch cpu_sum");
           cpu_sum_inflight_ = false;
@@ -2666,6 +2681,94 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
 
   stats_.prof.tokens += R;
   cur_pos_ = pos0 + R;
+  return true;
+}
+
+bool Gemma4Engine::encode_image_file(const std::string& path, std::vector<float>& out_emb,
+                                     int& out_n_tokens, int& out_proc_w, int& out_proc_h,
+                                     double& out_ms, std::string* err) const {
+  vision::VisionResult vr;
+  if (!vision::encode_image_file(ff_, path, vr, err)) return false;
+  out_n_tokens = vr.n_soft_tokens;
+  out_proc_w = vr.proc_w;
+  out_proc_h = vr.proc_h;
+  out_ms = vr.encode_ms;
+  out_emb = std::move(vr.emb_2816);
+  return true;
+}
+
+bool Gemma4Engine::encode_image_bytes(const uint8_t* data, size_t len, std::vector<float>& out_emb,
+                                      int& out_n_tokens, int& out_proc_w, int& out_proc_h,
+                                      double& out_ms, std::string* err) const {
+  vision::VisionResult vr;
+  if (!vision::encode_image_bytes(ff_, data, len, vr, err)) return false;
+  out_n_tokens = vr.n_soft_tokens;
+  out_proc_w = vr.proc_w;
+  out_proc_h = vr.proc_h;
+  out_ms = vr.encode_ms;
+  out_emb = std::move(vr.emb_2816);
+  return true;
+}
+
+bool Gemma4Engine::prefill_multimodal(const int32_t* tokens, int n_tokens, int pos0,
+                                      const std::vector<ImageSpan>& images,
+                                      int32_t* next_token_out, float* max_logit_out,
+                                      std::string* err) {
+  if (images.empty()) {
+    return prefill_tokens(tokens, n_tokens, pos0, next_token_out, max_logit_out, err);
+  }
+  if (n_tokens <= 0 || pos0 < 0 || pos0 + n_tokens > cfg_.max_ctx) {
+    if (err) *err = "prefill_multimodal: invalid length or exceeds max_ctx";
+    return false;
+  }
+  const float emb_scale = std::sqrt(static_cast<float>(spec::kHiddenSize));
+  int off = 0;
+  std::vector<float> chunk_emb;
+  while (off < n_tokens) {
+    int chunk = std::min(spec::kMaxPrefillChunk, n_tokens - off);
+    int b_start = 0, b_end = 0;
+    // Keep any image span completely inside one chunk so bidirectional attention covers all soft tokens!
+    for (const auto& img : images) {
+      const int is0 = img.start_idx;
+      const int is1 = img.start_idx + img.n_tokens;
+      if (is0 >= off && is0 < off + chunk) {
+        if (is1 > off + chunk) {
+          if (is0 > off) chunk = is0 - off;
+          else chunk = std::min(spec::kMaxPrefillChunk, is1 - off);
+        }
+        if (is0 >= off && is1 <= off + chunk) {
+          b_start = pos0 + is0;
+          b_end = pos0 + is1;
+        }
+      }
+    }
+    chunk_emb.resize(static_cast<size_t>(chunk) * emb_dim_);
+    for (int r = 0; r < chunk; ++r) {
+      const int gi = off + r;
+      float* dst = chunk_emb.data() + static_cast<size_t>(r) * emb_dim_;
+      bool replaced = false;
+      for (const auto& img : images) {
+        if (gi >= img.start_idx && gi < img.start_idx + img.n_tokens) {
+          std::memcpy(dst, img.emb_2816 + static_cast<size_t>(gi - img.start_idx) * emb_dim_,
+                      static_cast<size_t>(emb_dim_) * sizeof(float));
+          replaced = true;
+          break;
+        }
+      }
+      if (!replaced) {
+        int8row_lookup_f32_ref(emb_u8_, emb_scale_, tokens[gi], emb_dim_, dst);
+        for (int d = 0; d < emb_dim_; ++d) dst[d] *= emb_scale;
+      }
+    }
+    const bool is_last = (off + chunk == n_tokens);
+    if (!step_batch(tokens + off, chunk, pos0 + off, is_last ? 1 : 0,
+                    is_last ? next_token_out : nullptr,
+                    is_last ? max_logit_out : nullptr, err,
+                    nullptr, chunk_emb.data(), b_start, b_end)) {
+      return false;
+    }
+    off += chunk;
+  }
   return true;
 }
 

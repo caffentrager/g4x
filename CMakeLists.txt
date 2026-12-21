@@ -58,6 +58,8 @@ add_library(g4x_runtime STATIC
   src/loader/g4x_q4_pack.cpp
   src/gpu_ptx/gemma4_ops.cu
   src/gpu_ptx/mtp_kernels.cu
+  src/gpu_ptx/vision_kernels.cu
+  src/vision/gemma4_vision.cpp
   src/runtime/tokenizer.cpp
   src/runtime/gemma4_engine.cpp
   src/runtime/mtp_drafter.cpp
@@ -66,7 +68,7 @@ target_compile_options(g4x_runtime PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=znver3 -mtune=znver3 -mavx2 -mfma -mbmi2 -mf16c -fno-exceptions -Wall -Wextra>
   $<$<COMPILE_LANGUAGE:CUDA>:-O3 --ptxas-options=-v -Xcompiler=-O3,-march=znver3,-fno-exceptions>
 )
-target_link_libraries(g4x_runtime PUBLIC g4x_core)
+target_link_libraries(g4x_runtime PUBLIC g4x_core png16 jpeg)
 set_target_properties(g4x_runtime PROPERTIES CUDA_ARCHITECTURES 86)
 
 add_executable(g4x-cli src/runtime/main_cli.cpp)

@@ -119,7 +119,8 @@ void launch_gqa_attn_i8(const float* d_q,
                         const float* d_k_norm,  // required when k_eq_v == true
                         int R, int n_q, int n_kv, int hd, int kv_end0, int kv_cap, int window, bool k_eq_v,
                         float* d_out, float* d_split_buf, cudaStream_t s,
-                        const int32_t* d_kv_end = nullptr);
+                        const int32_t* d_kv_end = nullptr,
+                        int bidir_start = 0, int bidir_end = 0);
 
 // Phase 5: 3.95x faster Global k_eq_v FlashAttention-2 prefill (R >= 16, zero extra VRAM):
 // Pre-converts INT8 V -> FP16 + one-time __sincosf RoPE K_rot in caller-provided scratch strips

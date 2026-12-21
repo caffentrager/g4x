@@ -667,6 +667,7 @@ __global__ void gqa_attn_i8_swa_kernel(const float* __restrict__ q,
                                        const int8_t* __restrict__ v_i8, const __half* __restrict__ v_sc,
                                        int n_q, int n_kv, int kv_end0, int kv_cap, int window, int n_splits,
                                        const int32_t* __restrict__ d_kv_end,
+                                       int bidir_start, int bidir_end,
                                        float* __restrict__ out, float* __restrict__ split_buf) {
   if (d_kv_end) kv_end0 = *d_kv_end;
   constexpr int kWarps = 4;
@@ -690,7 +691,10 @@ __global__ void gqa_attn_i8_swa_kernel(const float* __restrict__ q,
   float m_w = -FLT_MAX;
   float l_w = 0.0f;
 
-  const int kv_end = kv_end0 + row;
+  int kv_end = kv_end0 + row;
+  if (bidir_end > bidir_start && kv_end >= bidir_start && kv_end < bidir_end) {
+    kv_end = bidir_end - 1;
+  }
   const int t_start = (window > 0 && kv_end >= window) ? (kv_end - window + 1) : 0;
   const int n_tok = kv_end - t_start + 1;
   const int t0 = t_start + (n_tok * sp) / n_splits;
@@ -780,6 +784,7 @@ __global__ void gqa_attn_i8_glob_keqv_kernel(const float* __restrict__ q,
                                              const float* __restrict__ k_norm,
                                              int n_q, int n_kv, int kv_end0, int kv_cap, int n_splits,
                                              const int32_t* __restrict__ d_kv_end,
+                                             int bidir_start, int bidir_end,
                                              float* __restrict__ out, float* __restrict__ split_buf) {
   if (d_kv_end) kv_end0 = *d_kv_end;
   constexpr int kWarps = 4;
@@ -818,7 +823,10 @@ __global__ void gqa_attn_i8_glob_keqv_kernel(const float* __restrict__ q,
   float m_w = -FLT_MAX;
   float l_w = 0.0f;
 
-  const int kv_end = kv_end0 + row;
+  int kv_end = kv_end0 + row;
+  if (bidir_end > bidir_start && kv_end >= bidir_start && kv_end < bidir_end) {
+    kv_end = bidir_end - 1;
+  }
   const int n_tok = kv_end + 1;
   const int t0 = (n_tok * sp) / n_splits;
   const int t1 = (n_tok * (sp + 1)) / n_splits;
@@ -2625,10 +2633,11 @@ void launch_gqa_attn_i8(const float* d_q,
                         const float* d_k_norm,
                         int R, int n_q, int n_kv, int hd, int kv_end0, int kv_cap, int window, bool k_eq_v,
                         float* d_out, float* d_split_buf, cudaStream_t s,
-                        const int32_t* d_kv_end) {
+                        const int32_t* d_kv_end,
+                        int bidir_start, int bidir_end) {
   if (!g_rope_tables_ready) init_rope_tables();
-  // Phase 4E: Ampere sm_86 FP16 Tensor Core FlashAttention-2 for prefill (R >= 16)!
-  if (R >= 16 && d_kv_end == nullptr) {
+  // Phase 4E: Ampere sm_86 FP16 Tensor Core FlashAttention-2 for causal prefill (R >= 16)!
+  if (R >= 16 && d_kv_end == nullptr && bidir_end <= bidir_start) {
     if (k_eq_v && hd == 512 && n_q == 16 && n_kv == 2) {
       const dim3 grid(n_kv, (R + 3) / 4);
       gqa_prefill_glob_keqv_tc_kernel<<<grid, 256, 0, s>>>(
@@ -2651,10 +2660,12 @@ void launch_gqa_attn_i8(const float* d_q,
   const dim3 grid(n_q, R, n_splits);
   if (k_eq_v) {
     gqa_attn_i8_glob_keqv_kernel<<<grid, 128, 0, s>>>(
-        d_q, d_v_i8, d_v_sc, d_k_norm, n_q, n_kv, kv_end0, kv_cap, n_splits, d_kv_end, d_out, d_split_buf);
+        d_q, d_v_i8, d_v_sc, d_k_norm, n_q, n_kv, kv_end0, kv_cap, n_splits, d_kv_end,
+        bidir_start, bidir_end, d_out, d_split_buf);
   } else {
     gqa_attn_i8_swa_kernel<<<grid, 128, 0, s>>>(
-        d_q, d_k_i8, d_k_sc, d_v_i8, d_v_sc, n_q, n_kv, kv_end0, kv_cap, window, n_splits, d_kv_end, d_out, d_split_buf);
+        d_q, d_k_i8, d_k_sc, d_v_i8, d_v_sc, n_q, n_kv, kv_end0, kv_cap, window, n_splits, d_kv_end,
+        bidir_start, bidir_end, d_out, d_split_buf);
   }
   if (n_splits > 1) {
     gqa_split_merge_kernel<<<n_q, 128, 0, s>>>(d_split_buf, hd, n_splits, d_out);

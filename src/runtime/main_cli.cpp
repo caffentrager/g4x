@@ -10,11 +10,13 @@
 #include "runtime/gemma4_engine.h"
 #include "runtime/mtp_drafter.h"
 #include "runtime/tokenizer.h"
+#include "vision/gemma4_vision.h"
 
 int main(int argc, char** argv) {
   g4x::EngineConfig cfg;
   cfg.model_dir = "/home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw";
   std::string mtp_path;
+  std::vector<std::string> image_paths;
   std::string prompt = "Write a concise Python binary_search function.";
   int max_tokens = 128;
   int spec_k = 5;
@@ -37,6 +39,7 @@ int main(int argc, char** argv) {
     else if (a == "--prompt-lookup") use_prompt_lookup = true;
     else if (a == "--no-prompt-lookup") use_prompt_lookup = false;
     else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+    else if (a == "--image" && i + 1 < argc) image_paths.push_back(argv[++i]);
     else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     else if (a == "--ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);
     else if (a == "--vram-budget" && i + 1 < argc) cfg.vram_budget_mib = std::atoi(argv[++i]);
@@ -79,22 +82,55 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::string full_prompt = raw_prompt
-      ? prompt
-      : (enable_thinking
-             ? ("<bos><|turn>user\n" + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n")
-             : ("<bos><|turn>user\n" + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"));
-  std::vector<int32_t> ids = tok.encode(full_prompt, false);
+  std::vector<int32_t> ids;
+  std::vector<std::vector<float>> img_embs;
+  std::vector<g4x::Gemma4Engine::ImageSpan> img_spans;
+  if (image_paths.empty()) {
+    std::string full_prompt = raw_prompt
+        ? prompt
+        : (enable_thinking
+               ? ("<bos><|turn>user\n" + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n")
+               : ("<bos><|turn>user\n" + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"));
+    ids = tok.encode(full_prompt, false);
+  } else {
+    const std::string prefix = enable_thinking ? "<bos><|turn>user\n" : "<bos><|turn>user\n";
+    ids = tok.encode(prefix, false);
+    img_embs.resize(image_paths.size());
+    for (size_t i = 0; i < image_paths.size(); ++i) {
+      int n_soft = 0, pw = 0, ph = 0;
+      double vms = 0.0;
+      if (!engine.encode_image_file(image_paths[i], img_embs[i], n_soft, pw, ph, vms, &err)) {
+        std::fprintf(stderr, "Vision error (%s): %s\n", image_paths[i].c_str(), err.c_str());
+        return 1;
+      }
+      std::printf("[g4x-vision] Encoded %s -> %dx%d -> %d soft tokens in %.1f ms (0 permanent VRAM)\n",
+                  image_paths[i].c_str(), pw, ph, n_soft, vms);
+      ids.push_back(g4x::vision::kBoiTokenId);
+      const int start_idx = static_cast<int>(ids.size());
+      for (int k = 0; k < n_soft; ++k) ids.push_back(g4x::vision::kImageTokenId);
+      ids.push_back(g4x::vision::kEoiTokenId);
+      img_spans.push_back({start_idx, n_soft, img_embs[i].data()});
+    }
+    const std::string suffix = enable_thinking
+        ? (prompt + "<turn|>\n<|turn>model\n<|channel>thought\n")
+        : (prompt + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>");
+    const auto suf_ids = tok.encode(suffix, false);
+    ids.insert(ids.end(), suf_ids.begin(), suf_ids.end());
+  }
   const bool stochastic = (sp.temperature > 0.0f || sp.repeat_penalty > 1.0f);
   const bool use_mtp = mtp.is_loaded() && !cfg.exact_f32;
-  std::printf("[g4x-cli] Prompt tokens: %zu | mode=%s%s\n",
+  std::printf("[g4x-cli] Prompt tokens: %zu | mode=%s%s%s\n",
               ids.size(), cfg.exact_f32 ? "EXACT-F32" : "FAST-A8",
-              use_mtp ? (stochastic ? " + MTP-STOCH" : " + MTP") : (stochastic ? " + SAMPLE" : ""));
+              use_mtp ? (stochastic ? " + MTP-STOCH" : " + MTP") : (stochastic ? " + SAMPLE" : ""),
+              img_spans.empty() ? "" : " + VISION");
 
   const auto tp0 = std::chrono::steady_clock::now();
   int32_t next_tok = 0;
   float max_logit = 0.0f;
-  if (!engine.prefill_tokens(ids.data(), static_cast<int>(ids.size()), 0, &next_tok, &max_logit, &err)) {
+  const bool pp_ok = img_spans.empty()
+      ? engine.prefill_tokens(ids.data(), static_cast<int>(ids.size()), 0, &next_tok, &max_logit, &err)
+      : engine.prefill_multimodal(ids.data(), static_cast<int>(ids.size()), 0, img_spans, &next_tok, &max_logit, &err);
+  if (!pp_ok) {
     std::fprintf(stderr, "Prefill error: %s\n", err.c_str());
     return 1;
   }
