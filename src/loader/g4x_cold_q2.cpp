@@ -85,17 +85,20 @@ void quantize_packed_matrix_q2(const TensorRecord* rec, const FitqFile& ff,
 
     for (int lr = 0; lr < 16; ++lr) {
       const int r = b * 16 + lr;
+      const int mg = r >> 2;
+      const int mr = r & 3;
       const float* w_row = band_w.data() + static_cast<size_t>(lr) * K;
-      uint8_t* qs_row = qs_out + static_cast<size_t>(r) * (K / 4);
-      uint16_t* sc_row = sc_out + static_cast<size_t>(r) * n_blk_k;
       for (int gb = 0; gb < n_blk_k; ++gb) {
+        const size_t blk_base = static_cast<size_t>(mg) * n_blk_k + static_cast<size_t>(gb);
+        uint8_t* pk = qs_out + (blk_base * 4 + static_cast<size_t>(mr)) * 16;
+        uint16_t* sc_dst = sc_out + blk_base * 4 + static_cast<size_t>(mr);
         const float* wg = w_row + gb * 64;
         double ss = 0.0;
         for (int j = 0; j < 64; ++j) ss += static_cast<double>(wg[j]) * wg[j];
         const float sigma = static_cast<float>(std::sqrt(ss / 64.0));
         if (sigma < 1e-12f) {
-          sc_row[gb] = 0;
-          std::memset(qs_row + gb * 16, 0x55, 16);  // code 1 everywhere (harmless since sc=0)
+          *sc_dst = 0;
+          std::memset(pk, 0x55, 16);  // code 1 everywhere (harmless since sc=0)
           continue;
         }
         const float inv_s = 1.0f / sigma;
@@ -112,9 +115,8 @@ void quantize_packed_matrix_q2(const TensorRecord* rec, const FitqFile& ff,
         const float alpha_f = (den > 0.0) ? static_cast<float>(num / den) : 0.0f;
         const uint16_t alpha_h = f32_to_fp16_bits(alpha_f);
         const float alpha_q = fp16_bits_to_f32(alpha_h);
-        sc_row[gb] = alpha_h;
+        *sc_dst = alpha_h;
 
-        uint8_t* pk = qs_row + gb * 16;
         for (int j = 0; j < 16; ++j) {
           pk[j] = static_cast<uint8_t>(code[j] | (code[j + 16] << 2) | (code[j + 32] << 4) | (code[j + 48] << 6));
         }
@@ -190,7 +192,7 @@ bool ColdQ2Sidecar::open_or_build(const std::string& model_dir, const FitqFile& 
     ColdQ2Header hdr{};
     std::memcpy(&hdr, m, sizeof(hdr));
     if (std::memcmp(hdr.magic, "G4XCQ2\0\0", 8) != 0 ||
-        hdr.version != 1 || hdr.n_layers != kLayers || hdr.n_experts != kExperts ||
+        hdr.version != 2 || hdr.n_layers != kLayers || hdr.n_experts != kExperts ||
         hdr.group_size != kGroupSize || hdr.fitq_file_size != ff.file_size() ||
         hdr.total_bytes != expected_total) {
       ::munmap(m, static_cast<size_t>(expected_total));
@@ -236,7 +238,7 @@ bool ColdQ2Sidecar::open_or_build(const std::string& model_dir, const FitqFile& 
   auto* dst_base = static_cast<uint8_t*>(out_m);
   ColdQ2Header hdr{};
   std::memcpy(hdr.magic, "G4XCQ2\0\0", 8);
-  hdr.version = 1;
+  hdr.version = 2;
   hdr.n_layers = kLayers;
   hdr.n_experts = kExperts;
   hdr.group_size = kGroupSize;

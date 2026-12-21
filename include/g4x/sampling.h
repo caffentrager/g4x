@@ -278,4 +278,28 @@ inline StochasticVerifyResult verify_stochastic_drafts(float* batch_logits, int 
   return out;
 }
 
+// Identical Leviathan et al. (2023) rejection loop operating on prebuilt SparseDist rows
+// (used by lossless GPU target-verify candidate compaction).
+inline StochasticVerifyResult verify_stochastic_drafts_from_cands(const SparseDist* p_dists, int n_dft,
+                                                                  const int32_t* drafts,
+                                                                  const SparseDist* q_dists,
+                                                                  uint64_t& rng_state) {
+  StochasticVerifyResult out;
+  for (int i = 0; i < n_dft; ++i) {
+    const SparseDist& p_dist = p_dists[i];
+    const int32_t x = drafts[i];
+    const double px = static_cast<double>(p_dist.prob_of(x));
+    const double qx = static_cast<double>(q_dists[i].prob_of(x));
+    const double accept_p = (qx > 0.0) ? std::min(1.0, px / qx) : 0.0;
+    if (splitmix64_uniform01(rng_state) < accept_p) {
+      ++out.accepted;
+    } else {
+      out.next_token = sample_residual(p_dist, q_dists[i], rng_state);
+      return out;
+    }
+  }
+  out.next_token = sample_from_dist(p_dists[n_dft], rng_state);
+  return out;
+}
+
 }  // namespace g4x

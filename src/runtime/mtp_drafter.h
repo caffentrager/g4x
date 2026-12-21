@@ -46,6 +46,14 @@ class MtpDrafter {
                               std::vector<SparseDist>& out_q_dists,
                               double* draft_ms_out = nullptr);
 
+  // APEX adaptive stochastic MTP horizon feedback (100% lossless; trims wasted verify rows when acc is low).
+  void observe_stochastic_accepted(int acc, int drafted) {
+    if (drafted <= 0) return;
+    const float r = std::min(1.0f, std::max(0.0f, static_cast<float>(acc) / static_cast<float>(drafted)));
+    stoch_acc_ema_ = 0.80f * stoch_acc_ema_ + 0.20f * r;
+  }
+  void reset_stochastic_ema() { stoch_acc_ema_ = 0.45f; }
+
  private:
   struct DevQ4 {
     uint8_t* qs = nullptr;   // [M, K/2] 16-byte aligned
@@ -83,6 +91,7 @@ class MtpDrafter {
   static constexpr int kVocab = 262144;
 
   bool loaded_ = false;
+  float stoch_acc_ema_ = 0.45f;
   size_t vram_bytes_ = 0;
   double load_sec_ = 0.0;
 

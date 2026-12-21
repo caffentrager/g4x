@@ -704,10 +704,15 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
   auto* d_pkt = reinterpret_cast<mtp::StochCandPacket*>(d_logits_scratch + kVocab);
   auto* h_pkt = static_cast<mtp::StochCandPacket*>(h_stoch_pkt_);
 
+  const float step1_thr = std::clamp(0.46f - 0.25f * stoch_acc_ema_, 0.36f, 0.44f);
+  const int eff_max_k = (stoch_acc_ema_ < 0.25f) ? std::min(max_k, 3)
+                      : (stoch_acc_ema_ < 0.35f) ? std::min(max_k, 4)
+                                                 : max_k;
+
   int32_t cur_tok = anchor;
   float cum_conf = 1.0f;
   std::vector<int32_t> uniq_rep;
-  for (int step = 0; step < max_k; ++step) {
+  for (int step = 0; step < eff_max_k; ++step) {
     if (use_zc_emb) {
       *h_cur_tok_ = cur_tok;
     } else {
@@ -777,7 +782,7 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
     cur_tok = sampled;
     if (sampled == eos_id || sampled == turn_end_id) break;
     if (step == 0 && cum_conf < 0.28f) break;
-    if (step >= 1 && cum_conf < 0.36f) break;
+    if (step >= 1 && cum_conf < step1_thr) break;
   }
 
   if (draft_ms_out) {

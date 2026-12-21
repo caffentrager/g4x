@@ -87,6 +87,12 @@ void q2_lm_gemm_a8_pre_rot_mt(SpinPool& pool, const uint8_t* qs, const uint16_t*
                               const int8_t* const* x_i8_ptrs, const float* x_scales,
                               float* const* y_rot_ptrs);
 
+// Phase 12C: CASE (arXiv:2612.18209) outlier-channel GLU activation proxy for cold-expert skipping
+void case_find_outlier_blocks(const int8_t* x_i8, int K, int out_blks[4]);
+float case_estimate_q2_gate_act(const uint8_t* gu_q2_qs, const uint16_t* gu_q2_sc,
+                                int M_gate, int K, const int8_t* x_i8, float x_scale,
+                                const int outlier_blks[4]);
+
 }  // namespace g4x::cpu
 
 namespace g4x::gpu {

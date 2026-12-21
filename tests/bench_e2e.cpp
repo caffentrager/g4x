@@ -67,7 +67,11 @@ int main(int argc, char** argv) {
     else if (a == "--kv-fp16") cfg.kv_fp16 = true;
     else if (a == "--kv-tq") cfg.kv_tq = true;
     else if (a == "--cold-q2") cfg.cold_q2 = true;
+    else if (a == "--cold-q2-thr" && i + 1 < argc) cfg.cold_q2_hobbit_thr = std::atof(argv[++i]);
+    else if (a == "--case-skip" && i + 1 < argc) cfg.case_skip_thr = std::atof(argv[++i]);
+    else if (a == "--moe-spec-budget" && i + 1 < argc) cfg.moe_spec_budget = std::atoi(argv[++i]);
     else if (a == "--rebuild-cold-q2") { cfg.cold_q2 = true; cfg.rebuild_cold_q2 = true; }
+    else if (a == "--auto-balance") cfg.auto_balance = true;
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--profile") cfg.profile = true;
   }
@@ -113,7 +117,11 @@ int main(int argc, char** argv) {
 
   if (!calibrate_profile_path.empty()) {
     static const char* kCalibPrompts[] = {
-        // 12 diverse Korean prompts (history, science, econ, phil, lit, daily, summary, translate, arch, KO code)
+        // 16 diverse Korean chat-first prompts (daily polite chat, empathy, culture/history, science,
+        // summary, translation, KO Python/C++/SQL coding & debugging, essay, cooking, travel, meeting notes)
+        "안녕하세요! 오늘 하루가 유난히 길고 피곤했는데, 기분 전환에 좋은 짧은 대화와 위로 한마디 부탁드려요.",
+        "주말에 서울 근교로 당일치기 힐링 여행 가기 좋은 곳 3곳을 교통과 추천 코스와 함께 존댓말로 소개해 주세요.",
+        "친구가 회사 프로젝트 때문에 스트레스를 많이 받고 있어요. 부담 주지 않으면서 따뜻하게 공감해 주는 카톡 문장 3가지를 써 주세요.",
         "조선 시대 세종대왕의 한글 창제 배경과 과학 기술 업적을 시대순으로 자세히 정리해 주세요.",
         "양자 얽힘과 양자 컴퓨터의 큐비트가 기존 고전 컴퓨터와 어떻게 다른지 쉽게 설명해 주세요.",
         "금리 인상이 부동산 시장, 환율, 가계 부채 및 소비 심리에 미치는 연쇄 효과를 분석해 주세요.",
@@ -122,11 +130,12 @@ int main(int argc, char** argv) {
         "오늘 저녁에 혼자 간단하게 만들 수 있는 따뜻한 한식 메뉴 3가지와 조리 팁을 알려주세요.",
         "다음 글을 세 문장으로 핵심만 요약해 주세요: 인공지능 추론 가속 기술은 메모리 대역폭 병목을 줄이는 방향으로 발전하고 있으며, 양자화와 추측 디코딩, 하이브리드 오프로딩이 핵심 축입니다.",
         "다음 영어 문장을 자연스러운 한국어 기술 문서 문체로 번역하고 주요 용어를 정리해 주세요: Speculative decoding amortizes expert weight reads across multiple candidate tokens per verification step.",
+        "아래 회의 메모를 액션 아이템과 담당자별 할 일 목록으로 깔끔하게 정리해 주세요: 금요일까지 한국어 QA 데이터셋 50건 검수(민수), 주말 전 GPU 벤치마크 재측정(지훈), 월요일 배포 공지 초안 작성(서연).",
         "대규모 트래픽을 처리하는 실시간 채팅 서비스의 백엔드 아키텍처와 캐시 전략을 한국어로 설계해 주세요.",
         "파이썬으로 LRU 캐시 클래스를 OrderedDict와 타입 힌트, 한국어 주석을 포함해 구현해 주세요.",
         "C++20으로 스레드 안전한 고정 크기 링 버퍼를 구현하고 각 함수 역할을 한국어 주석으로 설명해 주세요.",
         "이커머스 주문 테이블에서 최근 30일 재구매율이 높은 상위 10개 상품을 구하는 SQL 쿼리를 작성하고 한국어로 해설해 주세요.",
-        // 4 balanced English code / prose prompts
+        // 4 balanced English code / tech prompts
         "Implement a thread-safe bounded blocking queue in C++20 with std::mutex and std::condition_variable.",
         "Write a clean Python FastAPI endpoint with Pydantic validation for uploading and summarizing a document.",
         "Explain the difference between sliding-window attention and global FlashAttention-2 in transformer inference.",
@@ -408,9 +417,14 @@ int main(int argc, char** argv) {
       } else {
         std::printf(
             "[%-9s] pt=%2zu gen=%3zu | TTFT=%6.1fms | DEC=%6.2f tok/s | hit=%5.1f%% | "
-            "%s(acc=%5.1f%% tok/st=%.2f dft=%.1fms) | %s\n",
+            "%s(acc=%5.1f%% tok/st=%.2f dft=%.1fms)%s | %s\n",
             bp.name, ids.size(), gen.size(), pp_ms, dec_tps, hit_pct,
-            tag, acc_pct, tok_per_step, total_draft_ms, preview.c_str());
+            tag, acc_pct, tok_per_step, total_draft_ms,
+            (p.case_skipped > 0 || p.moespec_dropped > 0)
+                ? (" opt(c=" + std::to_string(p.case_skipped) + "/" + std::to_string(p.case_checked) +
+                   ",m=" + std::to_string(p.moespec_dropped) + ")").c_str()
+                : "",
+            preview.c_str());
       }
     } else {
       const double d = p.tokens > 0 ? static_cast<double>(p.tokens) : 1.0;

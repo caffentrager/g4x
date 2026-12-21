@@ -310,7 +310,11 @@ int main(int argc, char** argv) {
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--kv-tq") cfg.kv_tq = true;
     else if (a == "--cold-q2") cfg.cold_q2 = true;
+    else if (a == "--cold-q2-thr" && i + 1 < argc) cfg.cold_q2_hobbit_thr = std::atof(argv[++i]);
+    else if (a == "--case-skip" && i + 1 < argc) cfg.case_skip_thr = std::atof(argv[++i]);
+    else if (a == "--moe-spec-budget" && i + 1 < argc) cfg.moe_spec_budget = std::atoi(argv[++i]);
     else if (a == "--rebuild-cold-q2") { cfg.cold_q2 = true; cfg.rebuild_cold_q2 = true; }
+    else if (a == "--auto-balance") cfg.auto_balance = true;
     else if (a == "--help" || a == "-h") {
       std::printf(
           "Usage: g4x-serve [options]\n"
@@ -332,6 +336,10 @@ int main(int argc, char** argv) {
           "  --dense-q8               Use original Plain8 (8.00 bpw) dense weights instead of Q4 sidecar\n"
           "  --kv-tq                  Enable Google TurboQuant KV cache (3b LM+1b QJL K, 4b LM V)\n"
           "  --cold-q2                Enable Q2_LM (2.25 bpw) cold-RAM CPU experts (hot VRAM stays 4.5bpw)\n"
+          "  --cold-q2-thr <F>        HOBBIT rel-weight threshold for exact 4.5bpw fallback (default 0.45, 0=all Q2)\n"
+          "  --case-skip <F>          Opt-in CASE (arXiv:2612.18209) cold-expert skip threshold (default 0=off)\n"
+          "  --moe-spec-budget <N>    Opt-in MoE-Spec (arXiv:2602.16052) cold-expert cap/verify layer (default 0=off)\n"
+          "  --auto-balance           Enable FreeToken Roofline dynamic CPU/GPU cold-expert split\n"
           "  --rebuild-cold-q2        Force rebuild of model.fitq.g4x_cold_q2 sidecar\n"
           "  --rebuild-q4             Force rebuild of model.fitq.g4x_q4 sidecar\n"
           "  --no-pin-ram             Disable contiguous pinned RAM expert arena\n"
@@ -616,6 +624,7 @@ int main(int argc, char** argv) {
       if (lcp == 0) {
         engine.reset_kv();
         if (dflash.is_loaded()) dflash.reset_kv();
+        if (mtp.is_loaded()) mtp.reset_stochastic_ema();
         kv_written_max = 0;
       }
 
@@ -757,17 +766,17 @@ int main(int argc, char** argv) {
             verify_in.resize(static_cast<size_t>(R));
             verify_in[0] = next_tok;
             for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
-            if (!engine.step_batch_logits(verify_in.data(), R, pos, engine.h_batch_logits_buf(), &err)) {
+            g4x::StochasticVerifyResult vr;
+            if (!engine.step_batch_verify_stochastic(
+                    verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, rng, all_ids, vr, &err)) {
               cached_tokens.clear(); kv_written_max = 0; break;
             }
-            const auto vr = g4x::verify_stochastic_drafts(
-                engine.h_batch_logits_buf(), g4x::spec::kVocabSize,
-                n_dft, drafts.data(), q_dists.data(), sp, rng, all_ids);
             bool keep_going = true;
             for (int a = 0; a < vr.accepted; ++a) {
               if (!emit_token(drafts[static_cast<size_t>(a)])) { keep_going = false; break; }
             }
             total_accepted += vr.accepted;
+            engine.set_apex_uncertainty(1.0f - std::min(1.0f, static_cast<float>(vr.accepted) / std::max(1, n_dft)));
             if (dflash_adaptive) df_ctrl.observe(vr.accepted);
             dflash.inject_from_device(engine, engine.d_dflash_tap(), vr.accepted + 1, pos);
             pos += (vr.accepted + 1);
@@ -838,7 +847,9 @@ int main(int argc, char** argv) {
             verify_in.resize(static_cast<size_t>(R));
             verify_in[0] = next_tok;
             for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
-            if (!engine.step_batch_logits(verify_in.data(), R, pos, engine.h_batch_logits_buf(), &err)) {
+            g4x::StochasticVerifyResult vr;
+            if (!engine.step_batch_verify_stochastic(
+                    verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, rng, all_ids, vr, &err)) {
               cached_tokens.clear();
               kv_written_max = 0;
               break;
@@ -846,9 +857,6 @@ int main(int argc, char** argv) {
             kv_written_max = std::max(kv_written_max, static_cast<size_t>(pos + R));
             cached_tokens.push_back(verify_in[0]);
 
-            const auto vr = g4x::verify_stochastic_drafts(
-                engine.h_batch_logits_buf(), g4x::spec::kVocabSize,
-                n_dft, drafts.data(), q_dists.data(), sp, rng, all_ids);
             bool keep_going = true;
             for (int a = 0; a < vr.accepted; ++a) {
               const int32_t dtok = drafts[static_cast<size_t>(a)];
@@ -859,6 +867,8 @@ int main(int argc, char** argv) {
               }
             }
             total_accepted += vr.accepted;
+            mtp.observe_stochastic_accepted(vr.accepted, n_dft);
+            engine.set_apex_uncertainty(1.0f - std::min(1.0f, static_cast<float>(vr.accepted) / std::max(1, n_dft)));
             pos += (vr.accepted + 1);
             if (!keep_going) break;
             next_tok = vr.next_token;

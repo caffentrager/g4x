@@ -35,7 +35,11 @@ struct EngineConfig {
   bool kv_fp16 = false;        // Default false = INT8 SWA + single-buffer INT8 k_eq_v Global (4x smaller!)
   bool kv_tq = false;          // Opt-in Google TurboQuant KV (3b LM+1b QJL K, 4b LM V, ~2x smaller than INT8!)
   bool cold_q2 = false;        // Opt-in Q2_LM (2.25 bpw) cold-RAM CPU experts (hot VRAM experts stay 4.5bpw!)
+  float cold_q2_hobbit_thr = 0.45f;  // HOBBIT tiered precision: rel routing weight >= thr uses exact 4.5bpw FITQ (<=0 = all Q2)
+  float case_skip_thr = 0.0f;  // Phase 12C: opt-in CASE (arXiv:2612.18209) cold-expert skip threshold (<=0 = off)
+  int moe_spec_budget = 0;     // Phase 12C: opt-in MoE-Spec (arXiv:2602.16052) cold-expert cap per verify layer (<=0 = off)
   bool rebuild_cold_q2 = false;  // Force rebuild of <model_dir>/model.fitq.g4x_cold_q2
+  bool auto_balance = false;   // Activation-Aware + FreeToken Roofline dynamic CPU/GPU cold-expert split in verify
   bool all_cpu_experts = false;
   bool pin_ram_experts = true;   // Contiguous 2MB-hugepage pinned RAM arena for zero-copy PCIe Gen4 DMA
   float pcie_frac = 0.0f;        // Fraction of decode cold misses offloaded over PCIe DMA (0.0 = CPU-only)
@@ -59,6 +63,9 @@ struct LayerProfile {
   int64_t tokens = 0;
   int64_t exp_hits = 0;
   int64_t exp_misses = 0;
+  int64_t case_checked = 0;
+  int64_t case_skipped = 0;
+  int64_t moespec_dropped = 0;
 };
 
 struct EngineStats {
@@ -89,7 +96,10 @@ class Gemma4Engine {
   void unload();
 
   // Reset KV cache / position for a new conversation
-  void reset_kv() { cur_pos_ = 0; }
+  void reset_kv() {
+    cur_pos_ = 0;
+    for (float& v : case_act_ema_) v = 0.0f;
+  }
 
   // Expert hit-profile persistence (for warm VRAM expert cache on startup)
   bool load_expert_profile(const std::string& path);
@@ -120,12 +130,27 @@ class Gemma4Engine {
                   std::string* err = nullptr,
                   float* h_batch_logits_out = nullptr,
                   const float* h_override_emb = nullptr,
-                  int bidir_start = 0, int bidir_end = 0);
+                  int bidir_start = 0, int bidir_end = 0,
+                  bool skip_logits_d2h = false);
 
   // Speculative verify helper: forwards R (1 <= R <= 8) tokens and writes full softcapped logits[R, V]
   // into `h_logits_out` (pinned host buffer of size >= R * kVocabSize floats), saving `d_tap_rows()`.
   bool step_batch_logits(const int32_t* tokens, int R, int pos0,
                          float* h_logits_out, std::string* err = nullptr);
+
+  // Phase 12A: 100%-lossless GPU target-verify logit compaction for stochastic MTP/DFlash.
+  // Replaces R * 1 MiB D2H with R * 8.2 KiB StochCandPacket D2H (exact overflow fallback per row).
+  bool step_batch_verify_stochastic(const int32_t* tokens, int R, int pos0,
+                                    const int32_t* drafts, const SparseDist* q_dists,
+                                    const SamplingParams& sp, uint64_t& rng_state,
+                                    const std::vector<int32_t>& history_before_drafts,
+                                    StochasticVerifyResult& out_vr,
+                                    std::string* err = nullptr);
+
+  // Phase 12A: APEX uncertainty feedback (0.0=certain, 1.0=uncertain) to widen next-layer affinity prefetch.
+  void set_apex_uncertainty(float unc) {
+    apex_extra_budget_ = (unc >= 0.65f) ? 2 : ((unc >= 0.40f) ? 1 : 0);
+  }
 
   // Scratch logits buffers for lossless stochastic MTP (reuses d_qkv_raw_ on GPU -> 0 extra VRAM!)
   float* d_scratch_logits() const { return d_qkv_raw_; }
@@ -341,8 +366,11 @@ class Gemma4Engine {
   void run_dense_mm_a8(const DevPlain8& w, int R, const int8_t* d_x_i8, const float* d_x_sc,
                        const int32_t* d_x_sum, float* d_y, cudaStream_t s);
   void run_cpu_expert_batch(int layer, const int32_t* ids, const float* weights, int count,
+                            float w_max, float w_rank2,
                             const float* h_moe_in_f32, const int8_t* h_moe_in_i8,
                             float h_moe_sc, int32_t h_moe_sum, float* h_moe_sum_out);
+  bool should_skip_cold_case(int layer, int e, float w, float w_max, float w_rank2,
+                             const int8_t* x_i8, float x_sc, const int outlier_blks[4]);
 
   EngineConfig cfg_;
   EngineStats stats_;
@@ -536,8 +564,26 @@ class Gemma4Engine {
     const int n5 = (gu_c == CodeType::T5 ? 1 : 0) + (dn_c == CodeType::T5 ? 1 : 0);
     return n5;  // 0=(t4,t4), 1=(t4,t5), 2=(t5,t5)
   }
-  void poll_async_promote(bool launch_dmas = true);
+  void poll_async_promote(bool launch_dmas = true, int cur_layer = -1);
   void maybe_promote_expert(int layer, int exp, const int32_t* protected_ids, int n_prot, int min_streak = 2);
+  void record_and_prefetch_affinity(int layer, const int32_t* top_ids, int R, bool is_verify);
+  void calibrate_roofline();
+
+  // Phase 12A: DuoServe-MoE inter-layer affinity (RAM-only, 0 VRAM), Farthest-Future pin & APEX budget
+  std::vector<uint16_t> affinity_mat_;  // [29 * 128 * 128] saturating co-occurrence counts
+  uint8_t affinity_top_[spec::kNumLayers - 1][spec::kNumExperts][4];
+  uint8_t affinity_w_[spec::kNumLayers - 1][spec::kNumExperts][4];
+  uint64_t exp_future_pin_[spec::kNumLayers][spec::kNumExperts] = {};
+  int32_t prev_layer_top2_[spec::kMaxVerifyRows][2] = {};
+  int apex_extra_budget_ = 0;
+  float case_act_ema_[spec::kNumLayers] = {};
+
+  // Phase 12B: FreeToken measured hardware Roofline model (us / GB/s)
+  double hw_pcie_gbps_ = 22.0;
+  double hw_cpu_fitq_a_ = 45.0;
+  double hw_cpu_fitq_b_ = 30.0;
+  double hw_cpu_q2_a_ = 25.0;
+  double hw_cpu_q2_b_ = 16.0;
 
   // Optional DFlash multi-layer target feature tap (1.03 MiB VRAM for verify R<=16, pinned RAM for prefill)
   std::vector<int> dflash_tap_layers_;
@@ -558,6 +604,8 @@ class Gemma4Engine {
   float* h_max_logit_ = nullptr;
   float* h_logits_ = nullptr;       // aliases h_batch_logits_[0..V-1] (0 extra alloc)
   float* h_batch_logits_ = nullptr; // [16 * 262144] pinned host buffer for stochastic MTP/DFlash verify (16 MiB RAM)
+  void* h_verify_pkts_ = nullptr;   // [16] StochCandPacket (~131 KiB pinned RAM for lossless verify compaction)
+  int32_t* h_verify_rep_ = nullptr; // [16 * 256] repeat-penalty IDs (16 KiB pinned RAM)
   uint8_t* h_promote_bounce_ = nullptr;  // 4 MiB pinned host bounce buffer for truly async H2D promote
 
   // CPU scratch buffers (per-expert)

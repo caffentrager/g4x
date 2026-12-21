@@ -63,7 +63,11 @@ int main(int argc, char** argv) {
     else if (a == "--exact") cfg.exact_f32 = true;
     else if (a == "--kv-tq") cfg.kv_tq = true;
     else if (a == "--cold-q2") cfg.cold_q2 = true;
+    else if (a == "--cold-q2-thr" && i + 1 < argc) cfg.cold_q2_hobbit_thr = std::atof(argv[++i]);
+    else if (a == "--case-skip" && i + 1 < argc) cfg.case_skip_thr = std::atof(argv[++i]);
+    else if (a == "--moe-spec-budget" && i + 1 < argc) cfg.moe_spec_budget = std::atoi(argv[++i]);
     else if (a == "--rebuild-cold-q2") { cfg.cold_q2 = true; cfg.rebuild_cold_q2 = true; }
+    else if (a == "--auto-balance") cfg.auto_balance = true;
     else if (a == "--dense-q8") { cfg.dense_q4 = false; cfg.dense_q4_mask = 0; cfg.dense_q6_mask = 0; }
     else if (a == "--dense-q4-mask" && i + 1 < argc) { cfg.dense_q4_mask = std::atoi(argv[++i]); cfg.dense_q4 = ((cfg.dense_q4_mask | cfg.dense_q6_mask) != 0); }
     else if (a == "--dense-q6-mask" && i + 1 < argc) { cfg.dense_q6_mask = std::atoi(argv[++i]); cfg.dense_q4 = ((cfg.dense_q4_mask | cfg.dense_q6_mask) != 0); }
@@ -204,14 +208,13 @@ int main(int argc, char** argv) {
         verify_in.resize(static_cast<size_t>(R));
         verify_in[0] = next_tok;
         for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
-        if (!engine.step_batch_logits(verify_in.data(), R, pos, engine.h_batch_logits_buf(), &err)) {
+        g4x::StochasticVerifyResult vr;
+        if (!engine.step_batch_verify_stochastic(
+                verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, seed, all_ids, vr, &err)) {
           std::fprintf(stderr, "\nDFlash verify logits error: %s\n", err.c_str());
           return 1;
         }
         ++total_steps;
-        const auto vr = g4x::verify_stochastic_drafts(
-            engine.h_batch_logits_buf(), g4x::spec::kVocabSize,
-            n_dft, drafts.data(), q_dists.data(), sp, seed, all_ids);
         bool hit_eos = false;
         for (int a = 0; a < vr.accepted; ++a) {
           const int32_t tid = drafts[static_cast<size_t>(a)];
@@ -220,6 +223,7 @@ int main(int argc, char** argv) {
           if (static_cast<int>(out_ids.size()) >= max_tokens) break;
         }
         total_accepted += vr.accepted;
+        engine.set_apex_uncertainty(1.0f - std::min(1.0f, static_cast<float>(vr.accepted) / std::max(1, n_dft)));
         if (dflash_adaptive) df_ctrl.observe(vr.accepted);
         dflash.inject_from_device(engine, engine.d_dflash_tap(), vr.accepted + 1, pos);
         if (hit_eos || static_cast<int>(out_ids.size()) >= max_tokens) break;
@@ -290,15 +294,13 @@ int main(int argc, char** argv) {
         verify_in.resize(static_cast<size_t>(R));
         verify_in[0] = next_tok;
         for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
-        if (!engine.step_batch_logits(verify_in.data(), R, pos, engine.h_batch_logits_buf(), &err)) {
+        g4x::StochasticVerifyResult vr;
+        if (!engine.step_batch_verify_stochastic(
+                verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, seed, all_ids, vr, &err)) {
           std::fprintf(stderr, "\nVerify logits error: %s\n", err.c_str());
           return 1;
         }
         ++total_steps;
-
-        const auto vr = g4x::verify_stochastic_drafts(
-            engine.h_batch_logits_buf(), g4x::spec::kVocabSize,
-            n_dft, drafts.data(), q_dists.data(), sp, seed, all_ids);
         bool hit_eos = false;
         for (int a = 0; a < vr.accepted; ++a) {
           const int32_t tid = drafts[static_cast<size_t>(a)];
@@ -307,6 +309,8 @@ int main(int argc, char** argv) {
           if (static_cast<int>(out_ids.size()) >= max_tokens) break;
         }
         total_accepted += vr.accepted;
+        mtp.observe_stochastic_accepted(vr.accepted, n_dft);
+        engine.set_apex_uncertainty(1.0f - std::min(1.0f, static_cast<float>(vr.accepted) / std::max(1, n_dft)));
         if (hit_eos || static_cast<int>(out_ids.size()) >= max_tokens) break;
         next_tok = vr.next_token;
         tap_row_idx = vr.accepted;
@@ -370,6 +374,12 @@ int main(int argc, char** argv) {
                 use_dflash ? "DF" : "MTP",
                 total_drafted ? 100.0 * total_accepted / total_drafted : 0.0,
                 total_steps ? static_cast<double>(out_ids.size()) / total_steps : 0.0);
+  }
+  if (p.case_skipped > 0 || p.moespec_dropped > 0) {
+    std::printf(" | opt(case=%lld/%lld mspec_drop=%lld)",
+                static_cast<long long>(p.case_skipped),
+                static_cast<long long>(p.case_checked),
+                static_cast<long long>(p.moespec_dropped));
   }
   std::printf("\n");
   return 0;
