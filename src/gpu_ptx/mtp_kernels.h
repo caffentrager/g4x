@@ -50,4 +50,32 @@ void launch_q4_0_lm_head_logits(const uint8_t* d_qs, const __half* d_wsc, int V,
                                 const int8_t* d_xq, const float* d_xd, const int32_t* d_xs,
                                 float* d_logits_out, cudaStream_t s);
 
+// Device-side loop state for CUDA 13.1 Conditional WHILE Graph MTP drafting (1 launch for all K steps!).
+struct alignas(16) MtpLoopState {
+  int32_t pos_seen[2];     // [0]=pos0, [1]=seen (read indirectly by RoPE & GQA)
+  int32_t cur_tok;         // current anchor/draft token ID
+  int32_t step;            // 0..max_k-1
+  int32_t n_out;           // number of accepted-for-verify draft tokens
+  int32_t max_k;           // max draft steps (1..16)
+  float p_min;             // cumulative early-stop threshold
+  float cum_prob;          // running product of top-1 draft probabilities
+  int32_t out_tokens[16];  // drafted token IDs
+};
+
+// Zero-copy device embedding lookup: out[i] = dequant_i8(emb_u8[tok_id, i], emb_sc[tok_id]) * emb_scale.
+void launch_embed_lookup_i8_scaled(const uint8_t* d_emb_u8, const uint16_t* d_emb_sc,
+                                   const int32_t* d_tok_id, int dim, float emb_scale,
+                                   float* d_out, cudaStream_t s);
+
+// Host-callable wrapper returning the kernel function pointer & params isn't needed if we add node directly.
+// Updates MtpLoopState and sets CUDA graph conditional handles for WHILE loop & IF post_proj skip!
+void add_mtp_step_gate_node(cudaGraph_t graph,
+                            const cudaGraphNode_t* deps, size_t n_deps,
+                            MtpLoopState* d_state,
+                            const int32_t* d_out_tok,
+                            const float* d_out_prob,
+                            cudaGraphConditionalHandle while_handle,
+                            cudaGraphConditionalHandle post_handle,
+                            cudaGraphNode_t* node_out);
+
 }  // namespace g4x::mtp

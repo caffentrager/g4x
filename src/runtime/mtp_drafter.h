@@ -112,12 +112,22 @@ class MtpDrafter {
   int32_t* d_out_tok_ = nullptr; // [1]
   float* d_out_prob_ = nullptr;  // [1]
   int32_t* d_pos_seen_ = nullptr;  // [2] = {pos0, seen} for CUDA Graph indirect RoPE/GQA!
+  void* d_loop_state_ = nullptr;   // MtpLoopState for CUDA 13.1 Conditional WHILE graph!
 
   // Pinned host buffers for zero-stall 11 KiB embed H2D & 8-byte result D2H
   float* h_emb_ = nullptr;       // [2816]
   int32_t* h_tok_ = nullptr;
   float* h_prob_ = nullptr;
   int32_t* h_pos_seen_ = nullptr;
+  void* h_loop_state_ = nullptr;   // MtpLoopState
+
+  // Single-launch CUDA 13.1 Conditional WHILE Graph (executes ALL 1..max_k steps, skips final post_proj!)
+  cudaGraph_t graph_loop_ = nullptr;
+  cudaGraphExec_t graph_loop_exec_ = nullptr;
+  const int8_t* cap_loop_kv_swa_ = nullptr;
+  const int8_t* cap_loop_kv_glob_ = nullptr;
+  const uint8_t* cap_loop_emb_u8_ = nullptr;
+  bool cond_graph_failed_ = false;
 
   // Single-launch CUDA Graph capturing the entire 4-layer MTP draft step + LM head + post_proj!
   cudaGraph_t graph_ = nullptr;

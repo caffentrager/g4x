@@ -7,6 +7,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -27,7 +28,7 @@ struct EngineConfig {
   int cpu_threads = spec::kCpuPhysCores;
   bool exact_f32 = false;      // Exact FP32 reference path (for parity check)
   bool dense_q4 = true;        // Default true = persistent rotated Q4/Q6 dense sidecar
-  int dense_q4_mask = 5;       // Default 5 = lm_head(Q4) + shared_mlp(Q4), attn(Q8 PLAIN8 for full MTP acc!)
+  int dense_q4_mask = 13;      // Default 13 = lm_head(Q4) + SWA_attn(Q4, G/L0=Q8) + shared_mlp(Q4) (Phase 10)
   int dense_q6_mask = 0;       // Bitmask: 2=attn(qkv+o), 4=shared_mlp(gu+dn) (opt-in; overrides Q4 bit)
   bool rebuild_q4_cache = false;  // Force rebuild of <model_dir>/model.fitq.g4x_q4
   bool kv_fp16 = false;        // Default false = INT8 SWA + single-buffer INT8 k_eq_v Global (4x smaller!)
@@ -153,6 +154,18 @@ class Gemma4Engine {
   // Accessors for MTP Assistant Drafter (shares target's embed_tokens and last SWA/Global KV caches!)
   const uint8_t* emb_u8() const { return emb_u8_; }
   const uint16_t* emb_scale() const { return emb_scale_; }
+  const uint8_t* emb_u8_dev() const { return d_emb_u8_zc_; }
+  const uint16_t* emb_scale_dev() const { return d_emb_scale_zc_; }
+
+  // DFlash target-feature tap hooks & unnormed shared LM head (reuses target rot_in=256 + lm_head_)
+  using PrefillTapCallback = std::function<void(const float* h_tap, int n_rows, int pos0)>;
+  void enable_dflash_tap(const std::vector<int>& layer_ids, PrefillTapCallback cb = nullptr);
+  void set_dflash_prefill_cb(PrefillTapCallback cb) { dflash_prefill_cb_ = std::move(cb); }
+  const float* d_dflash_tap() const { return d_dflash_tap_; }
+  int dflash_num_taps() const { return static_cast<int>(dflash_tap_layers_.size()); }
+  void run_lm_head_batch_argmax(const float* d_hidden, int n_rows, int32_t* h_out_toks) const;
+  void run_lm_head_batch_logits(const float* d_hidden, int n_rows, float* h_out_logits,
+                                float softcap = spec::kFinalLogitSoftcap) const;
   cudaStream_t main_stream() const { return stream_main_; }
   struct SharedKvView {
     const int8_t* k_i8 = nullptr;
@@ -335,6 +348,10 @@ class Gemma4Engine {
   // Non-layer weights
   const uint8_t* emb_u8_ = nullptr;
   const uint16_t* emb_scale_ = nullptr;
+  const uint8_t* d_emb_u8_zc_ = nullptr;
+  const uint16_t* d_emb_scale_zc_ = nullptr;
+  void* emb_u8_reg_ = nullptr;
+  void* emb_scale_reg_ = nullptr;
   int emb_dim_ = spec::kHiddenSize;
   float* d_final_norm_ = nullptr;
   uint32_t* d_lm_sign_in_ = nullptr;
@@ -504,6 +521,14 @@ class Gemma4Engine {
   void poll_async_promote(bool launch_dmas = true);
   void maybe_promote_expert(int layer, int exp, const int32_t* protected_ids, int n_prot, int min_streak = 2);
 
+  // Optional DFlash multi-layer target feature tap (1.03 MiB VRAM for verify R<=16, pinned RAM for prefill)
+  std::vector<int> dflash_tap_layers_;
+  int dflash_layer_to_slot_[spec::kNumLayers] = {};
+  float* d_dflash_tap_ = nullptr;
+  float* h_dflash_tap_ = nullptr;
+  PrefillTapCallback dflash_prefill_cb_;
+  bool in_prefill_ = false;
+
   // Pinned host buffers for low-latency hybrid GPU<->CPU exchange
   int32_t* h_top_ids_ = nullptr;
   float* h_top_w_ = nullptr;
@@ -514,7 +539,7 @@ class Gemma4Engine {
   int32_t* h_next_tok_ = nullptr;
   float* h_max_logit_ = nullptr;
   float* h_logits_ = nullptr;       // aliases h_batch_logits_[0..V-1] (0 extra alloc)
-  float* h_batch_logits_ = nullptr; // [8 * 262144] pinned host buffer for stochastic MTP verify (8 MiB RAM)
+  float* h_batch_logits_ = nullptr; // [16 * 262144] pinned host buffer for stochastic MTP/DFlash verify (16 MiB RAM)
   uint8_t* h_promote_bounce_ = nullptr;  // 4 MiB pinned host bounce buffer for truly async H2D promote
 
   // CPU scratch buffers (per-expert)

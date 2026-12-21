@@ -58,11 +58,13 @@ add_library(g4x_runtime STATIC
   src/loader/g4x_q4_pack.cpp
   src/gpu_ptx/gemma4_ops.cu
   src/gpu_ptx/mtp_kernels.cu
+  src/gpu_ptx/dflash_kernels.cu
   src/gpu_ptx/vision_kernels.cu
   src/vision/gemma4_vision.cpp
   src/runtime/tokenizer.cpp
   src/runtime/gemma4_engine.cpp
   src/runtime/mtp_drafter.cpp
+  src/runtime/dflash_drafter.cpp
 )
 target_compile_options(g4x_runtime PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=znver3 -mtune=znver3 -mavx2 -mfma -mbmi2 -mf16c -fno-exceptions -Wall -Wextra>

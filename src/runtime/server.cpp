@@ -20,6 +20,7 @@
 
 #include "g4x/prompt_lookup.h"
 #include "loader/json_min.h"
+#include "runtime/dflash_drafter.h"
 #include "runtime/gemma4_engine.h"
 #include "runtime/mtp_drafter.h"
 #include "runtime/tokenizer.h"
@@ -269,6 +270,9 @@ int main(int argc, char** argv) {
   g4x::EngineConfig cfg;
   cfg.model_dir = "/home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw";
   std::string mtp_path;
+  std::string dflash_dir;
+  int dflash_block = 8;
+  bool rebuild_dflash_q4 = false;
   std::string host = "127.0.0.1";
   std::string model_name = "gemma-4-26b-a4b-it-heretic-fitq-4.5bpw";
   int port = 8080;
@@ -280,6 +284,9 @@ int main(int argc, char** argv) {
     std::string a = argv[i];
     if (a == "--model" && i + 1 < argc) cfg.model_dir = argv[++i];
     else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+    else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
+    else if (a == "--dflash-block" && i + 1 < argc) dflash_block = std::atoi(argv[++i]);
+    else if (a == "--rebuild-dflash-q4") rebuild_dflash_q4 = true;
     else if (a == "--host" && i + 1 < argc) host = argv[++i];
     else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
     else if (a == "--ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);
@@ -302,6 +309,9 @@ int main(int argc, char** argv) {
           "Usage: g4x-serve [options]\n"
           "  --model <dir>            FITQ 1.0 model directory\n"
           "  --mtp <gguf>             Optional Gemma 4 MTP assistant drafter GGUF\n"
+          "  --dflash <dir>           Optional Gemma 4 DFlash block-diffusion drafter dir\n"
+          "  --dflash-block <K>       DFlash block size 2..16 (default 8)\n"
+          "  --rebuild-dflash-q4      Force rebuild of DFlash Q4_0_MR sidecar\n"
           "  --host <ip>              Bind address (default 127.0.0.1)\n"
           "  --port <port>            Listen port (default 8080)\n"
           "  --ctx <tokens>           Max context length (default 16384)\n"
@@ -318,7 +328,8 @@ int main(int argc, char** argv) {
       return 0;
     }
   }
-  if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;
+  if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
+  else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;
 
   ::signal(SIGPIPE, SIG_IGN);
   ::signal(SIGINT, handle_signal);
@@ -338,7 +349,16 @@ int main(int argc, char** argv) {
   }
 
   g4x::MtpDrafter mtp;
-  if (!mtp_path.empty()) {
+  g4x::DFlashDrafter dflash;
+  if (!dflash_dir.empty()) {
+    if (!dflash.load(dflash_dir, cfg.max_ctx, rebuild_dflash_q4, &err)) {
+      std::fprintf(stderr, "[g4x-serve] DFlash drafter load failed: %s\n", err.c_str());
+      return 1;
+    }
+    engine.enable_dflash_tap(dflash.target_layer_ids(), [&](const float* h_tap, int n_rows, int p0) {
+      dflash.inject_from_host(engine, h_tap, n_rows, p0);
+    });
+  } else if (!mtp_path.empty()) {
     if (!mtp.load(mtp_path.c_str(), &err)) {
       std::fprintf(stderr, "[g4x-serve] MTP drafter load failed: %s\n", err.c_str());
       return 1;
@@ -565,9 +585,9 @@ int main(int argc, char** argv) {
       }
       max_tokens = std::min(max_tokens, cfg.max_ctx - static_cast<int>(prompt_ids.size()) - 1);
 
-      // SWA-safe KV prefix cache reuse (disabled on multimodal requests so image embeddings stay fresh!)
+      // SWA-safe KV prefix cache reuse (disabled on multimodal or DFlash requests)
       size_t lcp = 0;
-      if (img_spans.empty()) {
+      if (img_spans.empty() && !dflash.is_loaded()) {
         const size_t lim = std::min(cached_tokens.size(), prompt_ids.size());
         while (lcp < lim && cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
         if (lcp > 0) {
@@ -579,6 +599,7 @@ int main(int argc, char** argv) {
       }
       if (lcp == 0) {
         engine.reset_kv();
+        if (dflash.is_loaded()) dflash.reset_kv();
         kv_written_max = 0;
       }
 
@@ -697,9 +718,69 @@ int main(int argc, char** argv) {
       };
 
       int pos = static_cast<int>(prompt_ids.size());
-      const bool use_mtp = mtp.is_loaded();
+      const bool use_dflash = dflash.is_loaded();
+      const bool use_mtp = !use_dflash && mtp.is_loaded();
 
-      if (!use_mtp) {
+      if (use_dflash) {
+        std::vector<int32_t> drafts, verify_in, verify_pred;
+        std::vector<g4x::SparseDist> q_dists;
+        while (static_cast<int>(gen_ids.size()) < max_tokens && client_alive) {
+          if (!emit_token(next_tok)) break;
+          const int rem = max_tokens - static_cast<int>(gen_ids.size());
+          if (rem <= 0) break;
+          const int K = std::min({dflash_block, g4x::spec::kMaxVerifyRows, rem + 1});
+
+          if (stochastic) {
+            const int n_dft = dflash.draft_tokens_stochastic(
+                engine, next_tok, pos, K, sp, rng, all_ids,
+                tok.eos_id(), tok.turn_end_id(), drafts, q_dists, nullptr);
+            total_drafted += n_dft;
+            const int R = 1 + n_dft;
+            verify_in.resize(static_cast<size_t>(R));
+            verify_in[0] = next_tok;
+            for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+            if (!engine.step_batch_logits(verify_in.data(), R, pos, engine.h_batch_logits_buf(), &err)) {
+              cached_tokens.clear(); kv_written_max = 0; break;
+            }
+            const auto vr = g4x::verify_stochastic_drafts(
+                engine.h_batch_logits_buf(), g4x::spec::kVocabSize,
+                n_dft, drafts.data(), q_dists.data(), sp, rng, all_ids);
+            bool keep_going = true;
+            for (int a = 0; a < vr.accepted; ++a) {
+              if (!emit_token(drafts[static_cast<size_t>(a)])) { keep_going = false; break; }
+            }
+            total_accepted += vr.accepted;
+            dflash.inject_from_device(engine, engine.d_dflash_tap(), vr.accepted + 1, pos);
+            pos += (vr.accepted + 1);
+            if (!keep_going) break;
+            next_tok = vr.next_token;
+            continue;
+          }
+
+          const int n_dft = dflash.draft_tokens(engine, next_tok, pos, K, drafts, nullptr);
+          total_drafted += n_dft;
+          const int R = 1 + n_dft;
+          verify_in.resize(static_cast<size_t>(R));
+          verify_in[0] = next_tok;
+          for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+          verify_pred.resize(static_cast<size_t>(R));
+          if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
+            cached_tokens.clear(); kv_written_max = 0; break;
+          }
+          int acc = 0;
+          bool keep_going = true;
+          while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
+            const int32_t dtok = drafts[static_cast<size_t>(acc)];
+            ++acc;
+            if (!emit_token(dtok)) { keep_going = false; break; }
+          }
+          total_accepted += acc;
+          dflash.inject_from_device(engine, engine.d_dflash_tap(), acc + 1, pos);
+          pos += (acc + 1);
+          if (!keep_going) break;
+          next_tok = verify_pred[static_cast<size_t>(acc)];
+        }
+      } else if (!use_mtp) {
         while (static_cast<int>(gen_ids.size()) < max_tokens && client_alive) {
           if (!emit_token(next_tok)) break;
           const int32_t fed_tok = next_tok;

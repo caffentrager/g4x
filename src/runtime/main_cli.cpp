@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "g4x/prompt_lookup.h"
+#include "runtime/dflash_drafter.h"
 #include "runtime/gemma4_engine.h"
 #include "runtime/mtp_drafter.h"
 #include "runtime/tokenizer.h"
@@ -16,6 +17,9 @@ int main(int argc, char** argv) {
   g4x::EngineConfig cfg;
   cfg.model_dir = "/home/choi/LLM/models/gemma4-heretic-fitq-4.5bpw";
   std::string mtp_path;
+  std::string dflash_dir;
+  int dflash_block = 8;
+  bool rebuild_dflash_q4 = false;
   std::vector<std::string> image_paths;
   std::string prompt = "Write a concise Python binary_search function.";
   int max_tokens = 128;
@@ -31,6 +35,9 @@ int main(int argc, char** argv) {
     std::string a = argv[i];
     if (a == "--model" && i + 1 < argc) cfg.model_dir = argv[++i];
     else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
+    else if (a == "--dflash" && i + 1 < argc) dflash_dir = argv[++i];
+    else if (a == "--dflash-block" && i + 1 < argc) dflash_block = std::atoi(argv[++i]);
+    else if (a == "--rebuild-dflash-q4") rebuild_dflash_q4 = true;
     else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
     else if (a == "--spec-pmin" && i + 1 < argc) spec_pmin = std::atof(argv[++i]);
     else if (a == "--pcie-frac" && i + 1 < argc) cfg.pcie_frac = std::atof(argv[++i]);
@@ -58,7 +65,8 @@ int main(int argc, char** argv) {
     else if (a == "--profile") cfg.profile = true;
     else if (a == "--raw") raw_prompt = true;
   }
-  if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;
+  if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
+  else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;
 
   g4x::Tokenizer tok;
   std::string err;
@@ -75,7 +83,16 @@ int main(int argc, char** argv) {
   }
 
   g4x::MtpDrafter mtp;
-  if (!mtp_path.empty()) {
+  g4x::DFlashDrafter dflash;
+  if (!dflash_dir.empty()) {
+    if (!dflash.load(dflash_dir, cfg.max_ctx, rebuild_dflash_q4, &err)) {
+      std::fprintf(stderr, "DFlash load error: %s\n", err.c_str());
+      return 1;
+    }
+    engine.enable_dflash_tap(dflash.target_layer_ids(), [&](const float* h_tap, int n_rows, int p0) {
+      dflash.inject_from_host(engine, h_tap, n_rows, p0);
+    });
+  } else if (!mtp_path.empty()) {
     if (!mtp.load(mtp_path.c_str(), &err)) {
       std::fprintf(stderr, "MTP load error: %s\n", err.c_str());
       return 1;
@@ -118,10 +135,12 @@ int main(int argc, char** argv) {
     ids.insert(ids.end(), suf_ids.begin(), suf_ids.end());
   }
   const bool stochastic = (sp.temperature > 0.0f || sp.repeat_penalty > 1.0f);
-  const bool use_mtp = mtp.is_loaded() && !cfg.exact_f32;
+  const bool use_dflash = dflash.is_loaded() && !cfg.exact_f32;
+  const bool use_mtp = !use_dflash && mtp.is_loaded() && !cfg.exact_f32;
   std::printf("[g4x-cli] Prompt tokens: %zu | mode=%s%s%s\n",
               ids.size(), cfg.exact_f32 ? "EXACT-F32" : "FAST-A8",
-              use_mtp ? (stochastic ? " + MTP-STOCH" : " + MTP") : (stochastic ? " + SAMPLE" : ""),
+              use_dflash ? (stochastic ? " + DFLASH-STOCH" : " + DFLASH")
+                         : (use_mtp ? (stochastic ? " + MTP-STOCH" : " + MTP") : (stochastic ? " + SAMPLE" : "")),
               img_spans.empty() ? "" : " + VISION");
 
   const auto tp0 = std::chrono::steady_clock::now();
@@ -153,7 +172,76 @@ int main(int argc, char** argv) {
     std::fflush(stdout);
   };
 
-  if (!use_mtp) {
+  if (use_dflash) {
+    std::vector<int32_t> drafts, verify_in, verify_pred;
+    std::vector<g4x::SparseDist> q_dists;
+    while (static_cast<int>(out_ids.size()) < max_tokens) {
+      if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
+      print_tok(next_tok);
+      const int rem = max_tokens - static_cast<int>(out_ids.size());
+      if (rem <= 0) break;
+      const int K = std::min({dflash_block, g4x::spec::kMaxVerifyRows, rem + 1});
+
+      if (stochastic) {
+        const int n_dft = dflash.draft_tokens_stochastic(
+            engine, next_tok, pos, K, sp, seed, all_ids,
+            tok.eos_id(), tok.turn_end_id(), drafts, q_dists, nullptr);
+        total_drafted += n_dft;
+        const int R = 1 + n_dft;
+        verify_in.resize(static_cast<size_t>(R));
+        verify_in[0] = next_tok;
+        for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+        if (!engine.step_batch_logits(verify_in.data(), R, pos, engine.h_batch_logits_buf(), &err)) {
+          std::fprintf(stderr, "\nDFlash verify logits error: %s\n", err.c_str());
+          return 1;
+        }
+        ++total_steps;
+        const auto vr = g4x::verify_stochastic_drafts(
+            engine.h_batch_logits_buf(), g4x::spec::kVocabSize,
+            n_dft, drafts.data(), q_dists.data(), sp, seed, all_ids);
+        bool hit_eos = false;
+        for (int a = 0; a < vr.accepted; ++a) {
+          const int32_t tid = drafts[static_cast<size_t>(a)];
+          if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+          print_tok(tid);
+          if (static_cast<int>(out_ids.size()) >= max_tokens) break;
+        }
+        total_accepted += vr.accepted;
+        dflash.inject_from_device(engine, engine.d_dflash_tap(), vr.accepted + 1, pos);
+        if (hit_eos || static_cast<int>(out_ids.size()) >= max_tokens) break;
+        next_tok = vr.next_token;
+        pos += (vr.accepted + 1);
+        continue;
+      }
+
+      const int n_dft = dflash.draft_tokens(engine, next_tok, pos, K, drafts, nullptr);
+      total_drafted += n_dft;
+      const int R = 1 + n_dft;
+      verify_in.resize(static_cast<size_t>(R));
+      verify_in[0] = next_tok;
+      for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+      verify_pred.resize(static_cast<size_t>(R));
+      if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
+        std::fprintf(stderr, "\nDFlash verify error: %s\n", err.c_str());
+        return 1;
+      }
+      ++total_steps;
+      int acc = 0;
+      bool hit_eos = false;
+      while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
+        const int32_t tid = drafts[static_cast<size_t>(acc)];
+        if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+        print_tok(tid);
+        ++acc;
+        if (static_cast<int>(out_ids.size()) >= max_tokens) break;
+      }
+      total_accepted += acc;
+      dflash.inject_from_device(engine, engine.d_dflash_tap(), acc + 1, pos);
+      if (hit_eos || static_cast<int>(out_ids.size()) >= max_tokens) break;
+      next_tok = verify_pred[static_cast<size_t>(acc)];
+      pos += (acc + 1);
+    }
+  } else if (!use_mtp) {
     for (int g = 0; g < max_tokens; ++g) {
       if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
       print_tok(next_tok);
@@ -262,8 +350,9 @@ int main(int argc, char** argv) {
               out_ids.size(), dec_ms, out_ids.size() * 1000.0 / dec_ms,
               tot_exp ? 100.0 * p.exp_hits / tot_exp : 0.0,
               static_cast<long long>(p.exp_hits), static_cast<long long>(tot_exp));
-  if (use_mtp) {
-    std::printf(" | MTP(acc=%.1f%% tok/st=%.2f)",
+  if (use_dflash || use_mtp) {
+    std::printf(" | %s(acc=%.1f%% tok/st=%.2f)",
+                use_dflash ? "DF" : "MTP",
                 total_drafted ? 100.0 * total_accepted / total_drafted : 0.0,
                 total_steps ? static_cast<double>(out_ids.size()) / total_steps : 0.0);
   }

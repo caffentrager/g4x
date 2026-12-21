@@ -15,6 +15,7 @@
 
 #include "g4x/gemma4_ops.h"
 #include "g4x/kernels.h"
+#include "gpu_ptx/dflash_kernels.h"
 #include "loader/g4x_q4_pack.h"
 #include "vision/gemma4_vision.h"
 #include "loader/json_min.h"
@@ -328,9 +329,17 @@ void Gemma4Engine::unload() {
   if (h_pf_toks_) { cudaFreeHost(h_pf_toks_); h_pf_toks_ = nullptr; }
   if (h_pf_ws_) { cudaFreeHost(h_pf_ws_); h_pf_ws_ = nullptr; }
   if (h_pf_p2e_) { cudaFreeHost(h_pf_p2e_); h_pf_p2e_ = nullptr; }
+  if (h_dflash_tap_) { cudaFreeHost(h_dflash_tap_); h_dflash_tap_ = nullptr; }
+  if (d_dflash_tap_) { cudaFree(d_dflash_tap_); d_dflash_tap_ = nullptr; }
+  dflash_tap_layers_.clear();
+  dflash_prefill_cb_ = nullptr;
   if (h_pf_embed_big_) { cudaFreeHost(h_pf_embed_big_); h_pf_embed_big_ = nullptr; }
   if (h_pf_top_ids_big_) { cudaFreeHost(h_pf_top_ids_big_); h_pf_top_ids_big_ = nullptr; }
   if (h_pf_top_w_big_) { cudaFreeHost(h_pf_top_w_big_); h_pf_top_w_big_ = nullptr; }
+  if (emb_u8_reg_) { cudaFreeHost(emb_u8_reg_); emb_u8_reg_ = nullptr; }
+  if (emb_scale_reg_) { cudaFreeHost(emb_scale_reg_); emb_scale_reg_ = nullptr; }
+  d_emb_u8_zc_ = nullptr;
+  d_emb_scale_zc_ = nullptr;
   if (h_exp_arena_) {
     if (experts_pinned_) {
       cudaHostUnregister(h_exp_arena_);
@@ -413,7 +422,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
     if (!r || !r->has_bits) return nullptr;
     return static_cast<uint32_t*>(upload_bytes(ff_.part_ptr(r->bits), r->bits.nbytes, counter));
   };
-  const int q4_mask = (cfg.dense_q4 && !cfg.exact_f32) ? (cfg.dense_q4_mask & 7) : 0;
+  const int q4_mask = (cfg.dense_q4 && !cfg.exact_f32) ? (cfg.dense_q4_mask & 15) : 0;
   const int q6_mask = (cfg.dense_q4 && !cfg.exact_f32) ? (cfg.dense_q6_mask & 6) : 0;
   Q4Sidecar q4_sidecar;
   if ((q4_mask | q6_mask) != 0) {
@@ -581,6 +590,38 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   emb_u8_ = ff_.part_ptr(emb_rec->u8);
   emb_scale_ = reinterpret_cast<const uint16_t*>(ff_.part_ptr(emb_rec->scale));
   emb_dim_ = static_cast<int>(emb_rec->shape[1]);
+  // Zero-copy GPU-mapped pinned copy of embed_tokens (0 MiB VRAM!) for CUDA 13.1 Conditional WHILE MTP graph + DFlash.
+  {
+    auto alloc_zc = [](const void* src, size_t nbytes, void** host_out) -> const void* {
+      void* h = nullptr;
+      if (cudaHostAlloc(&h, nbytes, cudaHostAllocMapped) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+      }
+      std::memcpy(h, src, nbytes);
+      void* d = nullptr;
+      if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFreeHost(h);
+        return nullptr;
+      }
+      *host_out = h;
+      return d;
+    };
+    const auto te0 = std::chrono::steady_clock::now();
+    d_emb_u8_zc_ = static_cast<const uint8_t*>(alloc_zc(emb_u8_, emb_rec->u8.nbytes, &emb_u8_reg_));
+    d_emb_scale_zc_ = static_cast<const uint16_t*>(alloc_zc(emb_scale_, emb_rec->scale.nbytes, &emb_scale_reg_));
+    if (!d_emb_u8_zc_ || !d_emb_scale_zc_) {
+      if (emb_u8_reg_) { cudaFreeHost(emb_u8_reg_); emb_u8_reg_ = nullptr; }
+      if (emb_scale_reg_) { cudaFreeHost(emb_scale_reg_); emb_scale_reg_ = nullptr; }
+      d_emb_u8_zc_ = nullptr;
+      d_emb_scale_zc_ = nullptr;
+    } else if (cfg.verbose) {
+      const double reg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count();
+      std::printf("[g4x] embed_tokens zero-copy mapped in %.1f ms (0 MiB VRAM, %.1f MiB RAM)\n",
+                  reg_ms, (emb_rec->u8.nbytes + emb_rec->scale.nbytes) / (1024.0 * 1024.0));
+    }
+  }
 
   d_final_norm_ = upload_bf16_as_f32("model.language_model.norm.weight", &stats_.non_expert_vram_bytes);
   d_lm_sign_in_ = upload_signs("HEAD.in.lm_head", &stats_.non_expert_vram_bytes);
@@ -615,18 +656,20 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
     lw.d_q_sign_in = upload_signs("L" + std::to_string(l) + ".in.self_attn.q_proj", &stats_.non_expert_vram_bytes);
     lw.d_o_sign_in = upload_signs("L" + std::to_string(l) + ".in.self_attn.o_proj", &stats_.non_expert_vram_bytes);
     const std::string lp = "L" + std::to_string(l) + ".";
+    int prec_attn_l = prec_attn;
+    if (prec_attn_l == 0 && (q4_mask & 8) && !lw.is_global && l != 0) prec_attn_l = 4;
     if (!lw.is_global) {
       if (!upload_plain8_concat(
               {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"},
-              lp + "qkv", prec_attn, lw.d_q_sign_in, &stats_.non_expert_vram_bytes, lw.qkv_concat,
+              lp + "qkv", prec_attn_l, lw.d_q_sign_in, &stats_.non_expert_vram_bytes, lw.qkv_concat,
               {&lw.q_proj, &lw.k_proj, &lw.v_proj})) return false;
     } else {
       if (!upload_plain8_concat(
               {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight"},
-              lp + "qkv", prec_attn, lw.d_q_sign_in, &stats_.non_expert_vram_bytes, lw.qkv_concat,
+              lp + "qkv", prec_attn_l, lw.d_q_sign_in, &stats_.non_expert_vram_bytes, lw.qkv_concat,
               {&lw.q_proj, &lw.k_proj})) return false;
     }
-    if (!upload_plain8(p + "self_attn.o_proj.weight", lp + "o", prec_attn, lw.d_o_sign_in, &stats_.non_expert_vram_bytes, lw.o_proj)) return false;
+    if (!upload_plain8(p + "self_attn.o_proj.weight", lp + "o", prec_attn_l, lw.d_o_sign_in, &stats_.non_expert_vram_bytes, lw.o_proj)) return false;
 
     // Shared MLP
     lw.d_ffn_norm = upload_bf16_as_f32(p + "pre_feedforward_layernorm.weight", &stats_.non_expert_vram_bytes);
@@ -1057,10 +1100,13 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   stats_.load_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
   if (cfg.verbose) {
-    char dense_desc[64];
-    std::snprintf(dense_desc, sizeof(dense_desc), "lm=Q%d,attn=Q%d,mlp=Q%d",
+    char dense_desc[80];
+    const char* attn_desc = (prec_attn == 6) ? "Q6"
+                          : (prec_attn == 4) ? "Q4"
+                          : ((q4_mask & 8) ? "SWA4/G8" : "Q8");
+    std::snprintf(dense_desc, sizeof(dense_desc), "lm=Q%d,attn=%s,mlp=Q%d",
                   prec_lm == 4 ? 4 : 8,
-                  prec_attn == 6 ? 6 : (prec_attn == 4 ? 4 : 8),
+                  attn_desc,
                   prec_mlp == 6 ? 6 : (prec_mlp == 4 ? 4 : 8));
     std::printf(
         "[g4x] Loaded in %.2fs | dense=%s | non_exp=%.1f MiB kv=%.1f MiB scratch=%.1f MiB exp=%.1f MiB | "
@@ -2005,37 +2051,41 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       for (int e : gpu_exps) {
         const DevExpert& de = lw.dev_exp[e];
         const auto& vec = exp_routes[static_cast<size_t>(e)];
-        gpu::BatchedExpWork& wk = h_wk[n_work];
-        wk.gu_streams = de.gu_streams;
-        wk.gu_s_row = de.gu_s_row;
-        wk.gu_out_signs = de.gu_out_signs;
-        wk.dn_streams = de.dn_streams;
-        wk.dn_s_row = de.dn_s_row;
-        wk.dn_out_signs = de.dn_out_signs;
-        wk.dn_sign_in = de.dn_sign_in;
-        wk.gu_unit = de.gu_unit;
-        wk.dn_unit = de.dn_unit;
-        wk.pair_base = total_pairs;
-        wk.cnt = static_cast<int32_t>(vec.size());
-        wk.gu_code = (de.gu_code == CodeType::T5) ? 1 : 0;
-        wk.dn_code = (de.dn_code == CodeType::T5) ? 1 : 0;
-        for (size_t i = 0; i < vec.size(); ++i) {
-          wk.tok[i] = vec[i].tok;
-          wk.w[i] = vec[i].w;
-          const int pidx = total_pairs + static_cast<int>(i);
-          h_pair_to_work_[pidx] = n_work;
-          // Record in router slot for deterministic order
-          for (int k = 0; k < spec::kTopK; ++k) {
-            if (h_top_ids_[vec[i].tok * spec::kTopK + k] == e) {
-              pair_of[static_cast<size_t>(vec[i].tok)][static_cast<size_t>(k)] = pidx;
-              break;
+        // Chunk by <= 8 tokens per BatchedExpWork so R=9..16 verify never overflows wk.tok[8]!
+        for (size_t voff = 0; voff < vec.size(); voff += 8) {
+          const size_t vcnt = std::min<size_t>(8, vec.size() - voff);
+          gpu::BatchedExpWork& wk = h_wk[n_work];
+          wk.gu_streams = de.gu_streams;
+          wk.gu_s_row = de.gu_s_row;
+          wk.gu_out_signs = de.gu_out_signs;
+          wk.dn_streams = de.dn_streams;
+          wk.dn_s_row = de.dn_s_row;
+          wk.dn_out_signs = de.dn_out_signs;
+          wk.dn_sign_in = de.dn_sign_in;
+          wk.gu_unit = de.gu_unit;
+          wk.dn_unit = de.dn_unit;
+          wk.pair_base = total_pairs;
+          wk.cnt = static_cast<int32_t>(vcnt);
+          wk.gu_code = (de.gu_code == CodeType::T5) ? 1 : 0;
+          wk.dn_code = (de.dn_code == CodeType::T5) ? 1 : 0;
+          for (size_t i = 0; i < vcnt; ++i) {
+            const auto& rv = vec[voff + i];
+            wk.tok[i] = rv.tok;
+            wk.w[i] = rv.w;
+            const int pidx = total_pairs + static_cast<int>(i);
+            h_pair_to_work_[pidx] = n_work;
+            for (int k = 0; k < spec::kTopK; ++k) {
+              if (h_top_ids_[rv.tok * spec::kTopK + k] == e) {
+                pair_of[static_cast<size_t>(rv.tok)][static_cast<size_t>(k)] = pidx;
+                break;
+              }
             }
           }
+          if (wk.gu_code == 0) gu4[n_gu4++] = n_work; else gu5[n_gu5++] = n_work;
+          if (wk.dn_code == 0) dn4[n_dn4++] = n_work; else dn5[n_dn5++] = n_work;
+          total_pairs += wk.cnt;
+          ++n_work;
         }
-        if (wk.gu_code == 0) gu4[n_gu4++] = n_work; else gu5[n_gu5++] = n_work;
-        if (wk.dn_code == 0) dn4[n_dn4++] = n_work; else dn5[n_dn5++] = n_work;
-        total_pairs += wk.cnt;
-        ++n_work;
       }
 
       for (int r = 0; r < R; ++r) {
@@ -2582,6 +2632,24 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         next_norm, next_sign_in, d_x_i8_, d_x_sc_, d_x_sum_, nullptr, stream_main_);
     if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.combine_ms += ms_since(tp); }
 
+    // Optional DFlash target feature tap (captures 0-based layer OUTPUT immediately after residual + layer_scalar)
+    if (!dflash_tap_layers_.empty()) {
+      const int slot = dflash_layer_to_slot_[l];
+      if (slot >= 0) {
+        const int n_taps = static_cast<int>(dflash_tap_layers_.size());
+        if (!in_prefill_ && is_verify && d_dflash_tap_) {
+          dflash::launch_tap_pack(d_x_, R, spec::kHiddenSize, slot, n_taps, d_dflash_tap_, stream_main_);
+        } else if (dflash_prefill_cb_ && h_dflash_tap_) {
+          cuda_chk(cudaMemcpy2DAsync(
+              h_dflash_tap_ + static_cast<size_t>(slot) * spec::kHiddenSize,
+              static_cast<size_t>(n_taps) * spec::kHiddenSize * sizeof(float),
+              d_x_, static_cast<size_t>(spec::kHiddenSize) * sizeof(float),
+              static_cast<size_t>(spec::kHiddenSize) * sizeof(float),
+              static_cast<size_t>(R), cudaMemcpyDeviceToHost, stream_main_), "D2H dflash tap");
+        }
+      }
+    }
+
     // Smooth 4-slot trickle LRFU warmup across all 30 layers
     if (!cfg_.all_cpu_experts && !cold_exps.empty()) {
       if (is_verify) {
@@ -2612,6 +2680,10 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         }
       }
     }
+  }
+  if ((in_prefill_ || !is_verify) && !dflash_tap_layers_.empty() && dflash_prefill_cb_ && h_dflash_tap_) {
+    cuda_chk(cudaStreamSynchronize(stream_main_), "sync dflash prefill tap");
+    dflash_prefill_cb_(h_dflash_tap_, R, pos0);
   }
   global_step_ += static_cast<uint64_t>(R);
 
@@ -3343,7 +3415,12 @@ bool Gemma4Engine::prefill_tokens(const int32_t* tokens, int n_tokens, int pos0,
                                   int32_t* next_token_out, float* max_logit_out,
                                   std::string* err) {
   if (n_tokens <= 0) return true;
-  if (!cfg_.all_cpu_experts && !cfg_.exact_f32 && !cfg_.kv_fp16 &&
+  struct PrefillGuard {
+    bool& flag;
+    explicit PrefillGuard(bool& f) : flag(f) { flag = true; }
+    ~PrefillGuard() { flag = false; }
+  } prefill_guard{in_prefill_};
+  if (!dflash_prefill_cb_ && !cfg_.all_cpu_experts && !cfg_.exact_f32 && !cfg_.kv_fp16 &&
       experts_pinned_ && n_tokens >= 1024 && cache_slots_.size() >= 300) {
     PrefillBorrowCtx bctx;
     int chosen_n_chunks = 0;
@@ -3405,6 +3482,66 @@ bool Gemma4Engine::check_finite_residual(bool* is_finite_out, float* l2_out) {
   if (is_finite_out) *is_finite_out = ok;
   if (l2_out) *l2_out = static_cast<float>(std::sqrt(ss));
   return true;
+}
+
+void Gemma4Engine::enable_dflash_tap(const std::vector<int>& layer_ids, PrefillTapCallback cb) {
+  if (d_dflash_tap_) { cudaFree(d_dflash_tap_); d_dflash_tap_ = nullptr; }
+  if (h_dflash_tap_) { cudaFreeHost(h_dflash_tap_); h_dflash_tap_ = nullptr; }
+  dflash_tap_layers_ = layer_ids;
+  dflash_prefill_cb_ = std::move(cb);
+  for (int i = 0; i < spec::kNumLayers; ++i) dflash_layer_to_slot_[i] = -1;
+  for (size_t k = 0; k < layer_ids.size(); ++k) {
+    const int lid = layer_ids[k];
+    if (lid >= 0 && lid < spec::kNumLayers) dflash_layer_to_slot_[lid] = static_cast<int>(k);
+  }
+  if (!layer_ids.empty()) {
+    const size_t n_taps = layer_ids.size();
+    const size_t dev_bytes = static_cast<size_t>(spec::kMaxVerifyRows) * n_taps * spec::kHiddenSize * sizeof(float);
+    const size_t host_bytes = static_cast<size_t>(spec::kMaxPrefillChunk) * n_taps * spec::kHiddenSize * sizeof(float);
+    cuda_chk(cudaMalloc(&d_dflash_tap_, dev_bytes), "alloc d_dflash_tap");
+    cuda_chk(cudaMallocHost(&h_dflash_tap_, host_bytes), "pin h_dflash_tap");
+  }
+}
+
+void Gemma4Engine::run_lm_head_batch_argmax(const float* d_hidden, int n_rows, int32_t* h_out_toks) const {
+  if (n_rows <= 0) return;
+  gpu::launch_rot_in_a8(d_hidden, d_lm_sign_in_, n_rows, spec::kHiddenSize, 256,
+                        d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
+  if (lm_head_.is_q4()) {
+    ops::launch_q4_lm_head_batch_argmax(
+        lm_head_.q4_qs, lm_head_.q4_sc, lm_head_.M, lm_head_.K, n_rows,
+        d_x_i8_, d_x_sc_, spec::kFinalLogitSoftcap,
+        d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
+  } else {
+    ops::launch_plain8_lm_head_batch_argmax(
+        lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, n_rows,
+        d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap,
+        d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
+  }
+  cuda_chk(cudaMemcpyAsync(h_out_toks, d_lm_out_idx_, static_cast<size_t>(n_rows) * sizeof(int32_t),
+                           cudaMemcpyDeviceToHost, stream_main_), "D2H df argmax");
+  cuda_chk(cudaStreamSynchronize(stream_main_), "sync df argmax");
+}
+
+void Gemma4Engine::run_lm_head_batch_logits(const float* d_hidden, int n_rows,
+                                            float* h_out_logits, float softcap) const {
+  if (n_rows <= 0) return;
+  gpu::launch_rot_in_a8(d_hidden, d_lm_sign_in_, n_rows, spec::kHiddenSize, 256,
+                        d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
+  float* d_logits = d_qkv_raw_;  // 36 MiB Union Arena A >= 15 MiB for R=15!
+  if (lm_head_.is_q4()) {
+    ops::launch_q4_lm_head_batch_logits(
+        lm_head_.q4_qs, lm_head_.q4_sc, lm_head_.M, lm_head_.K, n_rows,
+        d_x_i8_, d_x_sc_, softcap, d_logits, stream_main_);
+  } else {
+    ops::launch_plain8_lm_head_batch_logits(
+        lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, n_rows,
+        d_x_i8_, d_x_sc_, d_x_sum_, softcap, d_logits, stream_main_);
+  }
+  cuda_chk(cudaMemcpyAsync(h_out_logits, d_logits,
+                           static_cast<size_t>(n_rows) * lm_head_.M * sizeof(float),
+                           cudaMemcpyDeviceToHost, stream_main_), "D2H df logits");
+  cuda_chk(cudaStreamSynchronize(stream_main_), "sync df logits");
 }
 
 }  // namespace g4x

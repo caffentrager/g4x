@@ -307,11 +307,13 @@ __global__ void q4_0_lm_argmax_s1_kernel(const uint8_t* __restrict__ qs,
     const float logit = warp_sum(partial);
     if (lane == 0) {
       if (logit > best_v) {
-        sum_exp = (best_v == -FLT_MAX) ? 1.0f : (sum_exp * __expf(best_v - logit) + 1.0f);
+        const float diff = best_v - logit;
+        sum_exp = (best_v == -FLT_MAX || diff < -18.0f) ? 1.0f : (sum_exp * __expf(diff) + 1.0f);
         best_v = logit;
         best_i = r;
       } else {
-        sum_exp += __expf(logit - best_v);
+        const float diff = logit - best_v;
+        if (diff > -18.0f) sum_exp += __expf(diff);
       }
     }
   }
@@ -505,6 +507,78 @@ void launch_q4_0_lm_head_logits(const uint8_t* d_qs, const __half* d_wsc, int V,
   (void)K;
   constexpr int nblk = 276;
   q4_0_lm_logits_kernel<<<nblk, 256, 0, s>>>(d_qs, d_wsc, V, d_xq, d_xd, d_xs, d_logits_out);
+}
+
+__device__ __forceinline__ float bf16_to_f32_dev(uint16_t b) {
+  return __uint_as_float(static_cast<uint32_t>(b) << 16);
+}
+
+__global__ void embed_lookup_i8_scaled_kernel(const uint8_t* __restrict__ emb_u8,
+                                              const uint16_t* __restrict__ emb_sc,
+                                              const int32_t* __restrict__ tok_id_ptr,
+                                              int dim, float emb_scale,
+                                              float* __restrict__ out) {
+  const int32_t tok = *tok_id_ptr;
+  const uint8_t* row = emb_u8 + static_cast<size_t>(tok) * dim;
+  const float sc = __half2float(__ushort_as_half(emb_sc[tok])) * emb_scale;
+  for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+    out[i] = (static_cast<float>(row[i]) - 128.0f) * sc;
+  }
+}
+
+__global__ void mtp_step_gate_kernel(MtpLoopState* __restrict__ st,
+                                     const int32_t* __restrict__ out_tok_ptr,
+                                     const float* __restrict__ out_prob_ptr,
+                                     cudaGraphConditionalHandle while_h,
+                                     cudaGraphConditionalHandle post_h) {
+  if (threadIdx.x != 0) return;
+  const int step = st->step;
+  const int32_t tok = *out_tok_ptr;
+  const float prob = *out_prob_ptr;
+  float cum = st->cum_prob * prob;
+  bool keep_going = false;
+
+  if (st->p_min > 0.0f) {
+    const float keep_floor = (step == 0) ? 0.25f : 0.35f;
+    if (prob >= keep_floor && cum >= 0.15f) {
+      st->out_tokens[st->n_out++] = tok;
+      st->cur_tok = tok;
+    }
+    keep_going = (step + 1 < st->max_k) && (cum >= st->p_min);
+  } else {
+    st->out_tokens[st->n_out++] = tok;
+    st->cur_tok = tok;
+    keep_going = (step + 1 < st->max_k);
+  }
+  st->cum_prob = cum;
+  st->step = step + 1;
+  cudaGraphSetConditional(while_h, keep_going ? 1u : 0u);
+  cudaGraphSetConditional(post_h, keep_going ? 1u : 0u);
+}
+
+void launch_embed_lookup_i8_scaled(const uint8_t* d_emb_u8, const uint16_t* d_emb_sc,
+                                   const int32_t* d_tok_id, int dim, float emb_scale,
+                                   float* d_out, cudaStream_t s) {
+  embed_lookup_i8_scaled_kernel<<<1, 256, 0, s>>>(d_emb_u8, d_emb_sc, d_tok_id, dim, emb_scale, d_out);
+}
+
+void add_mtp_step_gate_node(cudaGraph_t graph,
+                            const cudaGraphNode_t* deps, size_t n_deps,
+                            MtpLoopState* d_state,
+                            const int32_t* d_out_tok,
+                            const float* d_out_prob,
+                            cudaGraphConditionalHandle while_handle,
+                            cudaGraphConditionalHandle post_handle,
+                            cudaGraphNode_t* node_out) {
+  cudaKernelNodeParams kp{};
+  kp.func = reinterpret_cast<void*>(mtp_step_gate_kernel);
+  kp.gridDim = dim3(1);
+  kp.blockDim = dim3(32);
+  kp.sharedMemBytes = 0;
+  void* args[] = {&d_state, &d_out_tok, &d_out_prob, &while_handle, &post_handle};
+  kp.kernelParams = args;
+  kp.extra = nullptr;
+  cudaGraphAddKernelNode(node_out, graph, deps, n_deps, &kp);
 }
 
 }  // namespace g4x::mtp

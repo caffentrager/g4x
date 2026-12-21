@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -41,22 +42,30 @@ void split_q4_0(const uint8_t* src, int M, int K, std::vector<uint8_t>& qs_out, 
 }  // namespace
 
 void MtpDrafter::unload() {
+  if (graph_loop_exec_) { cudaGraphExecDestroy(graph_loop_exec_); graph_loop_exec_ = nullptr; }
+  if (graph_loop_) { cudaGraphDestroy(graph_loop_); graph_loop_ = nullptr; }
   if (graph_exec_) { cudaGraphExecDestroy(graph_exec_); graph_exec_ = nullptr; }
   if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }
   if (graph_stoch_exec_) { cudaGraphExecDestroy(graph_stoch_exec_); graph_stoch_exec_ = nullptr; }
   if (graph_stoch_) { cudaGraphDestroy(graph_stoch_); graph_stoch_ = nullptr; }
   cap_kv_swa_ = nullptr;
   cap_kv_glob_ = nullptr;
+  cap_loop_kv_swa_ = nullptr;
+  cap_loop_kv_glob_ = nullptr;
+  cap_loop_emb_u8_ = nullptr;
+  cond_graph_failed_ = false;
   cap_stoch_kv_swa_ = nullptr;
   cap_stoch_kv_glob_ = nullptr;
   cap_stoch_d_logits_ = nullptr;
   cap_stoch_h_logits_ = nullptr;
   if (d_slab_) { cudaFree(d_slab_); d_slab_ = nullptr; }
   if (d_scratch_) { cudaFree(d_scratch_); d_scratch_ = nullptr; }
+  d_loop_state_ = nullptr;
   if (h_emb_) { cudaFreeHost(h_emb_); h_emb_ = nullptr; }
   if (h_tok_) { cudaFreeHost(h_tok_); h_tok_ = nullptr; }
   if (h_prob_) { cudaFreeHost(h_prob_); h_prob_ = nullptr; }
   if (h_pos_seen_) { cudaFreeHost(h_pos_seen_); h_pos_seen_ = nullptr; }
+  if (h_loop_state_) { cudaFreeHost(h_loop_state_); h_loop_state_ = nullptr; }
   loaded_ = false;
   vram_bytes_ = 0;
 }
@@ -242,6 +251,7 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err) {
   const size_t o_ot = take_scr(sizeof(int32_t));
   const size_t o_op = take_scr(sizeof(float));
   const size_t o_ps = take_scr(2 * sizeof(int32_t));
+  const size_t o_ls = take_scr(sizeof(mtp::MtpLoopState));
 
   cuda_chk(cudaMalloc(&d_scratch_, scr_off), "mtp scratch alloc");
   auto* sb = static_cast<uint8_t*>(d_scratch_);
@@ -262,11 +272,13 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err) {
   d_out_tok_ = reinterpret_cast<int32_t*>(sb + o_ot);
   d_out_prob_ = reinterpret_cast<float*>(sb + o_op);
   d_pos_seen_ = reinterpret_cast<int32_t*>(sb + o_ps);
+  d_loop_state_ = sb + o_ls;
 
   cuda_chk(cudaMallocHost(&h_emb_, kBackbone * sizeof(float)), "mtp pin h_emb");
   cuda_chk(cudaMallocHost(&h_tok_, sizeof(int32_t)), "mtp pin h_tok");
   cuda_chk(cudaMallocHost(&h_prob_, sizeof(float)), "mtp pin h_prob");
   cuda_chk(cudaMallocHost(&h_pos_seen_, 2 * sizeof(int32_t)), "mtp pin h_pos_seen");
+  cuda_chk(cudaMallocHost(&h_loop_state_, sizeof(mtp::MtpLoopState)), "mtp pin h_loop_state");
 
   vram_bytes_ = slab_bytes + scr_off;
   load_sec_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -294,6 +306,173 @@ int MtpDrafter::draft_tokens(const Gemma4Engine& target, int32_t anchor, const f
 
   const auto kv_swa = target.shared_kv_view(28);
   const auto kv_glob = target.shared_kv_view(29);
+
+  // Fast path: CUDA 13.1 Conditional WHILE + IF Graph (1 launch + 1 sync for ALL 1..max_k steps,
+  // zero-copy GPU embedding lookup, skips post_proj on final step!)
+  const uint8_t* d_emb_u8_zc = target.emb_u8_dev();
+  const uint16_t* d_emb_sc_zc = target.emb_scale_dev();
+  if (!cond_graph_failed_ && d_emb_u8_zc && d_emb_sc_zc && max_k <= 16) {
+    auto* d_st = static_cast<mtp::MtpLoopState*>(d_loop_state_);
+    auto* h_st = static_cast<mtp::MtpLoopState*>(h_loop_state_);
+
+    if (!graph_loop_exec_ || cap_loop_kv_swa_ != kv_swa.v_i8 || cap_loop_kv_glob_ != kv_glob.v_i8 ||
+        cap_loop_emb_u8_ != d_emb_u8_zc) {
+      if (graph_loop_exec_) { cudaGraphExecDestroy(graph_loop_exec_); graph_loop_exec_ = nullptr; }
+      if (graph_loop_) { cudaGraphDestroy(graph_loop_); graph_loop_ = nullptr; }
+      ops::init_rope_tables();
+      cuda_chk(cudaStreamSynchronize(s), "mtp loop sync before capture");
+
+      const char* fail_step = "ok";
+      cudaError_t ge = cudaGraphCreate(&graph_loop_, 0);
+      if (ge != cudaSuccess) fail_step = "cudaGraphCreate";
+      cudaGraphConditionalHandle while_h = 0, post_h = 0;
+      if (ge == cudaSuccess) { ge = cudaGraphConditionalHandleCreate(&while_h, graph_loop_, 1, cudaGraphCondAssignDefault); if (ge != cudaSuccess) fail_step = "handle_while"; }
+      if (ge == cudaSuccess) { ge = cudaGraphConditionalHandleCreate(&post_h, graph_loop_, 0, cudaGraphCondAssignDefault); if (ge != cudaSuccess) fail_step = "handle_post"; }
+
+      cudaGraph_t while_body = nullptr;
+      cudaGraphNode_t while_node = nullptr;
+      if (ge == cudaSuccess) {
+        cudaGraphNodeParams wp{};
+        wp.type = cudaGraphNodeTypeConditional;
+        wp.conditional.handle = while_h;
+        wp.conditional.type = cudaGraphCondTypeWhile;
+        wp.conditional.size = 1;
+        wp.conditional.phGraph_out = nullptr;
+        ge = cudaGraphAddNode(&while_node, graph_loop_, nullptr, nullptr, 0, &wp);
+        if (ge != cudaSuccess) fail_step = "add_while_node";
+        else if (!wp.conditional.phGraph_out || !wp.conditional.phGraph_out[0]) { ge = cudaErrorInvalidValue; fail_step = "while_body_null"; }
+        else while_body = wp.conditional.phGraph_out[0];
+      }
+
+      cudaGraph_t step_graph = nullptr;
+      if (ge == cudaSuccess) {
+        ge = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+        if (ge != cudaSuccess) fail_step = "begin_cap_step";
+      }
+      if (ge == cudaSuccess) {
+        mtp::launch_embed_lookup_i8_scaled(d_emb_u8_zc, d_emb_sc_zc, &d_st->cur_tok, kBackbone, emb_scale, d_in_, s);
+        mtp::launch_quantize_q8_1(d_in_, 2 * kBackbone, d_xq_, d_xd_, d_xs_, s);
+        mtp::launch_q4_0_gemv(pre_proj_.qs, pre_proj_.sc, pre_proj_.M, pre_proj_.K, d_xq_, d_xd_, d_xs_, d_hs_, s);
+        mtp::launch_rms_norm_q8_1(d_hs_, layers_[0].d_attn_norm, kDim, spec::kRmsNormEps, d_xq_, d_xd_, d_xs_, nullptr, s);
+        for (int l = 0; l < kNumLayers; ++l) {
+          const Layer& lw = layers_[l];
+          const auto& kv = lw.is_global ? kv_glob : kv_swa;
+          mtp::launch_q4_0_gemv(lw.wq.qs, lw.wq.sc, lw.wq.M, lw.wq.K, d_xq_, d_xd_, d_xs_, d_q_raw_, s);
+          ops::launch_q_norm_rope_only(d_q_raw_, lw.d_q_norm, lw.n_q, lw.hd, lw.rot_pairs, spec::kRmsNormEps, 0,
+                                       d_q_rot_, s, &d_st->pos_seen[0]);
+          ops::launch_gqa_attn_i8(
+              d_q_rot_, kv.k_i8, kv.k_sc, kv.v_i8, kv.v_sc, kv.k_norm,
+              1, lw.n_q, kv.n_kv, lw.hd, 0, kv.kv_cap, lw.window, kv.k_eq_v,
+              d_att_, nullptr, s, &d_st->pos_seen[1]);
+          mtp::launch_quantize_q8_1(d_att_, lw.wo.K, d_xq_, d_xd_, d_xs_, s);
+          mtp::launch_q4_0_gemv(lw.wo.qs, lw.wo.sc, lw.wo.M, lw.wo.K, d_xq_, d_xd_, d_xs_, d_tmp_, s);
+          mtp::launch_res_add_norm_scale_next_q8_1(
+              d_hs_, d_tmp_, lw.d_post_attn_norm, 1.0f, lw.d_ffn_norm, kDim, spec::kRmsNormEps, d_xq_, d_xd_, d_xs_, s);
+          mtp::launch_q4_0_gemv(lw.ffn_gu.qs, lw.ffn_gu.sc, lw.ffn_gu.M, lw.ffn_gu.K, d_xq_, d_xd_, d_xs_, d_ff_gu_, s);
+          mtp::launch_gelu_mul_q8_1(d_ff_gu_, d_ff_gu_ + kFfn, kFfn, d_xq_, d_xd_, d_xs_, s);
+          mtp::launch_q4_0_gemv(lw.ffn_down.qs, lw.ffn_down.sc, lw.ffn_down.M, lw.ffn_down.K, d_xq_, d_xd_, d_xs_, d_tmp_, s);
+          const float* next_nw = (l + 1 < kNumLayers) ? layers_[l + 1].d_attn_norm : d_out_norm_;
+          mtp::launch_res_add_norm_scale_next_q8_1(
+              d_hs_, d_tmp_, lw.d_post_ffw_norm, lw.layer_scalar, next_nw, kDim, spec::kRmsNormEps, d_xq_, d_xd_, d_xs_, s);
+        }
+        mtp::launch_q4_0_lm_head_argmax_prob(
+            lm_head_.qs, lm_head_.sc, kVocab, kDim, d_xq_, d_xd_, d_xs_,
+            d_blk_val_, d_blk_idx_, d_blk_lse_, d_out_tok_, d_out_prob_, s);
+        ge = cudaStreamEndCapture(s, &step_graph);
+        if (ge != cudaSuccess) fail_step = "end_cap_step";
+      }
+
+      cudaGraph_t post_graph = nullptr;
+      if (ge == cudaSuccess) {
+        ge = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+        if (ge == cudaSuccess) {
+          mtp::launch_q4_0_gemv(post_proj_.qs, post_proj_.sc, post_proj_.M, post_proj_.K,
+                                d_xq_, d_xd_, d_xs_, d_in_ + kBackbone, s);
+          ge = cudaStreamEndCapture(s, &post_graph);
+          if (ge != cudaSuccess) fail_step = "end_cap_post";
+        } else {
+          fail_step = "begin_cap_post";
+        }
+      }
+
+      if (ge == cudaSuccess) {
+        cudaGraphNode_t step_node = nullptr;
+        ge = cudaGraphAddChildGraphNode(&step_node, while_body, nullptr, 0, step_graph);
+        if (ge != cudaSuccess) fail_step = "add_step_child";
+
+        cudaGraphNode_t gate_node = nullptr;
+        if (ge == cudaSuccess) {
+          mtp::add_mtp_step_gate_node(while_body, &step_node, 1,
+                                      d_st, d_out_tok_, d_out_prob_, while_h, post_h, &gate_node);
+          ge = cudaGetLastError();
+          if (ge != cudaSuccess) fail_step = "add_gate_node";
+        }
+
+        cudaGraph_t if_body = nullptr;
+        cudaGraphNode_t if_node = nullptr;
+        if (ge == cudaSuccess) {
+          cudaGraphNodeParams ip{};
+          ip.type = cudaGraphNodeTypeConditional;
+          ip.conditional.handle = post_h;
+          ip.conditional.type = cudaGraphCondTypeIf;
+          ip.conditional.size = 1;
+          ip.conditional.phGraph_out = nullptr;
+          ge = cudaGraphAddNode(&if_node, while_body, &gate_node, nullptr, 1, &ip);
+          if (ge != cudaSuccess) fail_step = "add_if_node";
+          else if (!ip.conditional.phGraph_out || !ip.conditional.phGraph_out[0]) { ge = cudaErrorInvalidValue; fail_step = "if_body_null"; }
+          else if_body = ip.conditional.phGraph_out[0];
+        }
+        if (ge == cudaSuccess) {
+          cudaGraphNode_t post_node = nullptr;
+          ge = cudaGraphAddChildGraphNode(&post_node, if_body, nullptr, 0, post_graph);
+          if (ge != cudaSuccess) fail_step = "add_post_child";
+        }
+      }
+      if (step_graph) cudaGraphDestroy(step_graph);
+      if (post_graph) cudaGraphDestroy(post_graph);
+
+      if (ge == cudaSuccess) {
+        ge = cudaGraphInstantiate(&graph_loop_exec_, graph_loop_, nullptr, nullptr, 0);
+        if (ge != cudaSuccess) fail_step = "instantiate";
+      }
+      if (ge != cudaSuccess) {
+        std::fprintf(stderr, "[g4x MTP] Conditional WHILE graph unavailable at %s (%s); using host-loop graph fallback\n",
+                     fail_step, cudaGetErrorString(ge));
+        if (graph_loop_exec_) { cudaGraphExecDestroy(graph_loop_exec_); graph_loop_exec_ = nullptr; }
+        if (graph_loop_) { cudaGraphDestroy(graph_loop_); graph_loop_ = nullptr; }
+        cond_graph_failed_ = true;
+      } else {
+        cap_loop_kv_swa_ = kv_swa.v_i8;
+        cap_loop_kv_glob_ = kv_glob.v_i8;
+        cap_loop_emb_u8_ = d_emb_u8_zc;
+        std::printf("[g4x MTP] Conditional WHILE+IF graph active (1 launch / all draft steps)\n");
+      }
+    }
+
+    if (graph_loop_exec_) {
+      h_st->pos_seen[0] = pos0;
+      h_st->pos_seen[1] = seen;
+      h_st->cur_tok = anchor;
+      h_st->step = 0;
+      h_st->n_out = 0;
+      h_st->max_k = max_k;
+      h_st->p_min = p_min;
+      h_st->cum_prob = 1.0f;
+      cuda_chk(cudaMemcpyAsync(d_st, h_st, offsetof(mtp::MtpLoopState, out_tokens),
+                               cudaMemcpyHostToDevice, s), "mtp loop H2D state");
+      cuda_chk(cudaGraphLaunch(graph_loop_exec_, s), "mtp loop graph launch");
+      cuda_chk(cudaMemcpyAsync(&h_st->n_out, &d_st->n_out,
+                               sizeof(mtp::MtpLoopState) - offsetof(mtp::MtpLoopState, n_out),
+                               cudaMemcpyDeviceToHost, s), "mtp loop D2H out");
+      cuda_chk(cudaStreamSynchronize(s), "mtp loop sync");
+      const int n_out = std::max(0, std::min(max_k, h_st->n_out));
+      out_tokens.assign(h_st->out_tokens, h_st->out_tokens + n_out);
+      if (draft_ms_out) {
+        *draft_ms_out += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      }
+      return n_out;
+    }
+  }
 
   // Upload {pos0, seen} once for all draft steps (used indirectly inside CUDA Graph!)
   h_pos_seen_[0] = pos0;
