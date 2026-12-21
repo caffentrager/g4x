@@ -218,7 +218,8 @@ void launch_batched_moe_a8(const BatchedExpWork* d_work, const int32_t* d_gu_t4_
                            float* d_moe_sum, cudaStream_t s);
 
 // Single-expert batched GPU execution (for PCIe-staged cold experts during large R>=16 prefill!):
-// Computes ALL `cnt` tokens (in slices of 8) for ONE staged expert and atomicAdds into d_moe_sum[tok, 2816].
+// Computes ALL `cnt` tokens (Tensor Core BN=32/64 for cnt>=9, dp4a slices of 8 for cnt<=8) for ONE staged expert
+// and atomicAdds into d_moe_sum[tok, 2816].
 void launch_staged_expert_batch_a8(CodeType gu_code, const uint32_t* gu_streams, const uint16_t* gu_s_row,
                                    const uint32_t* gu_out_signs, float gu_unit,
                                    CodeType dn_code, const uint32_t* dn_streams, const uint16_t* dn_s_row,
@@ -227,5 +228,56 @@ void launch_staged_expert_batch_a8(CodeType gu_code, const uint32_t* gu_streams,
                                    const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
                                    float* d_exp_gu_rot, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
                                    float* d_moe_pair_rot, float* d_moe_sum, cudaStream_t s);
+
+// ============================================================================
+// Phase 5: Fused FITQ T4/T5 -> Ampere sm_86 INT8 Tensor Core Prefill MoE
+// ============================================================================
+struct alignas(16) PrefillExpDesc {
+  const uint32_t* gu_streams;
+  const uint16_t* gu_s_row;
+  const uint32_t* gu_out_signs;
+  const uint32_t* dn_streams;
+  const uint16_t* dn_s_row;
+  const uint32_t* dn_out_signs;
+  const uint32_t* dn_sign_in;
+  float gu_unit;
+  float dn_unit;
+  int32_t pair_base;
+  int32_t cnt;
+  uint8_t gu_code;   // 0 = T4, 1 = T5
+  uint8_t dn_code;   // 0 = T4, 1 = T5
+  uint16_t pad;
+};
+
+struct PrefillTileRef {
+  int32_t exp_idx;
+  int32_t tok_off;
+};
+
+// Launch grouped resident-VRAM prefill MoE wave via fused FITQ-unpack + INT8 Tensor Core mma.sync.m16n8k32.
+// Scatters weighted inverse-rotated outputs via atomicAdd into d_moe_sum[R, 2816].
+void launch_prefill_moe_tc_a8(const PrefillExpDesc* d_descs,
+                              const PrefillTileRef* d_gu_t4_32, int n_gu4_32,
+                              const PrefillTileRef* d_gu_t4_64, int n_gu4_64,
+                              const PrefillTileRef* d_gu_t5_32, int n_gu5_32,
+                              const PrefillTileRef* d_gu_t5_64, int n_gu5_64,
+                              const PrefillTileRef* d_dn_t4_32, int n_dn4_32,
+                              const PrefillTileRef* d_dn_t4_64, int n_dn4_64,
+                              const PrefillTileRef* d_dn_t5_32, int n_dn5_32,
+                              const PrefillTileRef* d_dn_t5_64, int n_dn5_64,
+                              const int32_t* d_toks, const float* d_ws,
+                              const int32_t* d_pair_to_exp, int total_pairs,
+                              const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                              float* d_exp_gu_rot, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
+                              float* d_moe_pair_rot, float* d_moe_sum, cudaStream_t s);
+
+// Direct single-expert FITQ Tensor Core matmul helper (used for staged cold experts and unit tests).
+// When is_gate_up=true: M=1408, K=2816, gathers rows of d_x_i8 via d_toks[0..cnt-1].
+// When is_gate_up=false: M=2816, K=704, reads contiguous rows d_x_i8[0..cnt-1] (d_toks ignored).
+void launch_fitq_moe_tc_single_a8(CodeType code, bool is_gate_up,
+                                  const uint32_t* d_streams, const uint16_t* d_s_row, float unit,
+                                  const int32_t* d_toks, int cnt,
+                                  const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                                  float* d_y_rot, cudaStream_t s);
 
 }  // namespace g4x::gpu

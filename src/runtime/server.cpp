@@ -18,6 +18,7 @@
 #include <string_view>
 #include <vector>
 
+#include "g4x/prompt_lookup.h"
 #include "loader/json_min.h"
 #include "runtime/gemma4_engine.h"
 #include "runtime/mtp_drafter.h"
@@ -256,6 +257,7 @@ int main(int argc, char** argv) {
   int port = 8080;
   int spec_k = 5;
   float spec_pmin = 0.55f;
+  bool use_prompt_lookup = false;  // Opt-in via --prompt-lookup
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -267,20 +269,29 @@ int main(int argc, char** argv) {
     else if (a == "--vram-budget" && i + 1 < argc) cfg.vram_budget_mib = std::atoi(argv[++i]);
     else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
     else if (a == "--spec-pmin" && i + 1 < argc) spec_pmin = std::atof(argv[++i]);
+    else if (a == "--pcie-frac" && i + 1 < argc) cfg.pcie_frac = std::atof(argv[++i]);
+    else if (a == "--expert-profile" && i + 1 < argc) cfg.expert_profile_path = argv[++i];
+    else if (a == "--no-pin-ram") cfg.pin_ram_experts = false;
+    else if (a == "--prompt-lookup") use_prompt_lookup = true;
+    else if (a == "--no-prompt-lookup") use_prompt_lookup = false;
     else if (a == "--model-name" && i + 1 < argc) model_name = argv[++i];
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
     else if (a == "--help" || a == "-h") {
       std::printf(
           "Usage: g4x-serve [options]\n"
-          "  --model <dir>        FITQ 1.0 model directory\n"
-          "  --mtp <gguf>         Optional Gemma 4 MTP assistant drafter GGUF\n"
-          "  --host <ip>          Bind address (default 127.0.0.1)\n"
-          "  --port <port>        Listen port (default 8080)\n"
-          "  --ctx <tokens>       Max context length (default 16384)\n"
-          "  --vram-budget <MiB>  VRAM budget cap (default 7650)\n"
-          "  --spec-k <N>         MTP max draft length (default 5)\n"
-          "  --spec-pmin <F>      MTP cumulative confidence threshold (default 0.55)\n"
-          "  --model-name <id>    Reported OpenAI model id\n");
+          "  --model <dir>            FITQ 1.0 model directory\n"
+          "  --mtp <gguf>             Optional Gemma 4 MTP assistant drafter GGUF\n"
+          "  --host <ip>              Bind address (default 127.0.0.1)\n"
+          "  --port <port>            Listen port (default 8080)\n"
+          "  --ctx <tokens>           Max context length (default 16384)\n"
+          "  --vram-budget <MiB>      VRAM budget cap (default 7650)\n"
+          "  --spec-k <N>             MTP max draft length (default 5)\n"
+          "  --spec-pmin <F>          MTP cumulative confidence threshold (default 0.55)\n"
+          "  --pcie-frac <F>          Decode cold-miss PCIe DMA offload fraction (default 0.0)\n"
+          "  --expert-profile <path>  Load/save learned VRAM expert hit profile\n"
+          "  --no-pin-ram             Disable contiguous pinned RAM expert arena\n"
+          "  --prompt-lookup          Enable opt-in context prompt-lookup auxiliary drafter\n"
+          "  --model-name <id>        Reported OpenAI model id\n");
       return 0;
     }
   }
@@ -611,6 +622,7 @@ int main(int argc, char** argv) {
         }
       } else {
         int tap_row_idx = 0;
+        int pl_cooldown = 0;
         std::vector<int32_t> drafts;
         std::vector<int32_t> verify_in;
         std::vector<int32_t> verify_pred;
@@ -619,8 +631,18 @@ int main(int argc, char** argv) {
           const int rem = max_tokens - static_cast<int>(gen_ids.size());
           if (rem <= 0) break;
           const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
-          const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
-          const int n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, nullptr);
+          bool used_pl = false;
+          int n_dft = 0;
+          if (use_prompt_lookup && pl_cooldown == 0) {
+            const int pl_k = std::min(g4x::spec::kMaxVerifyRows - 1, rem);
+            n_dft = g4x::try_prompt_lookup(all_ids, pl_k, tok.eos_id(), tok.turn_end_id(), drafts);
+            if (n_dft >= 2) used_pl = true;
+            else n_dft = 0;
+          }
+          if (!used_pl) {
+            const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
+            n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, nullptr);
+          }
           total_drafted += n_dft;
 
           const int R = 1 + n_dft;
@@ -647,6 +669,8 @@ int main(int argc, char** argv) {
               break;
             }
           }
+          if (used_pl) pl_cooldown = (acc == 0) ? 4 : 0;
+          else if (pl_cooldown > 0) --pl_cooldown;
           total_accepted += acc;
           pos += (acc + 1);
           if (!keep_going) break;

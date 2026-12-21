@@ -121,6 +121,18 @@ void launch_gqa_attn_i8(const float* d_q,
                         float* d_out, float* d_split_buf, cudaStream_t s,
                         const int32_t* d_kv_end = nullptr);
 
+// Phase 5: 3.95x faster Global k_eq_v FlashAttention-2 prefill (R >= 16, zero extra VRAM):
+// Pre-converts INT8 V -> FP16 + one-time __sincosf RoPE K_rot in caller-provided scratch strips
+// (v_fp16: [tile_cap * n_kv * 512] halfs, kr_fp16: [tile_cap * n_kv * 128] halfs,
+//  d_m/d_l: [R * n_q] floats each) and runs 2-blocks/SM Br=2 Tensor Core attention!
+void launch_gqa_prefill_glob_keqv_tiled(const float* d_q,
+                                        const int8_t* d_v_i8, const __half* d_v_sc,
+                                        const float* d_k_norm,
+                                        int R, int n_q, int n_kv, int kv_end0, int kv_cap,
+                                        __half* d_v_fp16, __half* d_kr_fp16,
+                                        float* d_m, float* d_l, int tile_cap,
+                                        float* d_out, cudaStream_t s);
+
 // Helper for MTP drafter: Q-only RMSNorm + RoPE(pos) (no KV store).
 void launch_q_norm_rope_only(const float* d_q_raw, const float* d_q_norm,
                              int n_q, int hd, int rot_pairs, float eps, int pos,

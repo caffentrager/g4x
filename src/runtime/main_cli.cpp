@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "g4x/prompt_lookup.h"
 #include "runtime/gemma4_engine.h"
 #include "runtime/mtp_drafter.h"
 #include "runtime/tokenizer.h"
@@ -20,6 +21,7 @@ int main(int argc, char** argv) {
   float spec_pmin = 0.55f;
   bool raw_prompt = false;
   bool enable_thinking = false;
+  bool use_prompt_lookup = false;  // Opt-in via --prompt-lookup
   g4x::SamplingParams sp;
   uint64_t seed = 42;
 
@@ -29,6 +31,11 @@ int main(int argc, char** argv) {
     else if (a == "--mtp" && i + 1 < argc) mtp_path = argv[++i];
     else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
     else if (a == "--spec-pmin" && i + 1 < argc) spec_pmin = std::atof(argv[++i]);
+    else if (a == "--pcie-frac" && i + 1 < argc) cfg.pcie_frac = std::atof(argv[++i]);
+    else if (a == "--expert-profile" && i + 1 < argc) cfg.expert_profile_path = argv[++i];
+    else if (a == "--no-pin-ram") cfg.pin_ram_experts = false;
+    else if (a == "--prompt-lookup") use_prompt_lookup = true;
+    else if (a == "--no-prompt-lookup") use_prompt_lookup = false;
     else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
     else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     else if (a == "--ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);
@@ -119,6 +126,7 @@ int main(int argc, char** argv) {
     }
   } else {
     int tap_row_idx = 0;
+    int pl_cooldown = 0;
     std::vector<int32_t> drafts, verify_in, verify_pred;
     while (static_cast<int>(out_ids.size()) < max_tokens) {
       if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
@@ -126,8 +134,18 @@ int main(int argc, char** argv) {
       const int rem = max_tokens - static_cast<int>(out_ids.size());
       if (rem <= 0) break;
       const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
-      const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
-      const int n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, nullptr);
+      bool used_pl = false;
+      int n_dft = 0;
+      if (use_prompt_lookup && pl_cooldown == 0) {
+        const int pl_k = std::min(g4x::spec::kMaxVerifyRows - 1, rem);
+        n_dft = g4x::try_prompt_lookup(all_ids, pl_k, tok.eos_id(), tok.turn_end_id(), drafts);
+        if (n_dft >= 2) used_pl = true;
+        else n_dft = 0;
+      }
+      if (!used_pl) {
+        const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
+        n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, nullptr);
+      }
       total_drafted += n_dft;
 
       const int R = 1 + n_dft;
@@ -150,6 +168,8 @@ int main(int argc, char** argv) {
         ++acc;
         if (static_cast<int>(out_ids.size()) >= max_tokens) break;
       }
+      if (used_pl) pl_cooldown = (acc == 0) ? 4 : 0;
+      else if (pl_cooldown > 0) --pl_cooldown;
       total_accepted += acc;
       if (hit_eos || static_cast<int>(out_ids.size()) >= max_tokens) break;
       next_tok = verify_pred[static_cast<size_t>(acc)];

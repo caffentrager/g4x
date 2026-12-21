@@ -26,6 +26,9 @@ struct EngineConfig {
   bool exact_f32 = false;      // Exact FP32 reference path (for parity check)
   bool kv_fp16 = false;        // Default false = INT8 SWA + single-buffer INT8 k_eq_v Global (4x smaller!)
   bool all_cpu_experts = false;
+  bool pin_ram_experts = true;   // Contiguous 2MB-hugepage pinned RAM arena for zero-copy PCIe Gen4 DMA
+  float pcie_frac = 0.0f;        // Fraction of decode cold misses offloaded over PCIe DMA (0.0 = CPU-only)
+  std::string expert_profile_path;  // Optional binary hit-count profile loaded on start & saved on unload
   bool profile = false;
   bool verbose = true;
 };
@@ -60,6 +63,8 @@ struct EngineStats {
   size_t kv_vram_bytes = 0;
   size_t scratch_vram_bytes = 0;
   size_t expert_vram_bytes = 0;
+  size_t pinned_ram_bytes = 0;
+  bool experts_pinned = false;
   size_t idle_vram_before_mib = 0;
   size_t free_vram_after_load_mib = 0;
   double load_sec = 0.0;
@@ -80,6 +85,10 @@ class Gemma4Engine {
 
   // Reset KV cache / position for a new conversation
   void reset_kv() { cur_pos_ = 0; }
+
+  // Expert hit-profile persistence (for warm VRAM expert cache on startup)
+  bool load_expert_profile(const std::string& path);
+  bool save_expert_profile(const std::string& path) const;
 
   // Compute full softcapped logits[V] from the last token's post-final-norm quantized hidden state
   // (already prepared in d_x_i8_/d_x_sc_/d_x_sum_ by step_token / prefill_tokens) and sample 1 token!
@@ -164,7 +173,10 @@ class Gemma4Engine {
     uint64_t gu_out_sign_bytes = 0;
     uint64_t dn_out_sign_bytes = 0;
     uint64_t dn_in_sign_bytes = 0;
+    uint8_t* pinned_blob = nullptr;  // Contiguous 64B-aligned blob inside h_exp_arena_ (if allocated)
+    uint64_t blob_bytes = 0;
     int64_t calib_freq = 0;
+    uint64_t learned_freq = 0;
     CodeType gu_code = CodeType::None;
     CodeType dn_code = CodeType::None;
     bool in_vram = false;
@@ -333,22 +345,44 @@ class Gemma4Engine {
   // Double-buffered PCIe staging slots + batched MoE descriptors
   uint8_t* d_stage_[2] = {nullptr, nullptr};
   uint64_t stage_cap_bytes_ = 0;
+  bool stage_slot_used_[2] = {false, false};
   uint8_t* h_stage_[2] = {nullptr, nullptr};
   void* d_batched_work_ = nullptr;
   int32_t* d_work_sub_idx_ = nullptr;   // 4 * max_work_items
   int32_t* d_pair_to_work_ = nullptr;   // max_pairs
   void* d_row_map_ = nullptr;           // kMaxVerifyRows * sizeof(RowPairMap)
-  int32_t* d_staged_toks_ = nullptr;    // kMaxPrefillChunk
-  float* d_staged_ws_ = nullptr;        // kMaxPrefillChunk
+  int32_t* d_staged_toks_ = nullptr;    // kStageTokRing * kMaxPrefillChunk
+  float* d_staged_ws_ = nullptr;        // kStageTokRing * kMaxPrefillChunk
   void* h_batched_work_ = nullptr;
   int32_t* h_work_sub_idx_ = nullptr;
   int32_t* h_pair_to_work_ = nullptr;
   void* h_row_map_ = nullptr;
   int32_t* h_staged_toks_ = nullptr;
   float* h_staged_ws_ = nullptr;
-  static constexpr int kMaxBatchedPairs = 1024;
+  int stage_tok_slot_ = 0;
+  static constexpr int kMaxBatchedPairs = 2048;
   static constexpr int kMaxBatchedWork = 512;
-  static constexpr int kMaxPrefillWaves = 6;
+  static constexpr int kMaxPrefillWaves = 8;
+  static constexpr int kMaxPrefillTiles = 512;
+  static constexpr int kStageTokRing = 128;
+
+  // Phase 5: Prefill fused FITQ Tensor Core MoE descriptor buffers
+  void* d_pf_descs_ = nullptr;          // 128 * sizeof(PrefillExpDesc)
+  void* d_pf_tiles_ = nullptr;          // 8 * kMaxPrefillTiles * sizeof(PrefillTileRef)
+  int32_t* d_pf_toks_ = nullptr;        // kMaxBatchedPairs
+  float* d_pf_ws_ = nullptr;            // kMaxBatchedPairs
+  int32_t* d_pf_p2e_ = nullptr;         // kMaxBatchedPairs
+  void* h_pf_descs_ = nullptr;          // kMaxPrefillWaves * 128 * sizeof(PrefillExpDesc)
+  void* h_pf_tiles_ = nullptr;          // kMaxPrefillWaves * 8 * kMaxPrefillTiles * sizeof(PrefillTileRef)
+  int32_t* h_pf_toks_ = nullptr;        // kMaxPrefillWaves * kMaxBatchedPairs
+  float* h_pf_ws_ = nullptr;            // kMaxPrefillWaves * kMaxBatchedPairs
+  int32_t* h_pf_p2e_ = nullptr;         // kMaxPrefillWaves * kMaxBatchedPairs
+
+  // Phase 5: Contiguous pinned RAM arena holding all 3,840 experts (~11.5 GiB) + expert hit profile
+  uint8_t* h_exp_arena_ = nullptr;
+  size_t h_exp_arena_bytes_ = 0;
+  bool experts_pinned_ = false;
+  uint64_t exp_hit_counts_[spec::kNumLayers][spec::kNumExperts] = {};
 
   // Dynamic zero-stall 4-slot pipelined async LRFU cache (BG stager ring + stream_pcie_!)
   static constexpr int kPromRing = 4;

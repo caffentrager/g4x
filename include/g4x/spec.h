@@ -19,8 +19,8 @@ inline constexpr int kSwaKvHeads = 8;
 inline constexpr int kSwaHeadDim = 256;
 inline constexpr int kSwaWindow = 1024;
 inline constexpr int kMaxVerifyRows = 8;
-inline constexpr int kMaxPrefillChunk = 512;
-inline constexpr int kSwaKvCap = kSwaWindow + kMaxPrefillChunk;  // 1536: protects live ring slots for R<=512 prefill & verify!
+inline constexpr int kMaxPrefillChunk = 1024;
+inline constexpr int kSwaKvCap = kSwaWindow + kMaxPrefillChunk;  // 2048: protects live ring slots for R<=1024 prefill & verify!
 inline constexpr float kSwaRopeTheta = 10000.0f;
 
 inline constexpr int kGlobalKvHeads = 2;
