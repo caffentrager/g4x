@@ -22,6 +22,10 @@ class Tokenizer {
   std::string decode_token(int32_t id) const;
   std::string decode(const std::vector<int32_t>& ids) const;
 
+  // Phase 13B: Build FR-Spec KO+EN vocabulary shortlist preserving all special/low tokens (<1024),
+  // ALL Hangul syllable/jamo tokens, common Korean punctuation, and ascending pure-ASCII tokens.
+  std::vector<int32_t> build_ko_en_shortlist(int target_size = 32768) const;
+
   size_t vocab_size() const { return id_to_tok_.size(); }
   int32_t bos_id() const { return bos_id_; }
   int32_t eos_id() const { return eos_id_; }

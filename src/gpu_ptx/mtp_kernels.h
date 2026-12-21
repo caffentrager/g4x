@@ -38,17 +38,58 @@ void launch_q4_0_gemv(const uint8_t* d_qs, const __half* d_wsc, int M, int K,
 
 // Fused Q4_0 LM Head [V, K=1024] + Online Softmax Max/LSE -> argmax token ID + exact top-1 probability!
 // Zero 1 MiB logits buffer needed! Enables early-stop confidence gating!
+// Optional `d_short_to_vocab` (FR-Spec): maps shortlist row index -> real vocab token ID.
 inline constexpr int kMtpLmMaxBlocks = 512;
 void launch_q4_0_lm_head_argmax_prob(const uint8_t* d_qs, const __half* d_wsc, int V, int K,
                                      const int8_t* d_xq, const float* d_xd, const int32_t* d_xs,
                                      float* d_blk_val, int32_t* d_blk_idx, float* d_blk_lse,
-                                     int32_t* d_out_idx, float* d_out_prob, cudaStream_t s);
+                                     int32_t* d_out_idx, float* d_out_prob, cudaStream_t s,
+                                     const int32_t* d_short_to_vocab = nullptr);
 
 // Full-logits Q4_0 LM Head [V, K=1024] -> FP32 d_logits_out[V] (for lossless stochastic MTP sampling).
 // Caller provides scratch buffer `d_logits_out` (e.g., reusing target's d_qkv_raw_ for 0 extra VRAM).
 void launch_q4_0_lm_head_logits(const uint8_t* d_qs, const __half* d_wsc, int V, int K,
                                 const int8_t* d_xq, const float* d_xd, const int32_t* d_xs,
                                 float* d_logits_out, cudaStream_t s);
+
+// Phase 13B: Batched Tree-MTP kernels (B = 1..4 frontier nodes sharing Q4_0 weights read ONCE!)
+void launch_embed_lookup_i8_scaled_batch(const uint8_t* d_emb_u8, const uint16_t* d_emb_sc,
+                                         const int32_t* d_tok_ids, int B, int dim,
+                                         float emb_scale, float* d_out, int out_stride,
+                                         cudaStream_t s);
+
+void launch_quantize_q8_1_batch(const float* d_x, int B, int K, int x_stride,
+                                int8_t* d_q, float* d_d, int32_t* d_s, cudaStream_t s);
+
+void launch_rms_norm_q8_1_batch(const float* d_x, const float* d_w, int B, int K, float eps,
+                                int8_t* d_q, float* d_d, int32_t* d_s,
+                                float* d_norm_out, cudaStream_t s);
+
+void launch_gelu_mul_q8_1_batch(const float* d_gate, const float* d_up, int B, int K, int row_stride,
+                                int8_t* d_q, float* d_d, int32_t* d_s, cudaStream_t s);
+
+void launch_res_add_norm_scale_next_q8_1_batch(float* d_x, const float* d_y, const float* d_w,
+                                               float scale, const float* d_next_w,
+                                               int B, int width, float eps,
+                                               int8_t* d_q, float* d_d, int32_t* d_s,
+                                               cudaStream_t s);
+
+void launch_q4_0_mm_batch(const uint8_t* d_qs, const __half* d_wsc, int M, int K, int B,
+                          const int8_t* d_xq, const float* d_xd, const int32_t* d_xs,
+                          float* d_y, cudaStream_t s);
+
+// Batched Q4_0 LM head returning exact top-3 (real_vocab_id, softmax_prob) per row in [B, 3].
+// Scratch sizes: d_blk_val[B * kMtpLmMaxBlocks * 3], d_blk_idx[B * kMtpLmMaxBlocks * 3],
+//                d_blk_lse[B * kMtpLmMaxBlocks].
+void launch_q4_0_lm_head_top3_prob_batch(const uint8_t* d_qs, const __half* d_wsc, int V, int K, int B,
+                                         const int32_t* d_short_to_vocab,
+                                         const int8_t* d_xq, const float* d_xd, const int32_t* d_xs,
+                                         float* d_blk_val, int32_t* d_blk_idx, float* d_blk_lse,
+                                         int32_t* d_out_toks, float* d_out_probs, cudaStream_t s);
+
+void launch_q4_0_lm_head_logits_batch(const uint8_t* d_qs, const __half* d_wsc, int V, int K, int B,
+                                      const int8_t* d_xq, const float* d_xd, const int32_t* d_xs,
+                                      float* d_logits_out, cudaStream_t s);
 
 // 100%-lossless GPU candidate compaction for stochastic MTP (1 MiB logits D2H -> ~8 KiB packet!).
 inline constexpr int kStochMaxCand = 1024;

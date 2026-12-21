@@ -35,9 +35,13 @@ struct EngineConfig {
   bool kv_fp16 = false;        // Default false = INT8 SWA + single-buffer INT8 k_eq_v Global (4x smaller!)
   bool kv_tq = false;          // Opt-in Google TurboQuant KV (3b LM+1b QJL K, 4b LM V, ~2x smaller than INT8!)
   bool cold_q2 = false;        // Opt-in Q2_LM (2.25 bpw) cold-RAM CPU experts (hot VRAM experts stay 4.5bpw!)
+  bool vram_q2 = false;        // Phase 13A: Store ALL VRAM experts as GPU-native Q2_LM (2.25 bpw, ~2850+ exps in 8 GiB!)
+  int vram_mixed_exact = 0;    // Phase 13A: HOBBIT-VRAM tiered precision (top N exact 4.5bpw + rest Q2_LM in VRAM)
   float cold_q2_hobbit_thr = 0.45f;  // HOBBIT tiered precision: rel routing weight >= thr uses exact 4.5bpw FITQ (<=0 = all Q2)
   float case_skip_thr = 0.0f;  // Phase 12C: opt-in CASE (arXiv:2612.18209) cold-expert skip threshold (<=0 = off)
   int moe_spec_budget = 0;     // Phase 12C: opt-in MoE-Spec (arXiv:2602.16052) cold-expert cap per verify layer (<=0 = off)
+  int moe_topk = 8;            // Phase 14: opt-in middle-layer (L1..28) expert top-K pruning (4..8, default 8=off)
+  float moe_wthr = 0.0f;       // Phase 14: opt-in middle-layer relative weight floor (min 4 experts, default 0=off)
   bool rebuild_cold_q2 = false;  // Force rebuild of <model_dir>/model.fitq.g4x_cold_q2
   bool auto_balance = false;   // Activation-Aware + FreeToken Roofline dynamic CPU/GPU cold-expert split in verify
   bool all_cpu_experts = false;
@@ -66,6 +70,15 @@ struct LayerProfile {
   int64_t case_checked = 0;
   int64_t case_skipped = 0;
   int64_t moespec_dropped = 0;
+};
+
+struct SpecTree {
+  int n_nodes = 0;
+  int32_t tokens[spec::kMaxVerifyRows] = {};
+  int8_t parent[spec::kMaxVerifyRows] = {};     // parent[0] = -1
+  int8_t depth[spec::kMaxVerifyRows] = {};      // depth[0] = 0
+  uint16_t mask[spec::kMaxVerifyRows] = {};     // ancestor bitmask including self
+  float joint_prob[spec::kMaxVerifyRows] = {};  // root = 1.0f
 };
 
 struct EngineStats {
@@ -146,6 +159,18 @@ class Gemma4Engine {
                                     const std::vector<int32_t>& history_before_drafts,
                                     StochasticVerifyResult& out_vr,
                                     std::string* err = nullptr);
+
+  // Phase 13B: Tree speculative verification (exact greedy & lossless SpecInfer/Sequoia stochastic) + KV compaction.
+  bool step_tree_greedy(const SpecTree& tree, int pos0,
+                        std::vector<int32_t>& accepted_tokens_out,
+                        int32_t& bonus_token_out, int& tap_row_out,
+                        std::string* err = nullptr);
+  bool step_tree_stochastic(const SpecTree& tree, const std::vector<SparseDist>& node_q_dists,
+                            int pos0, const SamplingParams& sp, uint64_t& rng_state,
+                            const std::vector<int32_t>& history_before_tree,
+                            std::vector<int32_t>& accepted_tokens_out,
+                            int32_t& bonus_token_out, int& tap_row_out,
+                            std::string* err = nullptr);
 
   // Phase 12A: APEX uncertainty feedback (0.0=certain, 1.0=uncertain) to widen next-layer affinity prefetch.
   void set_apex_uncertainty(float unc) {
@@ -265,6 +290,8 @@ class Gemma4Engine {
     uint64_t dn_in_sign_bytes = 0;
     uint8_t* pinned_blob = nullptr;  // Contiguous 64B-aligned blob inside h_exp_arena_ (if allocated)
     uint64_t blob_bytes = 0;
+    uint8_t* pinned_q2_blob = nullptr;  // Contiguous 64B-aligned Q2_LM blob inside h_q2_arena_
+    uint64_t q2_blob_bytes = 0;
     int64_t calib_freq = 0;
     uint64_t learned_freq = 0;
     CodeType gu_code = CodeType::None;
@@ -281,11 +308,16 @@ class Gemma4Engine {
     uint32_t* dn_out_signs = nullptr;
     uint32_t* dn_sign_in = nullptr;
     uint32_t* gu_sign_in = nullptr;  // points to layer's shared d_exp_gu_sign_in
+    uint8_t* gu_q2_qs = nullptr;
+    uint16_t* gu_q2_sc = nullptr;
+    uint8_t* dn_q2_qs = nullptr;
+    uint16_t* dn_q2_sc = nullptr;
     float gu_unit = 0.0f;
     float dn_unit = 0.0f;
     CodeType gu_code = CodeType::None;
     CodeType dn_code = CodeType::None;
     int slot_idx = -1;
+    bool is_q2 = false;
     bool resident = false;
   };
 
@@ -469,11 +501,29 @@ class Gemma4Engine {
   int stage_tok_slot_ = 0;
   static constexpr int kMaxBatchedPairs = 4096;  // Phase 7D: fits inside existing 68 MiB Union Arena A!
   static constexpr int kMaxBatchedWork = 512;
+  static constexpr int kMaxVerifyWork = 128;
+  static constexpr int kMaxVerifyPairs = 128;
   static constexpr int kMaxPrefillWaves = 16;
   static constexpr int kMaxPrefillTiles = 512;
-  static constexpr int kNumPfTileLists = 12;  // {gu4, gu5, dn4, dn5} x {BN=32, 64, 128}
+  static constexpr int kNumPfTileLists = 17;  // {gu4, gu5, dn4, dn5} x {32,64,128} + gu_q2 x {32,64,128} + dn_q2 x {32,64}
   static constexpr int kMaxBorrowPrefillChunk = 4096;
   static constexpr int kStageTokRing = 128;
+
+  // Phase 13A/13B: Single coalesced verify H2D blob + tree metadata
+  void* d_verify_blob_ = nullptr;
+  void* h_verify_blob_ = nullptr;
+  size_t verify_blob_bytes_ = 0;
+  size_t vb_off_work_ = 0, vb_off_sub_ = 0, vb_off_p2w_ = 0, vb_off_rmap_ = 0;
+  int32_t* d_tree_pos_ = nullptr;
+  uint16_t* d_tree_mask_ = nullptr;
+  int32_t* d_tree_path_ = nullptr;
+  int32_t* h_tree_pos_ = nullptr;
+  uint16_t* h_tree_mask_ = nullptr;
+  int32_t* h_tree_path_ = nullptr;
+  const int32_t* active_tree_pos_ = nullptr;
+  const uint16_t* active_tree_mask_ = nullptr;
+  int active_tree_R_ = 0;
+  void compact_kv_tree(int pos0, const int32_t* path, int n_acc);
 
   // Phase 5/6: Prefill fused FITQ Tensor Core MoE descriptor buffers
   void* d_pf_descs_ = nullptr;          // 128 * sizeof(PrefillExpDesc)
@@ -487,10 +537,13 @@ class Gemma4Engine {
   float* h_pf_ws_ = nullptr;            // kMaxPrefillWaves * kMaxBatchedPairs
   int32_t* h_pf_p2e_ = nullptr;         // kMaxPrefillWaves * kMaxBatchedPairs
 
-  // Phase 5/6: Contiguous pinned RAM arena holding all 3,840 experts (~11.5 GiB) + expert slab tracking
+  // Phase 5/6: Contiguous pinned RAM arena holding all 3,840 experts (~11.5 GiB) + Q2_LM arena (6.0 GiB)
   uint8_t* h_exp_arena_ = nullptr;
   size_t h_exp_arena_bytes_ = 0;
   bool experts_pinned_ = false;
+  uint8_t* h_q2_arena_ = nullptr;
+  size_t h_q2_arena_bytes_ = 0;
+  bool q2_pinned_ = false;
   uint8_t* exp_slab_ = nullptr;
   size_t exp_slab_bytes_ = 0;
   uint64_t exp_hit_counts_[spec::kNumLayers][spec::kNumExperts] = {};
@@ -503,6 +556,7 @@ class Gemma4Engine {
   };
   struct PrefillBorrowCtx {
     bool active = false;
+    bool q2_borrow = false;
     size_t borrow_first = 0;
     int max_R = 0;
     float* d_x_big = nullptr;

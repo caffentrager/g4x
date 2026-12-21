@@ -306,4 +306,157 @@ std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
   return out;
 }
 
+namespace {
+
+bool is_hangul_codepoint(uint32_t cp) {
+  return (cp >= 0xAC00u && cp <= 0xD7A3u) ||  // Hangul Syllables
+         (cp >= 0x1100u && cp <= 0x11FFu) ||  // Hangul Jamo
+         (cp >= 0x3130u && cp <= 0x318Fu);    // Hangul Compatibility Jamo
+}
+
+bool is_common_ko_punct_cp(uint32_t cp) {
+  switch (cp) {
+    case 0x2581u:  // '▁' SentencePiece space
+    case 0x00B7u:  // '·' middle dot
+    case 0x2013u: case 0x2014u: case 0x2018u: case 0x2019u:
+    case 0x201Cu: case 0x201Du: case 0x2026u:
+    case 0x2190u: case 0x2192u: case 0x2194u:
+    case 0x3001u: case 0x3002u: case 0x3008u: case 0x3009u:
+    case 0x300Au: case 0x300Bu: case 0x300Cu: case 0x300Du:
+    case 0x300Eu: case 0x300Fu: case 0x3010u: case 0x3011u:
+    case 0xFF01u: case 0xFF08u: case 0xFF09u: case 0xFF0Cu:
+    case 0xFF1Au: case 0xFF1Bu: case 0xFF1Fu: case 0xFF5Eu:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool decode_utf8_cp(const std::string& s, size_t& pos, uint32_t& cp) {
+  const unsigned char c0 = static_cast<unsigned char>(s[pos]);
+  if (c0 < 0x80u) { cp = c0; pos += 1; return true; }
+  if ((c0 & 0xE0u) == 0xC0u && pos + 1 < s.size()) {
+    cp = ((c0 & 0x1Fu) << 6) | (static_cast<unsigned char>(s[pos + 1]) & 0x3Fu);
+    pos += 2;
+    return true;
+  }
+  if ((c0 & 0xF0u) == 0xE0u && pos + 2 < s.size()) {
+    cp = ((c0 & 0x0Fu) << 12) |
+         ((static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 6) |
+         (static_cast<unsigned char>(s[pos + 2]) & 0x3Fu);
+    pos += 3;
+    return true;
+  }
+  if ((c0 & 0xF8u) == 0xF0u && pos + 3 < s.size()) {
+    cp = ((c0 & 0x07u) << 18) |
+         ((static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 12) |
+         ((static_cast<unsigned char>(s[pos + 2]) & 0x3Fu) << 6) |
+         (static_cast<unsigned char>(s[pos + 3]) & 0x3Fu);
+    pos += 4;
+    return true;
+  }
+  pos += 1;
+  cp = 0xFFFDu;
+  return false;
+}
+
+}  // namespace
+
+std::vector<int32_t> Tokenizer::build_ko_en_shortlist(int target_size) const {
+  const int V = static_cast<int>(id_to_tok_.size());
+  if (target_size <= 0 || target_size >= V) {
+    std::vector<int32_t> full(static_cast<size_t>(V));
+    for (int i = 0; i < V; ++i) full[static_cast<size_t>(i)] = i;
+    return full;
+  }
+  std::vector<uint8_t> keep(static_cast<size_t>(V), 0);
+  int count = 0;
+  auto mark = [&](int32_t id) {
+    if (id >= 0 && id < V && !keep[static_cast<size_t>(id)]) {
+      keep[static_cast<size_t>(id)] = 1;
+      ++count;
+    }
+  };
+
+  // 1. All low/special/byte tokens (<1024) + all added special tokens.
+  for (int id = 0; id < std::min(V, 1024); ++id) mark(id);
+  for (const auto& [s, id] : added_tokens_) {
+    (void)s;
+    mark(id);
+  }
+  mark(bos_id_);
+  mark(eos_id_);
+  mark(unk_id_);
+  mark(turn_end_id_);
+
+  // 2. ALL 1-char and 2-char ASCII / SentencePiece-space ('▁') tokens across the ENTIRE vocab.
+  //    Gemma 4 places single-char ASCII punctuation/digits/letters at IDs 236,743..236,880!
+  for (int id = 1024; id < V; ++id) {
+    const std::string& tok = id_to_tok_[static_cast<size_t>(id)];
+    if (tok.empty()) continue;
+    int n_cp = 0;
+    bool ok = true;
+    size_t pos = 0;
+    while (pos < tok.size()) {
+      uint32_t cp = 0;
+      decode_utf8_cp(tok, pos, cp);
+      if (!(cp < 0x80u || cp == 0x2581u)) { ok = false; break; }
+      if (++n_cp > 2) { ok = false; break; }
+    }
+    if (ok && n_cp >= 1 && n_cp <= 2) mark(id);
+  }
+
+  // 3. ALL Hangul syllable/jamo tokens and common Korean punctuation tokens.
+  for (int id = 1024; id < V; ++id) {
+    if (keep[static_cast<size_t>(id)]) continue;
+    const std::string& tok = id_to_tok_[static_cast<size_t>(id)];
+    if (tok.empty()) continue;
+    bool has_hangul = false;
+    bool has_ko_punct = false;
+    bool ascii_or_ko_punct = true;
+    size_t pos = 0;
+    while (pos < tok.size()) {
+      uint32_t cp = 0;
+      decode_utf8_cp(tok, pos, cp);
+      if (is_hangul_codepoint(cp)) {
+        has_hangul = true;
+      } else if (cp == 0x2581u || cp < 0x80u) {
+        // allowed alongside Hangul or Korean punctuation
+      } else if (is_common_ko_punct_cp(cp)) {
+        has_ko_punct = true;
+      } else {
+        ascii_or_ko_punct = false;
+      }
+    }
+    if (has_hangul || (has_ko_punct && ascii_or_ko_punct)) mark(id);
+  }
+
+  // 3. Ascending pure-ASCII (plus SentencePiece '▁') tokens up to target_size (BPE frequency order).
+  for (int id = 1024; id < V && count < target_size; ++id) {
+    if (keep[static_cast<size_t>(id)]) continue;
+    const std::string& tok = id_to_tok_[static_cast<size_t>(id)];
+    if (tok.empty()) continue;
+    bool pure_ascii_sp = true;
+    size_t pos = 0;
+    while (pos < tok.size()) {
+      uint32_t cp = 0;
+      decode_utf8_cp(tok, pos, cp);
+      if (!(cp < 0x80u || cp == 0x2581u)) { pure_ascii_sp = false; break; }
+    }
+    if (pure_ascii_sp) mark(id);
+  }
+
+  // 4. Fill any remaining slots in ascending token ID order (still frequency-ordered in SentencePiece).
+  for (int id = 1024; id < V && count < target_size; ++id) {
+    if (!keep[static_cast<size_t>(id)]) mark(id);
+  }
+
+  std::vector<int32_t> out;
+  out.reserve(static_cast<size_t>(count));
+  for (int id = 0; id < V; ++id) {
+    if (keep[static_cast<size_t>(id)]) out.push_back(id);
+  }
+  return out;
+}
+
 }  // namespace g4x

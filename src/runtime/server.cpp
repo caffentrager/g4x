@@ -279,6 +279,12 @@ int main(int argc, char** argv) {
   int port = 8080;
   int spec_k = 5;
   float spec_pmin = 0.55f;
+  bool user_spec_k = false;
+  bool user_spec_pmin = false;
+  int tree_nodes = 8;
+  int tree_depth = 6;
+  int tree_mode = -1;  // -1=default linear, 1=opt-in --tree, 0=auto
+  bool mtp_full_vocab = false;
   bool use_prompt_lookup = false;  // Opt-in via --prompt-lookup
 
   for (int i = 1; i < argc; ++i) {
@@ -294,8 +300,17 @@ int main(int argc, char** argv) {
     else if (a == "--port" && i + 1 < argc) port = std::atoi(argv[++i]);
     else if (a == "--ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);
     else if (a == "--vram-budget" && i + 1 < argc) cfg.vram_budget_mib = std::atoi(argv[++i]);
-    else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
-    else if (a == "--spec-pmin" && i + 1 < argc) spec_pmin = std::atof(argv[++i]);
+    else if (a == "--spec-k" && i + 1 < argc) { spec_k = std::atoi(argv[++i]); user_spec_k = true; }
+    else if (a == "--spec-pmin" && i + 1 < argc) { spec_pmin = std::atof(argv[++i]); user_spec_pmin = true; }
+    else if (a == "--tree-nodes" && i + 1 < argc) tree_nodes = std::atoi(argv[++i]);
+    else if (a == "--tree-depth" && i + 1 < argc) tree_depth = std::atoi(argv[++i]);
+    else if (a == "--tree") tree_mode = 1;
+    else if (a == "--no-tree") tree_mode = -1;
+    else if (a == "--moe-topk" && i + 1 < argc) cfg.moe_topk = std::atoi(argv[++i]);
+    else if (a == "--moe-wthr" && i + 1 < argc) cfg.moe_wthr = std::atof(argv[++i]);
+    else if (a == "--mtp-full-vocab") mtp_full_vocab = true;
+    else if (a == "--vram-q2") cfg.vram_q2 = true;
+    else if (a == "--vram-mixed" && i + 1 < argc) cfg.vram_mixed_exact = std::atoi(argv[++i]);
     else if (a == "--pcie-frac" && i + 1 < argc) cfg.pcie_frac = std::atof(argv[++i]);
     else if (a == "--expert-profile" && i + 1 < argc) cfg.expert_profile_path = argv[++i];
     else if (a == "--expert-profile-ro") cfg.expert_profile_readonly = true;
@@ -328,8 +343,17 @@ int main(int argc, char** argv) {
           "  --port <port>            Listen port (default 8080)\n"
           "  --ctx <tokens>           Max context length (default 16384)\n"
           "  --vram-budget <MiB>      VRAM budget cap (default 7650)\n"
-          "  --spec-k <N>             MTP max draft length (default 5)\n"
-          "  --spec-pmin <F>          MTP cumulative confidence threshold (default 0.55)\n"
+          "  --spec-k <N>             MTP max draft length (default 5, 6 with --vram-q2)\n"
+          "  --spec-pmin <F>          MTP cumulative confidence threshold (default 0.55, 0.45 with --vram-q2)\n"
+          "  --tree                   Enable opt-in Skinny Tree-MTP drafting (higher tok/st on stochastic chat)\n"
+          "  --no-tree                Force linear Conditional WHILE+IF MTP drafting\n"
+          "  --tree-nodes <N>         Max Tree-MTP nodes (default 8)\n"
+          "  --tree-depth <D>         Max Tree-MTP depth (default 6)\n"
+          "  --mtp-full-vocab         Disable FR-Spec 32K KO+EN MTP shortlist (use full 262K vocab)\n"
+          "  --vram-q2                Store all VRAM-resident MoE experts as GPU-native Q2_LM (2.25 bpw)\n"
+          "  --vram-mixed <N>         HOBBIT-VRAM: keep top N hottest experts exact 4.5bpw, rest Q2_LM\n"
+          "  --moe-topk <K>           Opt-in middle-layer MoE top-K pruning (4..8, default 8=off, L0/L29 full)\n"
+          "  --moe-wthr <F>           Opt-in middle-layer MoE cum-weight pruning threshold (default 0=off)\n"
           "  --pcie-frac <F>          Decode cold-miss PCIe DMA offload fraction (default 0.0)\n"
           "  --expert-profile <path>  Load/save learned VRAM expert hit profile\n"
           "  --expert-profile-ro      Load expert profile read-only (do not overwrite on exit)\n"
@@ -353,7 +377,9 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
-  else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;
+  else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = mtp_full_vocab ? 240 : 115;
+  if (cfg.vram_q2 && !user_spec_k) spec_k = 6;
+  if (cfg.vram_q2 && !user_spec_pmin) spec_pmin = 0.45f;
 
   ::signal(SIGPIPE, SIG_IGN);
   ::signal(SIGINT, handle_signal);
@@ -383,7 +409,13 @@ int main(int argc, char** argv) {
       dflash.inject_from_host(engine, h_tap, n_rows, p0);
     });
   } else if (!mtp_path.empty()) {
-    if (!mtp.load(mtp_path.c_str(), &err)) {
+    std::vector<int32_t> shortlist;
+    const std::vector<int32_t>* sl_ptr = nullptr;
+    if (!mtp_full_vocab) {
+      shortlist = tok.build_ko_en_shortlist(32768);
+      sl_ptr = &shortlist;
+    }
+    if (!mtp.load(mtp_path.c_str(), &err, sl_ptr)) {
       std::fprintf(stderr, "[g4x-serve] MTP drafter load failed: %s\n", err.c_str());
       return 1;
     }
@@ -836,6 +868,46 @@ int main(int argc, char** argv) {
           if (rem <= 0) break;
           const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
           const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
+
+          if ((tree_mode == 1 || (tree_mode == 0 && stochastic)) && tree_nodes > 1 && !(use_prompt_lookup && pl_cooldown == 0)) {
+            const int eff_nodes = std::min({tree_nodes, g4x::spec::kMaxVerifyRows, rem + 1});
+            if (eff_nodes >= 2) {
+              g4x::SpecTree tree;
+              std::vector<int32_t> acc_toks;
+              int32_t bonus_tok = 0;
+              int tap_row = 0;
+              bool ok = false;
+              if (stochastic) {
+                ok = mtp.draft_tree_stochastic(engine, next_tok, tap_ptr, pos, eff_nodes, tree_depth,
+                                               sp, rng, all_ids, tok.eos_id(), tok.turn_end_id(),
+                                               tree, q_dists, nullptr) &&
+                     engine.step_tree_stochastic(tree, q_dists, pos, sp, rng, all_ids,
+                                                 acc_toks, bonus_tok, tap_row, &err);
+              } else {
+                ok = mtp.draft_tree(engine, next_tok, tap_ptr, pos, eff_nodes, tree_depth, tree, nullptr) &&
+                     engine.step_tree_greedy(tree, pos, acc_toks, bonus_tok, tap_row, &err);
+              }
+              if (!ok) {
+                cached_tokens.clear();
+                kv_written_max = 0;
+                break;
+              }
+              total_drafted += (tree.n_nodes - 1);
+              kv_written_max = std::max(kv_written_max, static_cast<size_t>(pos + tree.n_nodes));
+              cached_tokens.push_back(next_tok);
+              bool keep_going = true;
+              for (int32_t dtok : acc_toks) {
+                cached_tokens.push_back(dtok);
+                if (!emit_token(dtok)) { keep_going = false; break; }
+              }
+              total_accepted += static_cast<int64_t>(acc_toks.size());
+              pos += static_cast<int>(acc_toks.size()) + 1;
+              if (!keep_going) break;
+              next_tok = bonus_tok;
+              tap_row_idx = tap_row;
+              continue;
+            }
+          }
 
           if (stochastic) {
             const int n_dft = mtp.draft_tokens_stochastic(

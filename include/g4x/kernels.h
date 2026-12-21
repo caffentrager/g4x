@@ -158,11 +158,15 @@ struct GroupedMoEParams {
   const uint16_t* dn_s_row[kMaxExp] = {};
   const uint32_t* dn_out_signs[kMaxExp] = {};
   const uint32_t* dn_sign_in[kMaxExp] = {};
+  const uint8_t* gu_q2_qs[kMaxExp] = {};
+  const uint16_t* gu_q2_sc[kMaxExp] = {};
+  const uint8_t* dn_q2_qs[kMaxExp] = {};
+  const uint16_t* dn_q2_sc[kMaxExp] = {};
   float gu_unit[kMaxExp] = {};
   float dn_unit[kMaxExp] = {};
   float weight[kMaxExp] = {};
-  uint8_t gu_code[kMaxExp] = {};  // 0 = T4, 1 = T5
-  uint8_t dn_code[kMaxExp] = {};  // 0 = T4, 1 = T5
+  uint8_t gu_code[kMaxExp] = {};  // 0 = T4, 1 = T5, 2 = Q2_LM
+  uint8_t dn_code[kMaxExp] = {};  // 0 = T4, 1 = T5, 2 = Q2_LM
   int n_gpu = 0;
 };
 
@@ -198,14 +202,18 @@ struct alignas(16) BatchedExpWork {
   const uint16_t* dn_s_row;
   const uint32_t* dn_out_signs;
   const uint32_t* dn_sign_in;
+  const uint8_t* gu_q2_qs;
+  const uint16_t* gu_q2_sc;
+  const uint8_t* dn_q2_qs;
+  const uint16_t* dn_q2_sc;
   float gu_unit;
   float dn_unit;
   int32_t pair_base;  // offset in [0..total_gpu_pairs) for this work item's cnt pairs
   int32_t cnt;        // 1..8 tokens in this work item
   int32_t tok[8];     // batch row index r in [0..R-1]
   float w[8];         // router weight
-  uint8_t gu_code;    // 0=T4, 1=T5
-  uint8_t dn_code;    // 0=T4, 1=T5
+  uint8_t gu_code;    // 0=T4, 1=T5, 2=Q2_LM
+  uint8_t dn_code;    // 0=T4, 1=T5, 2=Q2_LM
   uint16_t pad;
 };
 
@@ -230,7 +238,11 @@ void launch_batched_moe_a8(const BatchedExpWork* d_work, const int32_t* d_gu_t4_
                            float* d_moe_pair_rot,
                            const RowPairMap* d_row_map,
                            const float* d_moe_cpu, bool has_cpu,
-                           float* d_moe_sum, cudaStream_t s);
+                           float* d_moe_sum, cudaStream_t s,
+                           const int32_t* d_gu_q2_idx = nullptr, int n_gu_q2 = 0,
+                           const int32_t* d_dn_q2_idx = nullptr, int n_dn_q2 = 0,
+                           const int32_t* d_gu_q2_1_idx = nullptr, int n_gu_q2_1 = 0,
+                           const int32_t* d_dn_q2_1_idx = nullptr, int n_dn_q2_1 = 0);
 
 // Single-expert batched GPU execution (for PCIe-staged cold experts during large R>=16 prefill!):
 // Computes ALL `cnt` tokens (Tensor Core BN=32/64 for cnt>=9, dp4a slices of 8 for cnt<=8) for ONE staged expert
@@ -244,6 +256,15 @@ void launch_staged_expert_batch_a8(CodeType gu_code, const uint32_t* gu_streams,
                                    float* d_exp_gu_rot, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
                                    float* d_moe_pair_rot, float* d_moe_sum, cudaStream_t s);
 
+void launch_staged_q2_expert_batch_a8(const uint8_t* gu_q2_qs, const uint16_t* gu_q2_sc,
+                                      const uint32_t* gu_out_signs,
+                                      const uint8_t* dn_q2_qs, const uint16_t* dn_q2_sc,
+                                      const uint32_t* dn_out_signs, const uint32_t* dn_sign_in,
+                                      const int32_t* d_toks, const float* d_ws, int cnt,
+                                      const int8_t* d_x_i8, const float* d_x_scale,
+                                      float* d_exp_gu_rot, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
+                                      float* d_moe_pair_rot, float* d_moe_sum, cudaStream_t s);
+
 // ============================================================================
 // Phase 5: Fused FITQ T4/T5 -> Ampere sm_86 INT8 Tensor Core Prefill MoE
 // ============================================================================
@@ -255,12 +276,16 @@ struct alignas(16) PrefillExpDesc {
   const uint16_t* dn_s_row;
   const uint32_t* dn_out_signs;
   const uint32_t* dn_sign_in;
+  const uint8_t* gu_q2_qs;
+  const uint16_t* gu_q2_sc;
+  const uint8_t* dn_q2_qs;
+  const uint16_t* dn_q2_sc;
   float gu_unit;
   float dn_unit;
   int32_t pair_base;
   int32_t cnt;
-  uint8_t gu_code;   // 0 = T4, 1 = T5
-  uint8_t dn_code;   // 0 = T4, 1 = T5
+  uint8_t gu_code;   // 0 = T4, 1 = T5, 2 = Q2_LM
+  uint8_t dn_code;   // 0 = T4, 1 = T5, 2 = Q2_LM
   uint16_t pad;
 };
 
@@ -288,7 +313,12 @@ void launch_prefill_moe_tc_a8(const PrefillExpDesc* d_descs,
                               const int32_t* d_pair_to_exp, int total_pairs,
                               const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
                               float* d_exp_gu_rot, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
-                              float* d_moe_pair_rot, float* d_moe_sum, cudaStream_t s);
+                              float* d_moe_pair_rot, float* d_moe_sum, cudaStream_t s,
+                              const PrefillTileRef* d_gu_q2_32 = nullptr, int n_gu_q2_32 = 0,
+                              const PrefillTileRef* d_gu_q2_64 = nullptr, int n_gu_q2_64 = 0,
+                              const PrefillTileRef* d_gu_q2_128 = nullptr, int n_gu_q2_128 = 0,
+                              const PrefillTileRef* d_dn_q2_32 = nullptr, int n_dn_q2_32 = 0,
+                              const PrefillTileRef* d_dn_q2_64 = nullptr, int n_dn_q2_64 = 0);
 
 // Direct single-expert FITQ Tensor Core matmul helper (used for staged cold experts and unit tests).
 // When is_gate_up=true: M=1408, K=2816, gathers rows of d_x_i8 via d_toks[0..cnt-1].
@@ -298,6 +328,12 @@ void launch_fitq_moe_tc_single_a8(CodeType code, bool is_gate_up,
                                   const int32_t* d_toks, int cnt,
                                   const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
                                   float* d_y_rot, cudaStream_t s);
+
+void launch_q2_moe_tc_single_a8(bool is_gate_up,
+                                const uint8_t* d_q2_qs, const uint16_t* d_q2_sc,
+                                const int32_t* d_toks, int cnt,
+                                const int8_t* d_x_i8, const float* d_x_scale,
+                                float* d_y_rot, cudaStream_t s);
 
 // ============================================================================
 // Phase 8: Mid-Riser Rotated-Q4 (Q4_0_MR, 4.50 bpw, block=32) Dense Kernels

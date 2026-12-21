@@ -107,7 +107,8 @@ void launch_qk_norm_rope_kv_store_i8(const float* d_q_raw, const float* d_k_raw,
                                      const uint32_t* d_q_out_signs = nullptr,
                                      const uint32_t* d_k_out_signs = nullptr,
                                      const uint32_t* d_v_out_signs = nullptr,
-                                     int q_row_stride = 0, int kv_row_stride = 0);
+                                     int q_row_stride = 0, int kv_row_stride = 0,
+                                     const int32_t* d_tree_pos = nullptr);
 
 // Unified unscaled GQA Attention reading INT8 KV (SWA K+V or Global single-buffer k_eq_v with on-the-fly RoPE!).
 // - Supports R >= 1 causal rows (row r attends up to `kv_end0 + r`; for MTP drafter pass R=1, kv_end0=seen).
@@ -120,7 +121,18 @@ void launch_gqa_attn_i8(const float* d_q,
                         int R, int n_q, int n_kv, int hd, int kv_end0, int kv_cap, int window, bool k_eq_v,
                         float* d_out, float* d_split_buf, cudaStream_t s,
                         const int32_t* d_kv_end = nullptr,
-                        int bidir_start = 0, int bidir_end = 0);
+                        int bidir_start = 0, int bidir_end = 0,
+                        bool kv_end_fixed = false,
+                        const int32_t* d_tree_pos = nullptr,
+                        const uint16_t* d_tree_mask = nullptr,
+                        int tree_R = 0);
+
+// Compact accepted speculative-tree KV slots in ascending depth order (1..n_acc):
+// Copies slot `(pos0 + path[d]) % kv_cap` -> `(pos0 + d) % kv_cap` safely in-place.
+void launch_kv_compact_tree_i8(int8_t* d_k_i8, __half* d_k_sc,
+                               int8_t* d_v_i8, __half* d_v_sc,
+                               int n_kv, int hd, int pos0, int kv_cap, bool k_eq_v,
+                               const int32_t* d_path, int n_acc, cudaStream_t s);
 
 // Phase 5: 3.95x faster Global k_eq_v FlashAttention-2 prefill (R >= 16, zero extra VRAM):
 // Pre-converts INT8 V -> FP16 + one-time __sincosf RoPE K_rot in caller-provided scratch strips
@@ -135,11 +147,11 @@ void launch_gqa_prefill_glob_keqv_tiled(const float* d_q,
                                         float* d_out, cudaStream_t s,
                                         const uint8_t* d_v_tq4 = nullptr);
 
-// Helper for MTP drafter: Q-only RMSNorm + RoPE(pos) (no KV store).
+// Helper for MTP drafter: Q-only RMSNorm + RoPE(pos) (no KV store). Supports R >= 1 batched rows.
 void launch_q_norm_rope_only(const float* d_q_raw, const float* d_q_norm,
                              int n_q, int hd, int rot_pairs, float eps, int pos,
                              float* d_q_out, cudaStream_t s,
-                             const int32_t* d_pos = nullptr);
+                             const int32_t* d_pos = nullptr, int R = 1);
 
 // Gemma 4 MoE Router (single token):
 // tmp = rms_norm_unit(d_attn_out) * (1/sqrt(hidden)) * d_router_scale

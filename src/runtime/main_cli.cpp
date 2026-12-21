@@ -26,6 +26,12 @@ int main(int argc, char** argv) {
   int max_tokens = 128;
   int spec_k = 5;
   float spec_pmin = 0.55f;
+  bool user_spec_k = false;
+  bool user_spec_pmin = false;
+  int tree_nodes = 8;
+  int tree_depth = 6;
+  int tree_mode = -1;  // -1=default linear, 1=opt-in --tree, 0=auto
+  bool mtp_full_vocab = false;
   bool raw_prompt = false;
   bool enable_thinking = false;
   bool use_prompt_lookup = false;  // Opt-in via --prompt-lookup
@@ -41,8 +47,17 @@ int main(int argc, char** argv) {
     else if (a == "--dflash-adaptive") dflash_adaptive = true;
     else if (a == "--no-dflash-adaptive") dflash_adaptive = false;
     else if (a == "--rebuild-dflash-q4") rebuild_dflash_q4 = true;
-    else if (a == "--spec-k" && i + 1 < argc) spec_k = std::atoi(argv[++i]);
-    else if (a == "--spec-pmin" && i + 1 < argc) spec_pmin = std::atof(argv[++i]);
+    else if (a == "--spec-k" && i + 1 < argc) { spec_k = std::atoi(argv[++i]); user_spec_k = true; }
+    else if (a == "--spec-pmin" && i + 1 < argc) { spec_pmin = std::atof(argv[++i]); user_spec_pmin = true; }
+    else if (a == "--tree-nodes" && i + 1 < argc) tree_nodes = std::atoi(argv[++i]);
+    else if (a == "--tree-depth" && i + 1 < argc) tree_depth = std::atoi(argv[++i]);
+    else if (a == "--tree") tree_mode = 1;
+    else if (a == "--no-tree") tree_mode = -1;
+    else if (a == "--moe-topk" && i + 1 < argc) cfg.moe_topk = std::atoi(argv[++i]);
+    else if (a == "--moe-wthr" && i + 1 < argc) cfg.moe_wthr = std::atof(argv[++i]);
+    else if (a == "--mtp-full-vocab") mtp_full_vocab = true;
+    else if (a == "--vram-q2") cfg.vram_q2 = true;
+    else if (a == "--vram-mixed" && i + 1 < argc) cfg.vram_mixed_exact = std::atoi(argv[++i]);
     else if (a == "--pcie-frac" && i + 1 < argc) cfg.pcie_frac = std::atof(argv[++i]);
     else if (a == "--expert-profile" && i + 1 < argc) cfg.expert_profile_path = argv[++i];
     else if (a == "--expert-profile-ro") cfg.expert_profile_readonly = true;
@@ -81,7 +96,9 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
-  else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = 240;
+  else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = mtp_full_vocab ? 240 : 115;
+  if (cfg.vram_q2 && !user_spec_k) spec_k = 6;
+  if (cfg.vram_q2 && !user_spec_pmin) spec_pmin = 0.45f;
 
   g4x::Tokenizer tok;
   std::string err;
@@ -108,7 +125,13 @@ int main(int argc, char** argv) {
       dflash.inject_from_host(engine, h_tap, n_rows, p0);
     });
   } else if (!mtp_path.empty()) {
-    if (!mtp.load(mtp_path.c_str(), &err)) {
+    std::vector<int32_t> shortlist;
+    const std::vector<int32_t>* sl_ptr = nullptr;
+    if (!mtp_full_vocab) {
+      shortlist = tok.build_ko_en_shortlist(32768);
+      sl_ptr = &shortlist;
+    }
+    if (!mtp.load(mtp_path.c_str(), &err, sl_ptr)) {
       std::fprintf(stderr, "MTP load error: %s\n", err.c_str());
       return 1;
     }
@@ -152,10 +175,13 @@ int main(int argc, char** argv) {
   const bool stochastic = (sp.temperature > 0.0f || sp.repeat_penalty > 1.0f);
   const bool use_dflash = dflash.is_loaded() && !cfg.exact_f32;
   const bool use_mtp = !use_dflash && mtp.is_loaded() && !cfg.exact_f32;
+  const bool use_tree = use_mtp && tree_nodes > 1 && (tree_mode == 1 || (tree_mode == 0 && stochastic));
   std::printf("[g4x-cli] Prompt tokens: %zu | mode=%s%s%s\n",
               ids.size(), cfg.exact_f32 ? "EXACT-F32" : "FAST-A8",
               use_dflash ? (stochastic ? " + DFLASH-STOCH" : " + DFLASH")
-                         : (use_mtp ? (stochastic ? " + MTP-STOCH" : " + MTP") : (stochastic ? " + SAMPLE" : "")),
+                         : (use_mtp ? (use_tree ? (stochastic ? " + TREE-MTP-STOCH" : " + TREE-MTP")
+                                                : (stochastic ? " + MTP-STOCH" : " + MTP"))
+                                    : (stochastic ? " + SAMPLE" : "")),
               img_spans.empty() ? "" : " + VISION");
 
   const auto tp0 = std::chrono::steady_clock::now();
@@ -283,6 +309,53 @@ int main(int argc, char** argv) {
       if (rem <= 0) break;
       const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
       const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
+
+      if (use_tree && !(use_prompt_lookup && pl_cooldown == 0)) {
+        g4x::SpecTree tree;
+        std::vector<int32_t> acc_toks;
+        int32_t bonus_tok = 0;
+        int tap_row = 0;
+        const int eff_nodes = std::min({tree_nodes, g4x::spec::kMaxVerifyRows, rem + 1});
+        if (eff_nodes >= 2) {
+          if (stochastic) {
+            if (!mtp.draft_tree_stochastic(engine, next_tok, tap_ptr, pos, eff_nodes, tree_depth,
+                                           sp, seed, all_ids, tok.eos_id(), tok.turn_end_id(),
+                                           tree, q_dists, nullptr)) {
+              std::fprintf(stderr, "\nTree-MTP stoch draft error\n");
+              return 1;
+            }
+            total_drafted += (tree.n_nodes - 1);
+            if (!engine.step_tree_stochastic(tree, q_dists, pos, sp, seed, all_ids,
+                                             acc_toks, bonus_tok, tap_row, &err)) {
+              std::fprintf(stderr, "\nTree-MTP stoch verify error: %s\n", err.c_str());
+              return 1;
+            }
+          } else {
+            if (!mtp.draft_tree(engine, next_tok, tap_ptr, pos, eff_nodes, tree_depth, tree, nullptr)) {
+              std::fprintf(stderr, "\nTree-MTP draft error\n");
+              return 1;
+            }
+            total_drafted += (tree.n_nodes - 1);
+            if (!engine.step_tree_greedy(tree, pos, acc_toks, bonus_tok, tap_row, &err)) {
+              std::fprintf(stderr, "\nTree-MTP verify error: %s\n", err.c_str());
+              return 1;
+            }
+          }
+          ++total_steps;
+          bool hit_eos = false;
+          for (int32_t tid : acc_toks) {
+            if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+            print_tok(tid);
+            if (static_cast<int>(out_ids.size()) >= max_tokens) break;
+          }
+          total_accepted += static_cast<int64_t>(acc_toks.size());
+          if (hit_eos || static_cast<int>(out_ids.size()) >= max_tokens) break;
+          next_tok = bonus_tok;
+          tap_row_idx = tap_row;
+          pos += static_cast<int>(acc_toks.size()) + 1;
+          continue;
+        }
+      }
 
       if (stochastic) {
         const int n_dft = mtp.draft_tokens_stochastic(
