@@ -643,7 +643,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   const size_t qrot_bytes = align64_sz(kR * 8192 * sizeof(float));
   const size_t moe_tmp_bytes = align64_sz(kR * spec::kHiddenSize * sizeof(float));
   const size_t exp_gu_bytes = align64_sz(static_cast<size_t>(kMaxBatchedPairs) * 2 * spec::kExpertFfnSize * sizeof(float));
-  const size_t moe_each_bytes = align64_sz(static_cast<size_t>(kMaxBatchedPairs) * spec::kHiddenSize * sizeof(float));
+  const size_t moe_each_bytes = align64_sz(static_cast<size_t>(spec::kMaxPrefillChunk) * spec::kHiddenSize * sizeof(float));
   const size_t dn_i8_bytes = align64_sz(static_cast<size_t>(kMaxBatchedPairs) * spec::kExpertFfnSize * sizeof(int8_t));
   const size_t arena_bytes = std::max(qkv_bytes + qrot_bytes,
                                       moe_tmp_bytes + exp_gu_bytes + moe_each_bytes + dn_i8_bytes);
@@ -2191,17 +2191,24 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
             pws[total_pairs + i] = vec[static_cast<size_t>(base_i + i)].w;
             pp2e[total_pairs + i] = n_desc;
           }
-          // Partition into BN=128 (rem >= 96), BN=64 (rem >= 33), BN=32 (rem <= 32)
+          // Partition gu into BN=128 (rem >= 96), BN=64 (rem >= 33), BN=32 (rem <= 32)
           int off = 0;
           while (off < cnt) {
             const int rem = cnt - off;
             const int bn_idx = (rem >= 96) ? 2 : (rem >= 33 ? 1 : 0);
             const int bn_step = (bn_idx == 2) ? 128 : (bn_idx == 1 ? 64 : 32);
             const int gu_l = (dd.gu_code ? 3 : 0) + bn_idx;
-            const int dn_l = 6 + (dd.dn_code ? 3 : 0) + bn_idx;
             cur_tile(gu_l)[nt[gu_l]++] = {n_desc, off};
-            cur_tile(dn_l)[nt[dn_l]++] = {n_desc, off};
             off += bn_step;
+          }
+          // Partition dn into BN=64 (rem >= 33) and BN=32 (rem <= 32) for fused inv_rot_out(128)+atomicAdd!
+          off = 0;
+          while (off < cnt) {
+            const int rem = cnt - off;
+            const int bn_idx = (rem >= 33) ? 1 : 0;
+            const int dn_l = 6 + (dd.dn_code ? 3 : 0) + bn_idx;
+            cur_tile(dn_l)[nt[dn_l]++] = {n_desc, off};
+            off += bn_idx ? 64 : 32;
           }
           total_pairs += cnt;
           ++n_desc;
@@ -2858,10 +2865,17 @@ bool Gemma4Engine::prefill_chunk_borrowed(PrefillBorrowCtx& ctx, const int32_t* 
         const int bn_idx = (rem >= 96) ? 2 : (rem >= 33 ? 1 : 0);
         const int bn_step = (bn_idx == 2) ? 128 : (bn_idx == 1 ? 64 : 32);
         const int gu_l = (dd.gu_code ? 3 : 0) + bn_idx;
-        const int dn_l = 6 + (dd.dn_code ? 3 : 0) + bn_idx;
         cur_tile(gu_l)[nt[gu_l]++] = {n_desc, off};
-        cur_tile(dn_l)[nt[dn_l]++] = {n_desc, off};
         off += bn_step;
+      }
+      // Partition dn into BN=64/32 for fused BM=128 inv_rot_out(128)+atomicAdd!
+      off = 0;
+      while (off < cnt) {
+        const int rem = cnt - off;
+        const int bn_idx = (rem >= 33) ? 1 : 0;
+        const int dn_l = 6 + (dd.dn_code ? 3 : 0) + bn_idx;
+        cur_tile(dn_l)[nt[dn_l]++] = {n_desc, off};
+        off += bn_idx ? 64 : 32;
       }
       total_pairs += cnt;
       ++n_desc;

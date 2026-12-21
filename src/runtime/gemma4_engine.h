@@ -370,9 +370,9 @@ class Gemma4Engine {
   int32_t* h_staged_toks_ = nullptr;
   float* h_staged_ws_ = nullptr;
   int stage_tok_slot_ = 0;
-  static constexpr int kMaxBatchedPairs = 2048;
+  static constexpr int kMaxBatchedPairs = 4096;  // Phase 7D: fits inside existing 68 MiB Union Arena A!
   static constexpr int kMaxBatchedWork = 512;
-  static constexpr int kMaxPrefillWaves = 24;
+  static constexpr int kMaxPrefillWaves = 16;
   static constexpr int kMaxPrefillTiles = 512;
   static constexpr int kNumPfTileLists = 12;  // {gu4, gu5, dn4, dn5} x {BN=32, 64, 128}
   static constexpr int kMaxBorrowPrefillChunk = 4096;

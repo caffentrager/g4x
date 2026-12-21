@@ -468,6 +468,7 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
   out_q_dists.reserve(static_cast<size_t>(max_k));
 
   int32_t cur_tok = anchor;
+  float cum_conf = 1.0f;
   for (int step = 0; step < max_k; ++step) {
     int8row_lookup_f32_ref(target.emb_u8(), target.emb_scale(), cur_tok, kBackbone, h_emb_);
     for (int i = 0; i < kBackbone; ++i) h_emb_[i] *= emb_scale;
@@ -478,12 +479,15 @@ int MtpDrafter::draft_tokens_stochastic(const Gemma4Engine& target, int32_t anch
     SparseDist q_dist;
     build_sparse_dist(h_logits_buf, kVocab, sp, hist_tail.data(), hist_tail.size(), q_dist);
     if (q_dist.items.empty()) break;
+    const float p1 = q_dist.items[0].prob;
+    cum_conf *= std::min(1.0f, 0.28f + 0.82f * p1);
     const int32_t sampled = sample_from_dist(q_dist, rng_state);
     out_tokens.push_back(sampled);
     out_q_dists.push_back(std::move(q_dist));
     hist_tail.push_back(sampled);
     cur_tok = sampled;
     if (sampled == eos_id || sampled == turn_end_id) break;
+    if (step >= 1 && cum_conf < 0.35f) break;
   }
 
   if (draft_ms_out) {
