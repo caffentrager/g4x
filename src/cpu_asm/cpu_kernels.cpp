@@ -4,6 +4,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -171,111 +172,263 @@ inline void finish_band_acc_avx2(const __m256i acc[8], int32_t out[16]) {
   }
 }
 
-// Fast inlined zero-division FITQ 1.0 tile decoders (bit-exact with decode_ring_256_ref)
-inline void decode_tile_fast(const uint32_t* tw, CodeType code, uint8_t q[256]) {
-  auto* q32 = reinterpret_cast<uint32_t*>(q);
-  if (code == CodeType::T6) {
-    const uint32_t* wf = tw + 16;
-    for (int lr = 0; lr < 16; ++lr) {
-      const uint32_t prev = tw[(lr + 15) & 15];
-      const uint32_t cur = tw[lr];
-      const uint32_t f_lo = wf[2 * lr];
-      const uint32_t f_hi = wf[2 * lr + 1];
-      const uint32_t st[4] = {
-          (prev << 8) | (cur >> 24),
-          (prev << 16) | (cur >> 16),
-          (prev << 24) | (cur >> 8),
-          cur,
-      };
-      const uint32_t fn[4] = {
-          f_lo & 0x0F0F0F0Fu,
-          (f_lo >> 4) & 0x0F0F0F0Fu,
-          f_hi & 0x0F0F0F0Fu,
-          (f_hi >> 4) & 0x0F0F0F0Fu,
-      };
-      for (int s = 0; s < 4; ++s) {
-        const uint32_t A = st[s] * kFitqK0[s];
-        const uint32_t B = st[s] * kFitqK1[s];
-        const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B & 0x0F0F0F0Fu);
-        q32[lr * 4 + s] = 4u * c + 3u * fn[s];
-      }
-    }
-    return;
+// Precomputed ring-window LUTs for FITQ 1.0 T3P5 (W_c=12, kS_c=6, L=24) and T3 (W=24, kS=12, L=32)
+struct RingLutEntry {
+  uint8_t j;
+  uint8_t j1;
+  uint8_t sh;
+  uint8_t pad;
+};
+
+constexpr std::array<RingLutEntry, 64> make_t3p5_lut() {
+  std::array<RingLutEntry, 64> lut{};
+  for (int t = 0; t < 64; ++t) {
+    int s0 = (t + 1) * 6 - 24;
+    if (s0 < 0) s0 += 384;
+    const int j = s0 >> 5;
+    const int off = s0 & 31;
+    const int j1 = (j == 11) ? 0 : (j + 1);
+    lut[static_cast<size_t>(t)] = {
+        static_cast<uint8_t>(j), static_cast<uint8_t>(j1),
+        static_cast<uint8_t>(40 - off), 0};
   }
-  if (code == CodeType::T3P5) {
-    const uint32_t* wf = tw + 12;
-    for (int t = 0; t < 64; ++t) {
-      int s0 = (t + 1) * 6 - 24;
-      if (s0 < 0) s0 += 384;
-      const int j = s0 >> 5;
-      const int off = s0 & 31;
-      const int j1 = (j == 11) ? 0 : (j + 1);
-      const uint64_t comb = (static_cast<uint64_t>(tw[j]) << 32) | static_cast<uint64_t>(tw[j1]);
-      const uint32_t state = static_cast<uint32_t>((comb >> (40 - off)) & 0xFFFFFFu);
-      const uint32_t A = state * kFitqK0[t & 3];
-      const uint32_t c = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
-      const uint32_t f = (wf[t >> 2] >> (2 * (t & 3))) & 0x03030303u;
-      q32[t] = c + 4u * f;
-    }
-    return;
-  }
-  if (code == CodeType::T3) {
-    for (int t = 0; t < 64; ++t) {
-      int s0 = (t + 1) * 12 - 32;
-      if (s0 < 0) s0 += 768;
-      const int j = s0 >> 5;
-      const int off = s0 & 31;
-      const int j1 = (j == 23) ? 0 : (j + 1);
-      const uint64_t comb = (static_cast<uint64_t>(tw[j]) << 32) | static_cast<uint64_t>(tw[j1]);
-      const uint32_t state = static_cast<uint32_t>(comb >> (32 - off));
-      const uint32_t r1 = state * kSyAvK[t & 3];
-      q32[t] = (r1 & 0x87878787u) * 0x11u + r1;
-    }
-    return;
-  }
-  decode_ring_256_ref(tw, code, q);
+  return lut;
 }
 
-inline void dot_tile_16x16_avx2_t3p5(const uint8_t q[256], const int8_t* x16, __m256i acc[8]) {
-  // T3P5 has max q = 42, so 42*127*2 = 10,668 <= 32,767 -> vpmaddubsw never saturates!
-  const __m256i ones = _mm256_set1_epi16(1);
-  const __m256i xv = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x16)));
-  for (int i = 0; i < 8; ++i) {
-    const __m256i qv = _mm256_load_si256(reinterpret_cast<const __m256i*>(q + i * 32));
-    const __m256i p16 = _mm256_maddubs_epi16(qv, xv);
-    acc[i] = _mm256_add_epi32(acc[i], _mm256_madd_epi16(p16, ones));
+constexpr std::array<RingLutEntry, 64> make_t3_lut() {
+  std::array<RingLutEntry, 64> lut{};
+  for (int t = 0; t < 64; ++t) {
+    int s0 = (t + 1) * 12 - 32;
+    if (s0 < 0) s0 += 768;
+    const int j = s0 >> 5;
+    const int off = s0 & 31;
+    const int j1 = (j == 23) ? 0 : (j + 1);
+    lut[static_cast<size_t>(t)] = {
+        static_cast<uint8_t>(j), static_cast<uint8_t>(j1),
+        static_cast<uint8_t>(32 - off), 0};
+  }
+  return lut;
+}
+
+inline constexpr auto kT3P5Lut = make_t3p5_lut();
+inline constexpr auto kT3Lut = make_t3_lut();
+
+// Direct 256-bit AVX2 2-row (8-step = 32-byte) FITQ 1.0 decoders (zero q[256] stack round-trip).
+template <CodeType C>
+inline __m256i decode_pair_vec(const uint32_t* tw, int g) {
+  if constexpr (C == CodeType::T6) {
+    const __m256i v_win = _mm256_setr_epi8(
+        7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7,
+        11, 4, 5, 6, 10, 11, 4, 5, 9, 10, 11, 4, 8, 9, 10, 11);
+    const __m256i v_k0 = _mm256_setr_epi32(
+        static_cast<int>(kFitqK0[0]), static_cast<int>(kFitqK0[1]),
+        static_cast<int>(kFitqK0[2]), static_cast<int>(kFitqK0[3]),
+        static_cast<int>(kFitqK0[0]), static_cast<int>(kFitqK0[1]),
+        static_cast<int>(kFitqK0[2]), static_cast<int>(kFitqK0[3]));
+    const __m256i v_k1 = _mm256_setr_epi32(
+        static_cast<int>(kFitqK1[0]), static_cast<int>(kFitqK1[1]),
+        static_cast<int>(kFitqK1[2]), static_cast<int>(kFitqK1[3]),
+        static_cast<int>(kFitqK1[0]), static_cast<int>(kFitqK1[1]),
+        static_cast<int>(kFitqK1[2]), static_cast<int>(kFitqK1[3]));
+    const __m256i v_nib = _mm256_set1_epi32(0x0F0F0F0F);
+    const __m256i v_t6_sh = _mm256_setr_epi32(0, 4, 0, 4, 0, 4, 0, 4);
+
+    __m256i st_raw;
+    if (g == 0) {
+      const __m128i lo = _mm_alignr_epi8(
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(tw)),
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(tw + 12)), 12);
+      st_raw = _mm256_broadcastsi128_si256(lo);
+    } else {
+      st_raw = _mm256_broadcastsi128_si256(
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(tw + 2 * g - 1)));
+    }
+    const __m256i state = _mm256_shuffle_epi8(st_raw, v_win);
+    const __m256i a = _mm256_mullo_epi32(state, v_k0);
+    const __m256i b = _mm256_mullo_epi32(state, v_k1);
+    const __m256i c = _mm256_add_epi8(
+        _mm256_add_epi8(_mm256_and_si256(a, v_nib),
+                        _mm256_and_si256(_mm256_srli_epi32(a, 4), v_nib)),
+        _mm256_and_si256(b, v_nib));
+
+    const uint32_t* wf = tw + 16;
+    const __m128i f4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wf + 4 * g));
+    const __m256i fv = _mm256_set_m128i(
+        _mm_shuffle_epi32(f4, _MM_SHUFFLE(3, 3, 2, 2)),
+        _mm_shuffle_epi32(f4, _MM_SHUFFLE(1, 1, 0, 0)));
+    const __m256i f = _mm256_and_si256(_mm256_srlv_epi32(fv, v_t6_sh), v_nib);
+    const __m256i f3 = _mm256_add_epi8(_mm256_add_epi8(f, f), f);
+    const __m256i c4 = _mm256_slli_epi32(c, 2);
+    return _mm256_add_epi8(c4, f3);
+  } else if constexpr (C == CodeType::T3P5) {
+    const __m256i v_k0 = _mm256_setr_epi32(
+        static_cast<int>(kFitqK0[0]), static_cast<int>(kFitqK0[1]),
+        static_cast<int>(kFitqK0[2]), static_cast<int>(kFitqK0[3]),
+        static_cast<int>(kFitqK0[0]), static_cast<int>(kFitqK0[1]),
+        static_cast<int>(kFitqK0[2]), static_cast<int>(kFitqK0[3]));
+    const __m256i v_nib = _mm256_set1_epi32(0x0F0F0F0F);
+    const __m256i v_t4_words = _mm256_setr_epi8(
+        0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
+        4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7, 4, 5, 6, 7);
+    const __m256i v_t4_shifts = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    const __m256i v_m2 = _mm256_set1_epi32(0x03030303);
+
+    uint32_t st[8];
+    const int base_t = 8 * g;
+    for (int k = 0; k < 8; ++k) {
+      const RingLutEntry e = kT3P5Lut[static_cast<size_t>(base_t + k)];
+      const uint64_t comb = (static_cast<uint64_t>(tw[e.j]) << 32) | static_cast<uint64_t>(tw[e.j1]);
+      st[k] = static_cast<uint32_t>((comb >> e.sh) & 0xFFFFFFu);
+    }
+    const __m256i state = _mm256_setr_epi32(
+        static_cast<int>(st[0]), static_cast<int>(st[1]),
+        static_cast<int>(st[2]), static_cast<int>(st[3]),
+        static_cast<int>(st[4]), static_cast<int>(st[5]),
+        static_cast<int>(st[6]), static_cast<int>(st[7]));
+    const __m256i a = _mm256_mullo_epi32(state, v_k0);
+    const __m256i c = _mm256_add_epi8(
+        _mm256_and_si256(a, v_nib),
+        _mm256_and_si256(_mm256_srli_epi32(a, 4), v_nib));
+
+    const uint32_t* wf = tw + 12;
+    uint64_t fw = 0;
+    std::memcpy(&fw, wf + 2 * g, sizeof(fw));
+    const __m256i f_raw = _mm256_set1_epi64x(static_cast<long long>(fw));
+    const __m256i f_shuf = _mm256_shuffle_epi8(f_raw, v_t4_words);
+    const __m256i f = _mm256_and_si256(_mm256_srlv_epi32(f_shuf, v_t4_shifts), v_m2);
+    return _mm256_add_epi8(c, _mm256_slli_epi32(f, 2));
+  } else {
+    static_assert(C == CodeType::T3);
+    const __m256i v_syav_k = _mm256_setr_epi32(
+        static_cast<int>(kSyAvK[0]), static_cast<int>(kSyAvK[1]),
+        static_cast<int>(kSyAvK[2]), static_cast<int>(kSyAvK[3]),
+        static_cast<int>(kSyAvK[0]), static_cast<int>(kSyAvK[1]),
+        static_cast<int>(kSyAvK[2]), static_cast<int>(kSyAvK[3]));
+    const __m256i v_smask = _mm256_set1_epi32(static_cast<int>(0x87878787u));
+
+    uint32_t st[8];
+    const int base_t = 8 * g;
+    for (int k = 0; k < 8; ++k) {
+      const RingLutEntry e = kT3Lut[static_cast<size_t>(base_t + k)];
+      const uint64_t comb = (static_cast<uint64_t>(tw[e.j]) << 32) | static_cast<uint64_t>(tw[e.j1]);
+      st[k] = static_cast<uint32_t>(comb >> e.sh);
+    }
+    const __m256i state = _mm256_setr_epi32(
+        static_cast<int>(st[0]), static_cast<int>(st[1]),
+        static_cast<int>(st[2]), static_cast<int>(st[3]),
+        static_cast<int>(st[4]), static_cast<int>(st[5]),
+        static_cast<int>(st[6]), static_cast<int>(st[7]));
+    const __m256i r1 = _mm256_mullo_epi32(state, v_syav_k);
+    const __m256i m = _mm256_and_si256(r1, v_smask);
+    const __m256i m17 = _mm256_add_epi32(_mm256_slli_epi32(m, 4), m);
+    return _mm256_add_epi32(m17, r1);
+  }
+}
+
+template <CodeType C, int NX>
+void fitq_band_a8_vec(const uint32_t* band_streams, const int8_t* const* x_ptrs, int K, int32_t* out) {
+  constexpr int W = (C == CodeType::T6) ? 48 : ((C == CodeType::T3P5) ? 28 : 24);
+  constexpr bool kUseU8Madd = (C == CodeType::T3P5);
+  const __m256i v_ones = _mm256_set1_epi16(1);
+
+  __m256i acc[NX][8];
+  for (int t = 0; t < NX; ++t) {
+    for (int g = 0; g < 8; ++g) acc[t][g] = _mm256_setzero_si256();
+  }
+
+  const int ntiles = K / 16;
+  for (int tc = 0; tc < ntiles; ++tc) {
+    const uint32_t* tw = band_streams + static_cast<size_t>(tc) * W;
+    if (tc + 1 < ntiles) {
+      const char* pf = reinterpret_cast<const char*>(tw + W);
+      _mm_prefetch(pf, _MM_HINT_T0);
+      _mm_prefetch(pf + 64, _MM_HINT_T0);
+      if constexpr (C == CodeType::T6) _mm_prefetch(pf + 128, _MM_HINT_T0);
+    }
+    if constexpr (kUseU8Madd) {
+      __m256i xv[NX];
+      for (int t = 0; t < NX; ++t) {
+        xv[t] = _mm256_broadcastsi128_si256(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_ptrs[t] + tc * 16)));
+      }
+      for (int g = 0; g < 8; ++g) {
+        const __m256i qv = decode_pair_vec<C>(tw, g);
+        for (int t = 0; t < NX; ++t) {
+          const __m256i p16 = _mm256_maddubs_epi16(qv, xv[t]);
+          acc[t][g] = _mm256_add_epi32(acc[t][g], _mm256_madd_epi16(p16, v_ones));
+        }
+      }
+    } else {
+      __m256i xv16[NX];
+      for (int t = 0; t < NX; ++t) {
+        xv16[t] = _mm256_cvtepi8_epi16(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(x_ptrs[t] + tc * 16)));
+      }
+      for (int g = 0; g < 8; ++g) {
+        const __m256i qv = decode_pair_vec<C>(tw, g);
+        const __m256i q0 = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(qv));
+        const __m256i q1 = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(qv, 1));
+        for (int t = 0; t < NX; ++t) {
+          const __m256i p0 = _mm256_madd_epi16(q0, xv16[t]);
+          const __m256i p1 = _mm256_madd_epi16(q1, xv16[t]);
+          acc[t][g] = _mm256_add_epi32(acc[t][g], _mm256_hadd_epi32(p0, p1));
+        }
+      }
+    }
+  }
+
+  for (int t = 0; t < NX; ++t) {
+    if constexpr (!kUseU8Madd) {
+      for (int g = 0; g < 8; ++g) {
+        acc[t][g] = _mm256_permute4x64_epi64(acc[t][g], 0xD8);
+      }
+    }
+    finish_band_acc_avx2(acc[t], out + t * 16);
   }
 }
 
 void generic_fitq_band_a8_1x(CodeType code, int W, const uint32_t* band_streams,
                              const int8_t* x_i8, int K, int32_t out[16]) {
+  const int8_t* xp[1] = {x_i8};
+  if (code == CodeType::T3P5) { fitq_band_a8_vec<CodeType::T3P5, 1>(band_streams, xp, K, out); return; }
+  if (code == CodeType::T6)   { fitq_band_a8_vec<CodeType::T6, 1>(band_streams, xp, K, out); return; }
+  if (code == CodeType::T3)   { fitq_band_a8_vec<CodeType::T3, 1>(band_streams, xp, K, out); return; }
   __m256i acc[8];
   for (int i = 0; i < 8; ++i) acc[i] = _mm256_setzero_si256();
   alignas(32) uint8_t q[256];
   const int ntiles = K / 16;
-  const bool use_u8_madd = (code == CodeType::T3P5);
   for (int tc = 0; tc < ntiles; ++tc) {
-    decode_tile_fast(band_streams + static_cast<size_t>(tc) * W, code, q);
-    if (use_u8_madd) dot_tile_16x16_avx2_t3p5(q, x_i8 + tc * 16, acc);
-    else dot_tile_16x16_avx2_1x(q, x_i8 + tc * 16, acc);
+    decode_ring_256_ref(band_streams + static_cast<size_t>(tc) * W, code, q);
+    dot_tile_16x16_avx2_1x(q, x_i8 + tc * 16, acc);
   }
   finish_band_acc_avx2(acc, out);
 }
 
 void generic_fitq_band_a8_nx(CodeType code, int W, const uint32_t* band_streams,
                              const int8_t* const* x_ptrs, int nx, int K, int32_t* out) {
+  if (code == CodeType::T3P5) {
+    if (nx == 4) { fitq_band_a8_vec<CodeType::T3P5, 4>(band_streams, x_ptrs, K, out); return; }
+    if (nx == 2) { fitq_band_a8_vec<CodeType::T3P5, 2>(band_streams, x_ptrs, K, out); return; }
+    if (nx == 1) { fitq_band_a8_vec<CodeType::T3P5, 1>(band_streams, x_ptrs, K, out); return; }
+  } else if (code == CodeType::T6) {
+    if (nx == 4) { fitq_band_a8_vec<CodeType::T6, 4>(band_streams, x_ptrs, K, out); return; }
+    if (nx == 2) { fitq_band_a8_vec<CodeType::T6, 2>(band_streams, x_ptrs, K, out); return; }
+    if (nx == 1) { fitq_band_a8_vec<CodeType::T6, 1>(band_streams, x_ptrs, K, out); return; }
+  } else if (code == CodeType::T3) {
+    if (nx == 4) { fitq_band_a8_vec<CodeType::T3, 4>(band_streams, x_ptrs, K, out); return; }
+    if (nx == 2) { fitq_band_a8_vec<CodeType::T3, 2>(band_streams, x_ptrs, K, out); return; }
+    if (nx == 1) { fitq_band_a8_vec<CodeType::T3, 1>(band_streams, x_ptrs, K, out); return; }
+  }
   __m256i acc[4][8];
   for (int t = 0; t < nx; ++t) {
     for (int i = 0; i < 8; ++i) acc[t][i] = _mm256_setzero_si256();
   }
   alignas(32) uint8_t q[256];
   const int ntiles = K / 16;
-  const bool use_u8_madd = (code == CodeType::T3P5);
   for (int tc = 0; tc < ntiles; ++tc) {
-    decode_tile_fast(band_streams + static_cast<size_t>(tc) * W, code, q);
+    decode_ring_256_ref(band_streams + static_cast<size_t>(tc) * W, code, q);
     for (int t = 0; t < nx; ++t) {
-      if (use_u8_madd) dot_tile_16x16_avx2_t3p5(q, x_ptrs[t] + tc * 16, acc[t]);
-      else dot_tile_16x16_avx2_1x(q, x_ptrs[t] + tc * 16, acc[t]);
+      dot_tile_16x16_avx2_1x(q, x_ptrs[t] + tc * 16, acc[t]);
     }
   }
   for (int t = 0; t < nx; ++t) finish_band_acc_avx2(acc[t], out + t * 16);

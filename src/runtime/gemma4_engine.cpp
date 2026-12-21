@@ -975,7 +975,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   // Phase 13A/13B: Single coalesced verify H2D blob + tiny tree buffers (~30 KiB total)
   vb_off_work_ = 0;
   vb_off_sub_ = align64_sz(kMaxVerifyWork * sizeof(gpu::BatchedExpWork));
-  vb_off_p2w_ = vb_off_sub_ + align64_sz(10 * kMaxVerifyWork * sizeof(int32_t));
+  vb_off_p2w_ = vb_off_sub_ + align64_sz(14 * kMaxVerifyWork * sizeof(int32_t));
   vb_off_rmap_ = vb_off_p2w_ + align64_sz(kMaxVerifyPairs * sizeof(int32_t));
   verify_blob_bytes_ = vb_off_rmap_ + align64_sz(kVR * sizeof(gpu::RowPairMap));
   d_verify_blob_ = salloc(verify_blob_bytes_);
@@ -1002,7 +1002,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
                           static_cast<size_t>(kVR) * sizeof(mtp::StochCandPacket)), "pin h_verify_pkts");
   cuda_chk(cudaMallocHost(&h_verify_rep_,
                           static_cast<size_t>(kVR) * 256 * sizeof(int32_t)), "pin h_verify_rep");
-  cuda_chk(cudaMallocHost(&h_promote_bounce_, 4ULL << 20), "pin h_promote_bounce");
+  cuda_chk(cudaMallocHost(&h_promote_bounce_, stage_cap_bytes_), "pin h_promote_bounce");
   cuda_chk(cudaMallocHost(&h_stage_[0], stage_cap_bytes_), "pin h_stage0");
   cuda_chk(cudaMallocHost(&h_stage_[1], stage_cap_bytes_), "pin h_stage1");
   cuda_chk(cudaMallocHost(&h_batched_work_, kMaxPrefillWaves * kMaxBatchedWork * sizeof(gpu::BatchedExpWork)), "pin h_bwork");
@@ -1262,13 +1262,24 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   }
 
   std::sort(order.begin(), order.end(), [&](const ExpRef& a, const ExpRef& b) {
+    const HostExpert& ha = layers_[static_cast<size_t>(a.l)].host_exp[a.e];
+    const HostExpert& hb = layers_[static_cast<size_t>(b.l)].host_exp[b.e];
+    double eff_a = static_cast<double>(a.freq);
+    double eff_b = static_cast<double>(b.freq);
     if (has_profile) {
-      const uint64_t la = layers_[static_cast<size_t>(a.l)].host_exp[a.e].learned_freq;
-      const uint64_t lb = layers_[static_cast<size_t>(b.l)].host_exp[b.e].learned_freq;
-      if (la != lb) return la > lb;
+      const uint64_t la = ha.learned_freq;
+      const uint64_t lb = hb.learned_freq;
+      eff_a = (la > 0) ? (static_cast<double>(la) + 1e-4 * static_cast<double>(a.freq))
+                       : (1e-6 * static_cast<double>(a.freq));
+      eff_b = (lb > 0) ? (static_cast<double>(lb) + 1e-4 * static_cast<double>(b.freq))
+                       : (1e-6 * static_cast<double>(b.freq));
     }
-    if (a.freq != b.freq) return a.freq > b.freq;
-    if (a.bytes != b.bytes) return a.bytes < b.bytes;  // prefer smaller t4 experts on tie
+    const double da = (eff_a * expert_cpu_cost_weight(ha.gu_code, ha.dn_code)) /
+                      static_cast<double>(std::max<uint64_t>(1, a.bytes));
+    const double db = (eff_b * expert_cpu_cost_weight(hb.gu_code, hb.dn_code)) /
+                      static_cast<double>(std::max<uint64_t>(1, b.bytes));
+    if (da != db) return da > db;
+    if (a.bytes != b.bytes) return a.bytes < b.bytes;
     return (a.l * 128 + a.e) < (b.l * 128 + b.e);
   });
 
@@ -2883,7 +2894,8 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
 
       int n_work = 0, total_pairs = 0;
       int n_gu4 = 0, n_gu5 = 0, n_guq = 0, n_dn4 = 0, n_dn5 = 0, n_dnq = 0;
-      int n_guq1 = 0, n_dnq1 = 0, n_gu_any = 0, n_dn_any = 0;
+      int n_guq1 = 0, n_dnq1 = 0;
+      int n_gu6 = 0, n_gu35 = 0, n_gu3 = 0, n_dn6 = 0, n_dn35 = 0, n_dn3 = 0;
       int32_t* gu4 = h_sub + 0 * kMaxVerifyWork;
       int32_t* gu5 = h_sub + 1 * kMaxVerifyWork;
       int32_t* dn4 = h_sub + 2 * kMaxVerifyWork;
@@ -2892,8 +2904,12 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       int32_t* dnq = h_sub + 5 * kMaxVerifyWork;
       int32_t* guq1 = h_sub + 6 * kMaxVerifyWork;
       int32_t* dnq1 = h_sub + 7 * kMaxVerifyWork;
-      int32_t* gu_any = h_sub + 8 * kMaxVerifyWork;
-      int32_t* dn_any = h_sub + 9 * kMaxVerifyWork;
+      int32_t* gu6 = h_sub + 8 * kMaxVerifyWork;
+      int32_t* gu35 = h_sub + 9 * kMaxVerifyWork;
+      int32_t* gu3 = h_sub + 10 * kMaxVerifyWork;
+      int32_t* dn6 = h_sub + 11 * kMaxVerifyWork;
+      int32_t* dn35 = h_sub + 12 * kMaxVerifyWork;
+      int32_t* dn3 = h_sub + 13 * kMaxVerifyWork;
 
       int32_t pair_of[spec::kMaxVerifyRows][spec::kTopK];
       for (int r = 0; r < R; ++r) {
@@ -2940,18 +2956,28 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
               }
             }
           }
-          if (wk.gu_code == 2) {
-            if (wk.cnt == 1) guq1[n_guq1++] = n_work;
-            else guq[n_guq++] = n_work;
-          } else if (wk.gu_code == 0) gu4[n_gu4++] = n_work;
-          else if (wk.gu_code == 1) gu5[n_gu5++] = n_work;
-          else gu_any[n_gu_any++] = n_work;
-          if (wk.dn_code == 2) {
-            if (wk.cnt == 1) dnq1[n_dnq1++] = n_work;
-            else dnq[n_dnq++] = n_work;
-          } else if (wk.dn_code == 0) dn4[n_dn4++] = n_work;
-          else if (wk.dn_code == 1) dn5[n_dn5++] = n_work;
-          else dn_any[n_dn_any++] = n_work;
+          switch (wk.gu_code) {
+            case 0: gu4[n_gu4++] = n_work; break;
+            case 1: gu5[n_gu5++] = n_work; break;
+            case 2:
+              if (wk.cnt == 1) guq1[n_guq1++] = n_work;
+              else guq[n_guq++] = n_work;
+              break;
+            case 3: gu6[n_gu6++] = n_work; break;
+            case 4: gu35[n_gu35++] = n_work; break;
+            default: gu3[n_gu3++] = n_work; break;
+          }
+          switch (wk.dn_code) {
+            case 0: dn4[n_dn4++] = n_work; break;
+            case 1: dn5[n_dn5++] = n_work; break;
+            case 2:
+              if (wk.cnt == 1) dnq1[n_dnq1++] = n_work;
+              else dnq[n_dnq++] = n_work;
+              break;
+            case 3: dn6[n_dn6++] = n_work; break;
+            case 4: dn35[n_dn35++] = n_work; break;
+            default: dn3[n_dn3++] = n_work; break;
+          }
           total_pairs += wk.cnt;
           ++n_work;
         }
@@ -2994,8 +3020,12 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
             d_sub + 5 * kMaxVerifyWork, n_dnq,
             d_sub + 6 * kMaxVerifyWork, n_guq1,
             d_sub + 7 * kMaxVerifyWork, n_dnq1,
-            d_sub + 8 * kMaxVerifyWork, n_gu_any,
-            d_sub + 9 * kMaxVerifyWork, n_dn_any);
+            d_sub + 8 * kMaxVerifyWork, n_gu6,
+            d_sub + 9 * kMaxVerifyWork, n_gu35,
+            d_sub + 10 * kMaxVerifyWork, n_gu3,
+            d_sub + 11 * kMaxVerifyWork, n_dn6,
+            d_sub + 12 * kMaxVerifyWork, n_dn35,
+            d_sub + 13 * kMaxVerifyWork, n_dn3);
       } else {
         ops::launch_zero_f32(d_moe_sum_, R * spec::kHiddenSize, stream_main_);
       }
@@ -3017,13 +3047,14 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         for (int ci = 0; ci < lim; ++ci) {
           const int e = cold_exps[static_cast<size_t>(ci)];
           const int cnt = static_cast<int>(exp_routes[static_cast<size_t>(e)].size());
-          if (cnt < 5) break;
+          if (cnt < 4) break;
           const HostExpert& he = lw.host_exp[e];
           const bool q2 = use_cold_q2_exp(e, he);
+          const double code_scale = expert_cpu_cost_weight(he.gu_code, he.dn_code) / 3.25;
           const double t_cpu_us = q2 ? (hw_cpu_q2_a_ + hw_cpu_q2_b_ * cnt)
-                                     : (hw_cpu_fitq_a_ + hw_cpu_fitq_b_ * cnt);
+                                     : ((hw_cpu_fitq_a_ + hw_cpu_fitq_b_ * cnt) * code_scale);
           const double t_pcie_us = static_cast<double>(he.blob_bytes) / std::max(1.0, hw_pcie_gbps_ * 1e3);
-          if (t_pcie_us < 0.80 * t_cpu_us) ++n_dec_pcie;
+          if (t_pcie_us < 0.75 * t_cpu_us) ++n_dec_pcie;
           else break;
         }
       }
@@ -3253,6 +3284,11 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         cuda_chk(cudaMemcpyAsync(d_pf_p2e_, cur_p2e(), total_pairs * sizeof(int32_t),
                                  cudaMemcpyHostToDevice, stream_main_), "H2D pf p2e");
         auto* dt = static_cast<const gpu::PrefillTileRef*>(d_pf_tiles_);
+        const gpu::PrefillCodeTileGroup extra_codes[3] = {
+            {dt + 17 * kMaxPrefillTiles, nt[17], dt + 18 * kMaxPrefillTiles, nt[18], dt + 19 * kMaxPrefillTiles, nt[19], dt + 20 * kMaxPrefillTiles, nt[20], dt + 21 * kMaxPrefillTiles, nt[21]},
+            {dt + 22 * kMaxPrefillTiles, nt[22], dt + 23 * kMaxPrefillTiles, nt[23], dt + 24 * kMaxPrefillTiles, nt[24], dt + 25 * kMaxPrefillTiles, nt[25], dt + 26 * kMaxPrefillTiles, nt[26]},
+            {dt + 27 * kMaxPrefillTiles, nt[27], dt + 28 * kMaxPrefillTiles, nt[28], dt + 29 * kMaxPrefillTiles, nt[29], dt + 30 * kMaxPrefillTiles, nt[30], dt + 31 * kMaxPrefillTiles, nt[31]},
+        };
         gpu::launch_prefill_moe_tc_a8(
             static_cast<const gpu::PrefillExpDesc*>(d_pf_descs_),
             dt + 0 * kMaxPrefillTiles, nt[0],
@@ -3276,11 +3312,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
             dt + 14 * kMaxPrefillTiles, nt[14],
             dt + 15 * kMaxPrefillTiles, nt[15],
             dt + 16 * kMaxPrefillTiles, nt[16],
-            dt + 17 * kMaxPrefillTiles, nt[17],
-            dt + 18 * kMaxPrefillTiles, nt[18],
-            dt + 19 * kMaxPrefillTiles, nt[19],
-            dt + 20 * kMaxPrefillTiles, nt[20],
-            dt + 21 * kMaxPrefillTiles, nt[21]);
+            extra_codes);
         if (advance_slot) {
           ++wave_id;
           if (wave_id >= kMaxPrefillWaves) {
@@ -3344,7 +3376,9 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
             const int bn_idx = (rem >= 96) ? 2 : (rem >= 33 ? 1 : 0);
             const int bn_step = (bn_idx == 2) ? 128 : (bn_idx == 1 ? 64 : 32);
             const int gu_l = (dd.gu_code == 2) ? (12 + bn_idx)
-                           : (dd.gu_code >= 3) ? (17 + bn_idx)
+                           : (dd.gu_code == 3) ? (17 + bn_idx)
+                           : (dd.gu_code == 4) ? (22 + bn_idx)
+                           : (dd.gu_code == 5) ? (27 + bn_idx)
                                                : ((dd.gu_code ? 3 : 0) + bn_idx);
             cur_tile(gu_l)[nt[gu_l]++] = {n_desc, off};
             off += bn_step;
@@ -3354,7 +3388,9 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
             const int rem = cnt - off;
             const int bn_idx = (rem >= 33) ? 1 : 0;
             const int dn_l = (dd.dn_code == 2) ? (15 + bn_idx)
-                           : (dd.dn_code >= 3) ? (20 + bn_idx)
+                           : (dd.dn_code == 3) ? (20 + bn_idx)
+                           : (dd.dn_code == 4) ? (25 + bn_idx)
+                           : (dd.dn_code == 5) ? (30 + bn_idx)
                                                : (6 + (dd.dn_code ? 3 : 0) + bn_idx);
             cur_tile(dn_l)[nt[dn_l]++] = {n_desc, off};
             off += bn_idx ? 64 : 32;
@@ -4576,6 +4612,11 @@ bool Gemma4Engine::prefill_chunk_borrowed(PrefillBorrowCtx& ctx, const int32_t* 
     cuda_chk(cudaMemcpyAsync(d_pf_p2e_, cur_p2e(), total_pairs * sizeof(int32_t),
                              cudaMemcpyHostToDevice, stream_main_), "H2D pf big p2e");
     auto* dt = static_cast<const gpu::PrefillTileRef*>(d_pf_tiles_);
+    const gpu::PrefillCodeTileGroup extra_codes[3] = {
+        {dt + 17 * kMaxPrefillTiles, nt[17], dt + 18 * kMaxPrefillTiles, nt[18], dt + 19 * kMaxPrefillTiles, nt[19], dt + 20 * kMaxPrefillTiles, nt[20], dt + 21 * kMaxPrefillTiles, nt[21]},
+        {dt + 22 * kMaxPrefillTiles, nt[22], dt + 23 * kMaxPrefillTiles, nt[23], dt + 24 * kMaxPrefillTiles, nt[24], dt + 25 * kMaxPrefillTiles, nt[25], dt + 26 * kMaxPrefillTiles, nt[26]},
+        {dt + 27 * kMaxPrefillTiles, nt[27], dt + 28 * kMaxPrefillTiles, nt[28], dt + 29 * kMaxPrefillTiles, nt[29], dt + 30 * kMaxPrefillTiles, nt[30], dt + 31 * kMaxPrefillTiles, nt[31]},
+    };
     gpu::launch_prefill_moe_tc_a8(
         static_cast<const gpu::PrefillExpDesc*>(d_pf_descs_),
         dt + 0 * kMaxPrefillTiles, nt[0],
@@ -4599,11 +4640,7 @@ bool Gemma4Engine::prefill_chunk_borrowed(PrefillBorrowCtx& ctx, const int32_t* 
         dt + 14 * kMaxPrefillTiles, nt[14],
         dt + 15 * kMaxPrefillTiles, nt[15],
         dt + 16 * kMaxPrefillTiles, nt[16],
-        dt + 17 * kMaxPrefillTiles, nt[17],
-        dt + 18 * kMaxPrefillTiles, nt[18],
-        dt + 19 * kMaxPrefillTiles, nt[19],
-        dt + 20 * kMaxPrefillTiles, nt[20],
-        dt + 21 * kMaxPrefillTiles, nt[21]);
+        extra_codes);
     if (advance_slot) {
       ++wave_id;
       if (wave_id >= kMaxPrefillWaves) {
@@ -4647,7 +4684,9 @@ bool Gemma4Engine::prefill_chunk_borrowed(PrefillBorrowCtx& ctx, const int32_t* 
         const int bn_idx = (rem >= 96) ? 2 : (rem >= 33 ? 1 : 0);
         const int bn_step = (bn_idx == 2) ? 128 : (bn_idx == 1 ? 64 : 32);
         const int gu_l = (dd.gu_code == 2) ? (12 + bn_idx)
-                       : (dd.gu_code >= 3) ? (17 + bn_idx)
+                       : (dd.gu_code == 3) ? (17 + bn_idx)
+                       : (dd.gu_code == 4) ? (22 + bn_idx)
+                       : (dd.gu_code == 5) ? (27 + bn_idx)
                                            : ((dd.gu_code ? 3 : 0) + bn_idx);
         cur_tile(gu_l)[nt[gu_l]++] = {n_desc, off};
         off += bn_step;
@@ -4658,7 +4697,9 @@ bool Gemma4Engine::prefill_chunk_borrowed(PrefillBorrowCtx& ctx, const int32_t* 
         const int rem = cnt - off;
         const int bn_idx = (rem >= 33) ? 1 : 0;
         const int dn_l = (dd.dn_code == 2) ? (15 + bn_idx)
-                       : (dd.dn_code >= 3) ? (20 + bn_idx)
+                       : (dd.dn_code == 3) ? (20 + bn_idx)
+                       : (dd.dn_code == 4) ? (25 + bn_idx)
+                       : (dd.dn_code == 5) ? (30 + bn_idx)
                                            : (6 + (dd.dn_code ? 3 : 0) + bn_idx);
         cur_tile(dn_l)[nt[dn_l]++] = {n_desc, off};
         off += bn_idx ? 64 : 32;

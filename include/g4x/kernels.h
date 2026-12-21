@@ -243,8 +243,12 @@ void launch_batched_moe_a8(const BatchedExpWork* d_work, const int32_t* d_gu_t4_
                            const int32_t* d_dn_q2_idx = nullptr, int n_dn_q2 = 0,
                            const int32_t* d_gu_q2_1_idx = nullptr, int n_gu_q2_1 = 0,
                            const int32_t* d_dn_q2_1_idx = nullptr, int n_dn_q2_1 = 0,
-                           const int32_t* d_gu_any_idx = nullptr, int n_gu_any = 0,
-                           const int32_t* d_dn_any_idx = nullptr, int n_dn_any = 0);
+                           const int32_t* d_gu_t6_idx = nullptr, int n_gu6 = 0,
+                           const int32_t* d_gu_t3p5_idx = nullptr, int n_gu35 = 0,
+                           const int32_t* d_gu_t3_idx = nullptr, int n_gu3 = 0,
+                           const int32_t* d_dn_t6_idx = nullptr, int n_dn6 = 0,
+                           const int32_t* d_dn_t3p5_idx = nullptr, int n_dn35 = 0,
+                           const int32_t* d_dn_t3_idx = nullptr, int n_dn3 = 0);
 
 // Single-expert batched GPU execution (for PCIe-staged cold experts during large R>=16 prefill!):
 // Computes ALL `cnt` tokens (Tensor Core BN=32/64 for cnt>=9, dp4a slices of 8 for cnt<=8) for ONE staged expert
@@ -296,8 +300,17 @@ struct PrefillTileRef {
   int32_t tok_off;
 };
 
+struct PrefillCodeTileGroup {
+  const PrefillTileRef* gu32 = nullptr; int n_gu32 = 0;
+  const PrefillTileRef* gu64 = nullptr; int n_gu64 = 0;
+  const PrefillTileRef* gu128 = nullptr; int n_gu128 = 0;
+  const PrefillTileRef* dn32 = nullptr; int n_dn32 = 0;
+  const PrefillTileRef* dn64 = nullptr; int n_dn64 = 0;
+};
+
 // Launch grouped resident-VRAM prefill MoE wave via fused FITQ-unpack + INT8 Tensor Core mma.sync.m16n8k32.
 // Scatters weighted inverse-rotated outputs via atomicAdd into d_moe_sum[R, 2816].
+// `extra_codes` optionally points to 3 groups: [0]=T6, [1]=T3P5, [2]=T3.
 void launch_prefill_moe_tc_a8(const PrefillExpDesc* d_descs,
                               const PrefillTileRef* d_gu_t4_32, int n_gu4_32,
                               const PrefillTileRef* d_gu_t4_64, int n_gu4_64,
@@ -321,11 +334,7 @@ void launch_prefill_moe_tc_a8(const PrefillExpDesc* d_descs,
                               const PrefillTileRef* d_gu_q2_128 = nullptr, int n_gu_q2_128 = 0,
                               const PrefillTileRef* d_dn_q2_32 = nullptr, int n_dn_q2_32 = 0,
                               const PrefillTileRef* d_dn_q2_64 = nullptr, int n_dn_q2_64 = 0,
-                              const PrefillTileRef* d_gu_any_32 = nullptr, int n_gu_any_32 = 0,
-                              const PrefillTileRef* d_gu_any_64 = nullptr, int n_gu_any_64 = 0,
-                              const PrefillTileRef* d_gu_any_128 = nullptr, int n_gu_any_128 = 0,
-                              const PrefillTileRef* d_dn_any_32 = nullptr, int n_dn_any_32 = 0,
-                              const PrefillTileRef* d_dn_any_64 = nullptr, int n_dn_any_64 = 0);
+                              const PrefillCodeTileGroup* extra_codes = nullptr);
 
 // Direct single-expert FITQ Tensor Core matmul helper (used for staged cold experts and unit tests).
 // When is_gate_up=true: M=1408, K=2816, gathers rows of d_x_i8 via d_toks[0..cnt-1].

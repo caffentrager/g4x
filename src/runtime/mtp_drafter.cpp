@@ -1409,7 +1409,23 @@ bool MtpDrafter::draft_tree_stochastic(const Gemma4Engine& target, int32_t ancho
 
   struct FrontNode { int node_idx; int32_t tok; float joint_prob; int h_slot; };
   std::vector<FrontNode> frontier = {{0, anchor, 1.0f, 0}};
-  std::vector<int32_t> path_toks, uniq_rep;
+  std::vector<int32_t> path_toks, uniq_rep, hist_mapped, base_uniq_rep;
+  const bool need_gpu_rep_prep = (sp.temperature > 0.0f && sp.frequency_penalty == 0.0f && sp.has_penalties());
+  if (need_gpu_rep_prep) {
+    const size_t keep_n = static_cast<size_t>(sp.repeat_last_n);
+    const size_t h_start = (history.size() > keep_n) ? (history.size() - keep_n) : 0;
+    hist_mapped.reserve(history.size() - h_start);
+    for (size_t i = h_start; i < history.size(); ++i) {
+      const int32_t tid = history[i];
+      if (tid >= 0 && tid < kVocab) {
+        const int32_t m = use_short ? vocab_to_short_[static_cast<size_t>(tid)] : tid;
+        if (m >= 0) hist_mapped.push_back(m);
+      }
+    }
+    base_uniq_rep = hist_mapped;
+    std::sort(base_uniq_rep.begin(), base_uniq_rep.end());
+    base_uniq_rep.erase(std::unique(base_uniq_rep.begin(), base_uniq_rep.end()), base_uniq_rep.end());
+  }
 
   for (int d = 0; d < max_depth && out_tree.n_nodes < max_nodes && !frontier.empty(); ++d) {
     const int B = static_cast<int>(frontier.size());
@@ -1483,34 +1499,44 @@ bool MtpDrafter::draft_tree_stochastic(const Gemma4Engine& target, int32_t ancho
       float* d_row = d_logits_scratch + static_cast<size_t>(b) * v_eff_;
       rep_gpu_ok[b] = (sp.temperature > 0.0f && sp.frequency_penalty == 0.0f);
       if (rep_gpu_ok[b] && sp.has_penalties()) {
-        path_toks.clear();
-        int anc = frontier[static_cast<size_t>(b)].node_idx;
-        while (anc > 0) { path_toks.push_back(out_tree.tokens[anc]); anc = out_tree.parent[anc]; }
-        std::reverse(path_toks.begin(), path_toks.end());
-        const size_t keep_n = static_cast<size_t>(sp.repeat_last_n);
-        const size_t p_start = (path_toks.size() > keep_n) ? (path_toks.size() - keep_n) : 0;
-        const size_t need_hist = (path_toks.size() < keep_n) ? (keep_n - path_toks.size()) : 0;
-        const size_t h_start = (history.size() > need_hist) ? (history.size() - need_hist) : 0;
-        uniq_rep.clear();
-        auto add_id = [&](int32_t tid) {
-          if (tid >= 0 && tid < kVocab) {
-            const int32_t m = use_short ? vocab_to_short_[static_cast<size_t>(tid)] : tid;
-            if (m >= 0) uniq_rep.push_back(m);
+        const std::vector<int32_t>* rep_src = &uniq_rep;
+        if (d == 0) {
+          rep_src = &base_uniq_rep;
+        } else {
+          path_toks.clear();
+          int anc = frontier[static_cast<size_t>(b)].node_idx;
+          while (anc > 0) { path_toks.push_back(out_tree.tokens[anc]); anc = out_tree.parent[anc]; }
+          std::reverse(path_toks.begin(), path_toks.end());
+          const size_t keep_n = static_cast<size_t>(sp.repeat_last_n);
+          const size_t p_start = (path_toks.size() > keep_n) ? (path_toks.size() - keep_n) : 0;
+          const size_t p_used = path_toks.size() - p_start;
+          const size_t hm_skip = (p_used < hist_mapped.size()) ? p_used : hist_mapped.size();
+          // Preserve exact original slice: last (keep_n - p_used) tokens of history + last p_used path tokens.
+          const size_t need_hist = (p_used < keep_n) ? (keep_n - p_used) : 0;
+          const size_t hm_start = (hist_mapped.size() > need_hist) ? (hist_mapped.size() - need_hist) : 0;
+          (void)hm_skip;
+          uniq_rep.clear();
+          uniq_rep.reserve((hist_mapped.size() - hm_start) + p_used);
+          for (size_t i = hm_start; i < hist_mapped.size(); ++i) uniq_rep.push_back(hist_mapped[i]);
+          for (size_t i = p_start; i < path_toks.size(); ++i) {
+            const int32_t tid = path_toks[i];
+            if (tid >= 0 && tid < kVocab) {
+              const int32_t m = use_short ? vocab_to_short_[static_cast<size_t>(tid)] : tid;
+              if (m >= 0) uniq_rep.push_back(m);
+            }
           }
-        };
-        for (size_t i = h_start; i < history.size(); ++i) add_id(history[i]);
-        for (size_t i = p_start; i < path_toks.size(); ++i) add_id(path_toks[i]);
-        std::sort(uniq_rep.begin(), uniq_rep.end());
-        uniq_rep.erase(std::unique(uniq_rep.begin(), uniq_rep.end()), uniq_rep.end());
-        if (uniq_rep.size() <= 256) {
-          if (!uniq_rep.empty()) {
+          std::sort(uniq_rep.begin(), uniq_rep.end());
+          uniq_rep.erase(std::unique(uniq_rep.begin(), uniq_rep.end()), uniq_rep.end());
+        }
+        if (rep_src->size() <= 256) {
+          if (!rep_src->empty()) {
             int32_t* h_slot = h_rep_ids_ + static_cast<size_t>(b) * 256;
             int32_t* d_slot = d_rep_ids_ + static_cast<size_t>(b) * 256;
-            std::memcpy(h_slot, uniq_rep.data(), uniq_rep.size() * sizeof(int32_t));
-            cuda_chk(cudaMemcpyAsync(d_slot, h_slot, uniq_rep.size() * sizeof(int32_t),
+            std::memcpy(h_slot, rep_src->data(), rep_src->size() * sizeof(int32_t));
+            cuda_chk(cudaMemcpyAsync(d_slot, h_slot, rep_src->size() * sizeof(int32_t),
                                      cudaMemcpyHostToDevice, s), "mtp stree H2D rep");
             mtp::launch_apply_repeat_penalty(d_row, v_eff_, d_slot,
-                                             static_cast<int>(uniq_rep.size()), sp.repeat_penalty, s,
+                                             static_cast<int>(rep_src->size()), sp.repeat_penalty, s,
                                              sp.presence_penalty);
           }
         } else {

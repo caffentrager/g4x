@@ -520,7 +520,7 @@ class Gemma4Engine {
   static constexpr int kMaxVerifyPairs = 128;
   static constexpr int kMaxPrefillWaves = 16;
   static constexpr int kMaxPrefillTiles = 512;
-  static constexpr int kNumPfTileLists = 22;  // {gu4, gu5, dn4, dn5} x {32,64,128} + gu_q2 x {32,64,128} + dn_q2 x {32,64} + gu_any x {32,64,128} + dn_any x {32,64}
+  static constexpr int kNumPfTileLists = 32;  // {gu4, gu5, dn4, dn5} x {32,64,128} + q2(5) + t6(5) + t3p5(5) + t3(5)
   static constexpr int kMaxBorrowPrefillChunk = 4096;
   static constexpr int kStageTokRing = 128;
 
@@ -647,6 +647,19 @@ class Gemma4Engine {
     if (ws <= 112) return 1;  // up to (t5, t4)
     if (ws <= 128) return 2;  // up to (t5, t5) / (t6, t4)
     return 4;                 // (t6, t5) / (t6, t6) — bucket 3 stays reserved for Q2_LM
+  }
+  static inline double code_cpu_cost_weight(CodeType c) {
+    switch (c) {
+      case CodeType::T3P5: return 0.95;
+      case CodeType::T4:   return 1.00;
+      case CodeType::T3:   return 1.15;
+      case CodeType::T5:   return 1.25;
+      case CodeType::T6:   return 1.45;
+      default:             return 1.00;
+    }
+  }
+  static inline double expert_cpu_cost_weight(CodeType gu_c, CodeType dn_c) {
+    return 2.0 * code_cpu_cost_weight(gu_c) + code_cpu_cost_weight(dn_c);
   }
   void poll_async_promote(bool launch_dmas = true, int cur_layer = -1);
   void maybe_promote_expert(int layer, int exp, const int32_t* protected_ids, int n_prot, int min_streak = 2);
