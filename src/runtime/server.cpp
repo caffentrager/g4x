@@ -604,7 +604,7 @@ int main(int argc, char** argv) {
       };
 
       int pos = static_cast<int>(prompt_ids.size());
-      const bool use_mtp = mtp.is_loaded() && !stochastic;
+      const bool use_mtp = mtp.is_loaded();
 
       if (!use_mtp) {
         while (static_cast<int>(gen_ids.size()) < max_tokens && client_alive) {
@@ -624,6 +624,7 @@ int main(int argc, char** argv) {
         int tap_row_idx = 0;
         int pl_cooldown = 0;
         std::vector<int32_t> drafts;
+        std::vector<g4x::SparseDist> q_dists;
         std::vector<int32_t> verify_in;
         std::vector<int32_t> verify_pred;
         while (static_cast<int>(gen_ids.size()) < max_tokens && client_alive) {
@@ -631,6 +632,46 @@ int main(int argc, char** argv) {
           const int rem = max_tokens - static_cast<int>(gen_ids.size());
           if (rem <= 0) break;
           const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
+          const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
+
+          if (stochastic) {
+            const int n_dft = mtp.draft_tokens_stochastic(
+                engine, next_tok, tap_ptr, pos, max_k, sp, rng, all_ids,
+                tok.eos_id(), tok.turn_end_id(), drafts, q_dists, nullptr);
+            total_drafted += n_dft;
+
+            const int R = 1 + n_dft;
+            verify_in.resize(static_cast<size_t>(R));
+            verify_in[0] = next_tok;
+            for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+            if (!engine.step_batch_logits(verify_in.data(), R, pos, engine.h_batch_logits_buf(), &err)) {
+              cached_tokens.clear();
+              kv_written_max = 0;
+              break;
+            }
+            kv_written_max = std::max(kv_written_max, static_cast<size_t>(pos + R));
+            cached_tokens.push_back(verify_in[0]);
+
+            const auto vr = g4x::verify_stochastic_drafts(
+                engine.h_batch_logits_buf(), g4x::spec::kVocabSize,
+                n_dft, drafts.data(), q_dists.data(), sp, rng, all_ids);
+            bool keep_going = true;
+            for (int a = 0; a < vr.accepted; ++a) {
+              const int32_t dtok = drafts[static_cast<size_t>(a)];
+              cached_tokens.push_back(dtok);
+              if (!emit_token(dtok)) {
+                keep_going = false;
+                break;
+              }
+            }
+            total_accepted += vr.accepted;
+            pos += (vr.accepted + 1);
+            if (!keep_going) break;
+            next_tok = vr.next_token;
+            tap_row_idx = vr.accepted;
+            continue;
+          }
+
           bool used_pl = false;
           int n_dft = 0;
           if (use_prompt_lookup && pl_cooldown == 0) {
@@ -640,7 +681,6 @@ int main(int argc, char** argv) {
             else n_dft = 0;
           }
           if (!used_pl) {
-            const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
             n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, nullptr);
           }
           total_drafted += n_dft;

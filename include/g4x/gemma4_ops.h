@@ -182,6 +182,12 @@ void launch_plain8_lm_head_logits(const uint8_t* d_u8, const uint16_t* d_s_row,
                                   const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
                                   float softcap, float* d_logits_out, cudaStream_t s);
 
+// Batched Plain8 LM Head [V, K] + Softcap writing FP32 logits[R, V] (1 <= R <= 8): reads 738 MB ONCE!
+void launch_plain8_lm_head_batch_logits(const uint8_t* d_u8, const uint16_t* d_s_row,
+                                        int V, int K, int R,
+                                        const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                                        float softcap, float* d_logits_out, cudaStream_t s);
+
 // Helper: weighted accumulate y_acc[i] += weight * y_exp[i]
 void launch_weighted_add(float* d_acc, const float* d_src, float weight, int n, cudaStream_t s);
 

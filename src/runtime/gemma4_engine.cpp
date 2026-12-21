@@ -285,8 +285,12 @@ void Gemma4Engine::unload() {
   for (int i = 0; i < 2; ++i) {
     if (ev_pcie_ready_[i]) { cudaEventDestroy(ev_pcie_ready_[i]); ev_pcie_ready_[i] = nullptr; }
     if (ev_gpu_stage_done_[i]) { cudaEventDestroy(ev_gpu_stage_done_[i]); ev_gpu_stage_done_[i] = nullptr; }
+    if (ev_layer_stage_ready_[i]) { cudaEventDestroy(ev_layer_stage_ready_[i]); ev_layer_stage_ready_[i] = nullptr; }
+    if (ev_layer_stage_done_[i]) { cudaEventDestroy(ev_layer_stage_done_[i]); ev_layer_stage_done_[i] = nullptr; }
     d_stage_[i] = nullptr;
   }
+  exp_slab_ = nullptr;
+  exp_slab_bytes_ = 0;
   for (int r = 0; r < kPromRing; ++r) {
     if (prom_ring_[r].ev_done) { cudaEventDestroy(prom_ring_[r].ev_done); prom_ring_[r].ev_done = nullptr; }
     if (prom_ring_[r].h_buf) { cudaFreeHost(prom_ring_[r].h_buf); prom_ring_[r].h_buf = nullptr; }
@@ -305,7 +309,8 @@ void Gemma4Engine::unload() {
   if (h_embed_row_) { cudaFreeHost(h_embed_row_); h_embed_row_ = nullptr; }
   if (h_next_tok_) { cudaFreeHost(h_next_tok_); h_next_tok_ = nullptr; }
   if (h_max_logit_) { cudaFreeHost(h_max_logit_); h_max_logit_ = nullptr; }
-  if (h_logits_) { cudaFreeHost(h_logits_); h_logits_ = nullptr; }
+  if (h_batch_logits_) { cudaFreeHost(h_batch_logits_); h_batch_logits_ = nullptr; }
+  h_logits_ = nullptr;
   if (h_promote_bounce_) { cudaFreeHost(h_promote_bounce_); h_promote_bounce_ = nullptr; }
   for (int i = 0; i < 2; ++i) {
     if (h_stage_[i]) { cudaFreeHost(h_stage_[i]); h_stage_[i] = nullptr; }
@@ -321,6 +326,9 @@ void Gemma4Engine::unload() {
   if (h_pf_toks_) { cudaFreeHost(h_pf_toks_); h_pf_toks_ = nullptr; }
   if (h_pf_ws_) { cudaFreeHost(h_pf_ws_); h_pf_ws_ = nullptr; }
   if (h_pf_p2e_) { cudaFreeHost(h_pf_p2e_); h_pf_p2e_ = nullptr; }
+  if (h_pf_embed_big_) { cudaFreeHost(h_pf_embed_big_); h_pf_embed_big_ = nullptr; }
+  if (h_pf_top_ids_big_) { cudaFreeHost(h_pf_top_ids_big_); h_pf_top_ids_big_ = nullptr; }
+  if (h_pf_top_w_big_) { cudaFreeHost(h_pf_top_w_big_); h_pf_top_w_big_ = nullptr; }
   if (h_exp_arena_) {
     if (experts_pinned_) {
       cudaHostUnregister(h_exp_arena_);
@@ -375,6 +383,8 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   for (int i = 0; i < 2; ++i) {
     cuda_chk(cudaEventCreateWithFlags(&ev_pcie_ready_[i], cudaEventDisableTiming), "ev_pcie_ready");
     cuda_chk(cudaEventCreateWithFlags(&ev_gpu_stage_done_[i], cudaEventDisableTiming), "ev_gpu_stage_done");
+    cuda_chk(cudaEventCreateWithFlags(&ev_layer_stage_ready_[i], cudaEventDisableTiming), "ev_layer_stage_ready");
+    cuda_chk(cudaEventCreateWithFlags(&ev_layer_stage_done_[i], cudaEventDisableTiming), "ev_layer_stage_done");
   }
   for (int r = 0; r < kPromRing; ++r) {
     cuda_chk(cudaEventCreateWithFlags(&prom_ring_[r].ev_done, cudaEventDisableTiming), "ev_prom_ring");
@@ -680,7 +690,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   d_staged_toks_ = static_cast<int32_t*>(salloc(kStageTokRing * kR * sizeof(int32_t)));
   d_staged_ws_ = static_cast<float*>(salloc(kStageTokRing * kR * sizeof(float)));
   d_pf_descs_ = salloc(spec::kNumExperts * sizeof(gpu::PrefillExpDesc));
-  d_pf_tiles_ = salloc(8 * kMaxPrefillTiles * sizeof(gpu::PrefillTileRef));
+  d_pf_tiles_ = salloc(kNumPfTileLists * kMaxPrefillTiles * sizeof(gpu::PrefillTileRef));
   d_pf_toks_ = static_cast<int32_t*>(salloc(kMaxBatchedPairs * sizeof(int32_t)));
   d_pf_ws_ = static_cast<float*>(salloc(kMaxBatchedPairs * sizeof(float)));
   d_pf_p2e_ = static_cast<int32_t*>(salloc(kMaxBatchedPairs * sizeof(int32_t)));
@@ -693,7 +703,9 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   cuda_chk(cudaMallocHost(&h_embed_row_, kR * spec::kHiddenSize * sizeof(float)), "pin h_embed_row");
   cuda_chk(cudaMallocHost(&h_next_tok_, kVR * sizeof(int32_t)), "pin h_next_tok");
   cuda_chk(cudaMallocHost(&h_max_logit_, kVR * sizeof(float)), "pin h_max_logit");
-  cuda_chk(cudaMallocHost(&h_logits_, spec::kVocabSize * sizeof(float)), "pin h_logits");
+  cuda_chk(cudaMallocHost(&h_batch_logits_,
+                          static_cast<size_t>(kVR) * spec::kVocabSize * sizeof(float)), "pin h_batch_logits");
+  h_logits_ = h_batch_logits_;
   cuda_chk(cudaMallocHost(&h_promote_bounce_, 4ULL << 20), "pin h_promote_bounce");
   cuda_chk(cudaMallocHost(&h_stage_[0], stage_cap_bytes_), "pin h_stage0");
   cuda_chk(cudaMallocHost(&h_stage_[1], stage_cap_bytes_), "pin h_stage1");
@@ -704,7 +716,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   cuda_chk(cudaMallocHost(&h_staged_toks_, kStageTokRing * kR * sizeof(int32_t)), "pin h_stoks");
   cuda_chk(cudaMallocHost(&h_staged_ws_, kStageTokRing * kR * sizeof(float)), "pin h_sws");
   cuda_chk(cudaMallocHost(&h_pf_descs_, kMaxPrefillWaves * spec::kNumExperts * sizeof(gpu::PrefillExpDesc)), "pin h_pf_descs");
-  cuda_chk(cudaMallocHost(&h_pf_tiles_, kMaxPrefillWaves * 8 * kMaxPrefillTiles * sizeof(gpu::PrefillTileRef)), "pin h_pf_tiles");
+  cuda_chk(cudaMallocHost(&h_pf_tiles_, kMaxPrefillWaves * kNumPfTileLists * kMaxPrefillTiles * sizeof(gpu::PrefillTileRef)), "pin h_pf_tiles");
   cuda_chk(cudaMallocHost(&h_pf_toks_, kMaxPrefillWaves * kMaxBatchedPairs * sizeof(int32_t)), "pin h_pf_toks");
   cuda_chk(cudaMallocHost(&h_pf_ws_, kMaxPrefillWaves * kMaxBatchedPairs * sizeof(float)), "pin h_pf_ws");
   cuda_chk(cudaMallocHost(&h_pf_p2e_, kMaxPrefillWaves * kMaxBatchedPairs * sizeof(int32_t)), "pin h_pf_p2e");
@@ -896,6 +908,8 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
 
     if (slab_bytes > 0) {
       uint8_t* slab = static_cast<uint8_t*>(d_alloc(static_cast<size_t>(slab_bytes)));
+      exp_slab_ = slab;
+      exp_slab_bytes_ = static_cast<size_t>(slab_bytes);
       uint64_t off = 0;
       cache_slots_.clear();
       cache_slots_.reserve(chosen.size());
@@ -1204,87 +1218,17 @@ int32_t Gemma4Engine::sample_last_logits(const SamplingParams& sp, uint64_t& rng
   cpu_sum_inflight_ = false;
 
   const int V = lm_head_.M;
-  // Apply repetition penalty in-place on recent tokens
-  if (sp.repeat_penalty > 1.0f && !recent_tokens.empty()) {
-    const size_t start = (recent_tokens.size() > static_cast<size_t>(sp.repeat_last_n))
-                             ? (recent_tokens.size() - static_cast<size_t>(sp.repeat_last_n))
-                             : 0;
-    for (size_t i = start; i < recent_tokens.size(); ++i) {
-      const int32_t tid = recent_tokens[i];
-      if (tid >= 0 && tid < V) {
-        float& lg = h_logits_[tid];
-        lg = (lg > 0.0f) ? (lg / sp.repeat_penalty) : (lg * sp.repeat_penalty);
-      }
-    }
-  }
-
-  // Greedy fast path (after optional repeat penalty)
-  if (sp.temperature <= 0.0f) {
-    int32_t best_i = 0;
-    float best_v = h_logits_[0];
-    for (int i = 1; i < V; ++i) {
-      if (h_logits_[i] > best_v) { best_v = h_logits_[i]; best_i = i; }
-    }
-    return best_i;
-  }
-
-  // Fast top-K candidate selection (default top_k = 64, capped to 256 for sub-250us latency!)
-  const int K = std::clamp(sp.top_k > 0 ? sp.top_k : 128, 1, std::min(V, 256));
-  float max_v = -1e30f;
-  for (int i = 0; i < V; ++i) {
-    if (h_logits_[i] > max_v) max_v = h_logits_[i];
-  }
-  const float inv_t = 1.0f / std::max(1e-5f, sp.temperature);
-  // Pre-filter logits within 18.0 * temp of max_v (exp(-18) < 1.5e-8) so partial_sort only touches a few hundred elems!
-  const float cutoff = max_v - 18.0f * std::max(0.05f, sp.temperature);
-  std::vector<std::pair<float, int32_t>> cands;
-  cands.reserve(512);
-  for (int i = 0; i < V; ++i) {
-    if (h_logits_[i] >= cutoff) cands.push_back({h_logits_[i], i});
-  }
-  if (cands.empty()) return 0;
-  const size_t keep = std::min<size_t>(static_cast<size_t>(K), cands.size());
-  std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(keep), cands.end(),
-                    [](const auto& a, const auto& b) { return a.first > b.first; });
-  cands.resize(keep);
-
-  // Softmax + top-p nucleus truncation
-  double sum = 0.0;
-  std::vector<float> probs(keep);
-  for (size_t i = 0; i < keep; ++i) {
-    probs[i] = std::exp((cands[i].first - cands[0].first) * inv_t);
-    sum += probs[i];
-  }
-  const double inv_s = (sum > 0.0) ? (1.0 / sum) : 0.0;
-  double cum = 0.0;
-  size_t n_p = 0;
-  for (size_t i = 0; i < keep; ++i) {
-    probs[i] = static_cast<float>(probs[i] * inv_s);
-    cum += probs[i];
-    ++n_p;
-    if (sp.top_p < 1.0f && cum >= static_cast<double>(sp.top_p)) break;
-  }
-
-  // SplitMix64 PRNG sample
-  rng_state += 0x9e3779b97f4a7c15ULL;
-  uint64_t z = rng_state;
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  z = z ^ (z >> 31);
-  const double u = static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0) * cum;
-  double acc = 0.0;
-  for (size_t i = 0; i < n_p; ++i) {
-    acc += probs[i];
-    if (u <= acc) return cands[i].second;
-  }
-  return cands[n_p - 1].second;
+  SparseDist dist;
+  build_sparse_dist(h_logits_, V, sp, recent_tokens.data(), recent_tokens.size(), dist);
+  return sample_from_dist(dist, rng_state);
 }
 
 bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
                               int32_t* next_token_out, float* max_logit_out,
                               std::string* err,
                               const SamplingParams* sp, uint64_t* rng_state,
-                              const std::vector<int32_t>* recent_tokens) {
+                              const std::vector<int32_t>* recent_tokens,
+                              float* h_logits_out) {
   if (pos < 0 || pos >= cfg_.max_ctx) {
     if (err) *err = "position exceeds max_ctx";
     return false;
@@ -1632,6 +1576,19 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
       ops::launch_plain8_lm_head_f32_argmax(
           lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, d_rot_f32_,
           spec::kFinalLogitSoftcap, d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
+    } else if (h_logits_out != nullptr) {
+      float* d_logits = d_qkv_raw_;
+      ops::launch_plain8_lm_head_logits(
+          lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K,
+          d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap, d_logits, stream_main_);
+      cuda_chk(cudaMemcpyAsync(h_logits_out, d_logits, static_cast<size_t>(lm_head_.M) * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream_main_), "D2H step logits");
+      cuda_chk(cudaStreamSynchronize(stream_main_), "sync step logits");
+      cpu_sum_inflight_ = false;
+      if (prof) stats_.prof.lm_head_ms += ms_since(tl);
+      ++stats_.prof.tokens;
+      cur_pos_ = pos + 1;
+      return true;
     } else if (sp != nullptr && (sp->temperature > 0.0f || sp->repeat_penalty > 1.0f) && rng_state != nullptr) {
       // Single-pass LM head logits + exact top-k/top-p/temperature/repeat_penalty sampling!
       static const std::vector<int32_t> empty_recent;
@@ -1686,7 +1643,8 @@ Gemma4Engine::SharedKvView Gemma4Engine::shared_kv_view(int layer) const {
 
 bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logits_tail,
                               int32_t* next_tokens_out, float* max_logits_out,
-                              std::string* err) {
+                              std::string* err,
+                              float* h_batch_logits_out) {
   if (R <= 0 || R > spec::kMaxPrefillChunk) {
     if (err) *err = "step_batch R out of range";
     return false;
@@ -1701,7 +1659,8 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
   }
   // Single-token fallback or exact/fp16 fallback
   if (R == 1) {
-    return step_token(tokens[0], pos0, n_logits_tail > 0, next_tokens_out, max_logits_out, err);
+    return step_token(tokens[0], pos0, n_logits_tail > 0, next_tokens_out, max_logits_out, err,
+                      nullptr, nullptr, nullptr, h_batch_logits_out);
   }
   if (cfg_.exact_f32 || cfg_.kv_fp16) {
     const int tail_start = R - n_logits_tail;
@@ -2144,19 +2103,19 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       auto* h_tile_base = static_cast<gpu::PrefillTileRef*>(h_pf_tiles_);
       auto cur_desc = [&]() { return h_desc_base + static_cast<size_t>(wave_id) * spec::kNumExperts; };
       auto cur_tile = [&](int list_idx) {
-        return h_tile_base + (static_cast<size_t>(wave_id) * 8 + static_cast<size_t>(list_idx)) * kMaxPrefillTiles;
+        return h_tile_base + (static_cast<size_t>(wave_id) * kNumPfTileLists + static_cast<size_t>(list_idx)) * kMaxPrefillTiles;
       };
       auto cur_toks = [&]() { return h_pf_toks_ + static_cast<size_t>(wave_id) * kMaxBatchedPairs; };
       auto cur_ws = [&]() { return h_pf_ws_ + static_cast<size_t>(wave_id) * kMaxBatchedPairs; };
       auto cur_p2e = [&]() { return h_pf_p2e_ + static_cast<size_t>(wave_id) * kMaxBatchedPairs; };
 
       int n_desc = 0, total_pairs = 0;
-      int nt[8] = {};  // 0:gu4_32, 1:gu4_64, 2:gu5_32, 3:gu5_64, 4:dn4_32, 5:dn4_64, 6:dn5_32, 7:dn5_64
+      int nt[kNumPfTileLists] = {};  // {gu4, gu5, dn4, dn5} x {32, 64, 128}
       auto enqueue_tc_wave = [&](bool advance_slot) {
         if (total_pairs <= 0) return;
         cuda_chk(cudaMemcpyAsync(d_pf_descs_, cur_desc(), n_desc * sizeof(gpu::PrefillExpDesc),
                                  cudaMemcpyHostToDevice, stream_main_), "H2D pf descs");
-        cuda_chk(cudaMemcpyAsync(d_pf_tiles_, cur_tile(0), 8 * kMaxPrefillTiles * sizeof(gpu::PrefillTileRef),
+        cuda_chk(cudaMemcpyAsync(d_pf_tiles_, cur_tile(0), kNumPfTileLists * kMaxPrefillTiles * sizeof(gpu::PrefillTileRef),
                                  cudaMemcpyHostToDevice, stream_main_), "H2D pf tiles");
         cuda_chk(cudaMemcpyAsync(d_pf_toks_, cur_toks(), total_pairs * sizeof(int32_t),
                                  cudaMemcpyHostToDevice, stream_main_), "H2D pf toks");
@@ -2175,6 +2134,10 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
             dt + 5 * kMaxPrefillTiles, nt[5],
             dt + 6 * kMaxPrefillTiles, nt[6],
             dt + 7 * kMaxPrefillTiles, nt[7],
+            dt + 8 * kMaxPrefillTiles, nt[8],
+            dt + 9 * kMaxPrefillTiles, nt[9],
+            dt + 10 * kMaxPrefillTiles, nt[10],
+            dt + 11 * kMaxPrefillTiles, nt[11],
             d_pf_toks_, d_pf_ws_, d_pf_p2e_, total_pairs,
             d_x_i8_, d_x_sc_, d_x_sum_,
             d_exp_gu_, d_dn_x_i8_, d_dn_x_sc_, d_dn_x_sum_,
@@ -2187,58 +2150,62 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
           }
         }
         n_desc = total_pairs = 0;
-        for (int i = 0; i < 8; ++i) nt[i] = 0;
+        for (int i = 0; i < kNumPfTileLists; ++i) nt[i] = 0;
       };
 
       for (int e : gpu_exps) {
         const DevExpert& de = lw.dev_exp[e];
         const auto& vec = exp_routes[static_cast<size_t>(e)];
-        const int cnt = static_cast<int>(vec.size());
-        const int need_tiles = (cnt + 31) / 32;  // conservative upper bound
-        bool tiles_full = false;
-        for (int i = 0; i < 8; ++i) {
-          if (nt[i] + need_tiles > kMaxPrefillTiles) tiles_full = true;
-        }
-        if (total_pairs + cnt > kMaxBatchedPairs || n_desc >= spec::kNumExperts || tiles_full) {
-          enqueue_tc_wave(true);
-        }
-        gpu::PrefillExpDesc& dd = cur_desc()[n_desc];
-        dd.gu_streams = de.gu_streams;
-        dd.gu_s_row = de.gu_s_row;
-        dd.gu_out_signs = de.gu_out_signs;
-        dd.dn_streams = de.dn_streams;
-        dd.dn_s_row = de.dn_s_row;
-        dd.dn_out_signs = de.dn_out_signs;
-        dd.dn_sign_in = de.dn_sign_in;
-        dd.gu_unit = de.gu_unit;
-        dd.dn_unit = de.dn_unit;
-        dd.pair_base = total_pairs;
-        dd.cnt = cnt;
-        dd.gu_code = (de.gu_code == CodeType::T5) ? 1 : 0;
-        dd.dn_code = (de.dn_code == CodeType::T5) ? 1 : 0;
-        dd.pad = 0;
+        const int full_cnt = static_cast<int>(vec.size());
+        for (int base_i = 0; base_i < full_cnt; base_i += kMaxBatchedPairs) {
+          const int cnt = std::min(kMaxBatchedPairs, full_cnt - base_i);
+          const int need_tiles = (cnt + 31) / 32;  // conservative upper bound
+          bool tiles_full = false;
+          for (int i = 0; i < kNumPfTileLists; ++i) {
+            if (nt[i] + need_tiles > kMaxPrefillTiles) tiles_full = true;
+          }
+          if (total_pairs + cnt > kMaxBatchedPairs || n_desc >= spec::kNumExperts || tiles_full) {
+            enqueue_tc_wave(true);
+          }
+          gpu::PrefillExpDesc& dd = cur_desc()[n_desc];
+          dd.gu_streams = de.gu_streams;
+          dd.gu_s_row = de.gu_s_row;
+          dd.gu_out_signs = de.gu_out_signs;
+          dd.dn_streams = de.dn_streams;
+          dd.dn_s_row = de.dn_s_row;
+          dd.dn_out_signs = de.dn_out_signs;
+          dd.dn_sign_in = de.dn_sign_in;
+          dd.gu_unit = de.gu_unit;
+          dd.dn_unit = de.dn_unit;
+          dd.pair_base = total_pairs;
+          dd.cnt = cnt;
+          dd.gu_code = (de.gu_code == CodeType::T5) ? 1 : 0;
+          dd.dn_code = (de.dn_code == CodeType::T5) ? 1 : 0;
+          dd.pad = 0;
 
-        int32_t* ptok = cur_toks();
-        float* pws = cur_ws();
-        int32_t* pp2e = cur_p2e();
-        for (int i = 0; i < cnt; ++i) {
-          ptok[total_pairs + i] = vec[static_cast<size_t>(i)].tok;
-          pws[total_pairs + i] = vec[static_cast<size_t>(i)].w;
-          pp2e[total_pairs + i] = n_desc;
+          int32_t* ptok = cur_toks();
+          float* pws = cur_ws();
+          int32_t* pp2e = cur_p2e();
+          for (int i = 0; i < cnt; ++i) {
+            ptok[total_pairs + i] = vec[static_cast<size_t>(base_i + i)].tok;
+            pws[total_pairs + i] = vec[static_cast<size_t>(base_i + i)].w;
+            pp2e[total_pairs + i] = n_desc;
+          }
+          // Partition into BN=128 (rem >= 96), BN=64 (rem >= 33), BN=32 (rem <= 32)
+          int off = 0;
+          while (off < cnt) {
+            const int rem = cnt - off;
+            const int bn_idx = (rem >= 96) ? 2 : (rem >= 33 ? 1 : 0);
+            const int bn_step = (bn_idx == 2) ? 128 : (bn_idx == 1 ? 64 : 32);
+            const int gu_l = (dd.gu_code ? 3 : 0) + bn_idx;
+            const int dn_l = 6 + (dd.dn_code ? 3 : 0) + bn_idx;
+            cur_tile(gu_l)[nt[gu_l]++] = {n_desc, off};
+            cur_tile(dn_l)[nt[dn_l]++] = {n_desc, off};
+            off += bn_step;
+          }
+          total_pairs += cnt;
+          ++n_desc;
         }
-        // Partition into BN=64 tiles (rem >= 33) and BN=32 tiles (rem <= 32)
-        int off = 0;
-        while (off < cnt) {
-          const int rem = cnt - off;
-          const bool use64 = (rem >= 33);
-          const int gu_l = (dd.gu_code ? 2 : 0) + (use64 ? 1 : 0);
-          const int dn_l = 4 + (dd.dn_code ? 2 : 0) + (use64 ? 1 : 0);
-          cur_tile(gu_l)[nt[gu_l]++] = {n_desc, off};
-          cur_tile(dn_l)[nt[dn_l]++] = {n_desc, off};
-          off += use64 ? 64 : 32;
-        }
-        total_pairs += cnt;
-        ++n_desc;
       }
       enqueue_tc_wave(false);
       if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.gpu_exp_ms += ms_since(tp); tp = now(); }
@@ -2517,24 +2484,40 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         d_final_norm_, d_lm_sign_in_,
         n_logits_tail, spec::kHiddenSize, 256, spec::kRmsNormEps,
         d_x_i8_, d_x_sc_, d_x_sum_, d_norm_, stream_main_);
-    ops::launch_plain8_lm_head_batch_argmax(
-        lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, n_logits_tail,
-        d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap,
-        d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
-    cuda_chk(cudaMemcpyAsync(h_next_tok_, d_lm_out_idx_, n_logits_tail * sizeof(int32_t),
-                             cudaMemcpyDeviceToHost, stream_main_), "D2H batch tok");
-    cuda_chk(cudaMemcpyAsync(h_max_logit_, d_lm_out_val_, n_logits_tail * sizeof(float),
-                             cudaMemcpyDeviceToHost, stream_main_), "D2H batch logit");
-    cuda_chk(cudaStreamSynchronize(stream_main_), "sync batch");
-    if (prof) { stats_.prof.lm_head_ms += ms_since(tlm); }
-    cpu_sum_inflight_ = false;
-    stage_slot_used_[0] = stage_slot_used_[1] = false;
-    stage_tok_slot_ = 0;
-    if (next_tokens_out) {
-      for (int i = 0; i < n_logits_tail; ++i) next_tokens_out[i] = h_next_tok_[i];
-    }
-    if (max_logits_out) {
-      for (int i = 0; i < n_logits_tail; ++i) max_logits_out[i] = h_max_logit_[i];
+    if (h_batch_logits_out != nullptr) {
+      // Reuse d_qkv_raw_ (18-36 MiB in Union Arena A, free after layer 29) -> 0 extra VRAM!
+      float* d_logits = d_qkv_raw_;
+      ops::launch_plain8_lm_head_batch_logits(
+          lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, n_logits_tail,
+          d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap, d_logits, stream_main_);
+      cuda_chk(cudaMemcpyAsync(h_batch_logits_out, d_logits,
+                               static_cast<size_t>(n_logits_tail) * lm_head_.M * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream_main_), "D2H batch logits");
+      cuda_chk(cudaStreamSynchronize(stream_main_), "sync batch logits");
+      if (prof) { stats_.prof.lm_head_ms += ms_since(tlm); }
+      cpu_sum_inflight_ = false;
+      stage_slot_used_[0] = stage_slot_used_[1] = false;
+      stage_tok_slot_ = 0;
+    } else {
+      ops::launch_plain8_lm_head_batch_argmax(
+          lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, n_logits_tail,
+          d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap,
+          d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
+      cuda_chk(cudaMemcpyAsync(h_next_tok_, d_lm_out_idx_, n_logits_tail * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream_main_), "D2H batch tok");
+      cuda_chk(cudaMemcpyAsync(h_max_logit_, d_lm_out_val_, n_logits_tail * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream_main_), "D2H batch logit");
+      cuda_chk(cudaStreamSynchronize(stream_main_), "sync batch");
+      if (prof) { stats_.prof.lm_head_ms += ms_since(tlm); }
+      cpu_sum_inflight_ = false;
+      stage_slot_used_[0] = stage_slot_used_[1] = false;
+      stage_tok_slot_ = 0;
+      if (next_tokens_out) {
+        for (int i = 0; i < n_logits_tail; ++i) next_tokens_out[i] = h_next_tok_[i];
+      }
+      if (max_logits_out) {
+        for (int i = 0; i < n_logits_tail; ++i) max_logits_out[i] = h_max_logit_[i];
+      }
     }
   } else {
     cuda_chk(cudaStreamSynchronize(stream_main_), "sync prefill chunk");
@@ -2548,10 +2531,602 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
   return true;
 }
 
+bool Gemma4Engine::step_batch_logits(const int32_t* tokens, int R, int pos0,
+                                     float* h_logits_out, std::string* err) {
+  if (R <= 0 || R > spec::kMaxVerifyRows) {
+    if (err) *err = "step_batch_logits R out of range (1..8)";
+    return false;
+  }
+  if (!h_logits_out) {
+    if (err) *err = "step_batch_logits null h_logits_out";
+    return false;
+  }
+  return step_batch(tokens, R, pos0, R, nullptr, nullptr, err, h_logits_out);
+}
+
+void Gemma4Engine::ensure_borrow_host_buffers() {
+  if (!h_pf_embed_big_) {
+    cuda_chk(cudaMallocHost(&h_pf_embed_big_,
+                            static_cast<size_t>(kMaxBorrowPrefillChunk) * spec::kHiddenSize * sizeof(float)),
+             "pin h_pf_embed_big");
+  }
+  if (!h_pf_top_ids_big_) {
+    cuda_chk(cudaMallocHost(&h_pf_top_ids_big_,
+                            static_cast<size_t>(kMaxBorrowPrefillChunk) * spec::kTopK * sizeof(int32_t)),
+             "pin h_pf_top_ids_big");
+  }
+  if (!h_pf_top_w_big_) {
+    cuda_chk(cudaMallocHost(&h_pf_top_w_big_,
+                            static_cast<size_t>(kMaxBorrowPrefillChunk) * spec::kTopK * sizeof(float)),
+             "pin h_pf_top_w_big");
+  }
+}
+
+bool Gemma4Engine::enter_prefill_borrow(int R_big, PrefillBorrowCtx& ctx) {
+  ctx = PrefillBorrowCtx{};
+  if (!experts_pinned_ || exp_slab_ == nullptr || cache_slots_.size() < 300 ||
+      R_big < 1024 || R_big > kMaxBorrowPrefillChunk) {
+    return false;
+  }
+  drain_all_promotions();
+  cuda_chk(cudaStreamSynchronize(stream_main_), "sync before prefill borrow");
+
+  auto align64 = [](size_t x) -> size_t { return (x + 63ULL) & ~63ULL; };
+  const size_t x_bytes = align64(static_cast<size_t>(R_big) * spec::kHiddenSize * sizeof(float));
+  const size_t mlp_bytes = x_bytes;
+  const size_t moe_bytes = x_bytes;
+  const size_t xi8_bytes = align64(static_cast<size_t>(R_big) * spec::kHiddenSize * sizeof(int8_t));
+  const size_t xsc_bytes = align64(static_cast<size_t>(R_big) * sizeof(float));
+  const size_t xsum_bytes = align64(static_cast<size_t>(R_big) * sizeof(int32_t));
+  const size_t act_bytes = x_bytes + mlp_bytes + moe_bytes + xi8_bytes + xsc_bytes + xsum_bytes;
+
+  size_t cold_bytes[spec::kNumLayers] = {};
+  for (int l = 0; l < spec::kNumLayers; ++l) {
+    const LayerWeights& lw = layers_[static_cast<size_t>(l)];
+    for (int e = 0; e < spec::kNumExperts; ++e) {
+      if (!lw.dev_exp[e].resident) {
+        cold_bytes[l] += align64(static_cast<size_t>(lw.host_exp[e].blob_bytes));
+      }
+    }
+  }
+
+  bool found = false;
+  size_t bf = cache_slots_.size();
+  size_t stage_bytes = 0;
+  while (bf > 64) {
+    --bf;
+    const CacheSlot& cs = cache_slots_[bf];
+    if (cs.layer >= 0 && cs.exp >= 0) {
+      const HostExpert& he = layers_[static_cast<size_t>(cs.layer)].host_exp[cs.exp];
+      cold_bytes[cs.layer] += align64(static_cast<size_t>(he.blob_bytes));
+    }
+    size_t max_cold = 0;
+    for (int l = 0; l < spec::kNumLayers; ++l) {
+      if (cold_bytes[l] > max_cold) max_cold = cold_bytes[l];
+    }
+    max_cold = align64(max_cold);
+    const size_t avail_borrowed = static_cast<size_t>((exp_slab_ + exp_slab_bytes_) - cs.ptr);
+    if (avail_borrowed >= act_bytes + 2 * max_cold) {
+      found = true;
+      stage_bytes = max_cold;
+      break;
+    }
+  }
+  if (!found) return false;
+
+  uint8_t* p = cache_slots_[bf].ptr;
+  ctx.d_x_big = reinterpret_cast<float*>(p);       p += x_bytes;
+  ctx.d_mlp_out_big = reinterpret_cast<float*>(p); p += mlp_bytes;
+  ctx.d_moe_sum_big = reinterpret_cast<float*>(p); p += moe_bytes;
+  ctx.d_x_i8_big = reinterpret_cast<int8_t*>(p);   p += xi8_bytes;
+  ctx.d_x_sc_big = reinterpret_cast<float*>(p);    p += xsc_bytes;
+  ctx.d_x_sum_big = reinterpret_cast<int32_t*>(p); p += xsum_bytes;
+  ctx.d_layer_stage[0] = p;                        p += stage_bytes;
+  ctx.d_layer_stage[1] = p;                        p += stage_bytes;
+  ctx.stage_bytes = stage_bytes;
+  ctx.stage_used[0] = ctx.stage_used[1] = false;
+  ctx.borrow_first = bf;
+  ctx.max_R = R_big;
+
+  // Temporarily mark borrowed tail experts non-resident (pointers & slot metadata stay intact for restore!)
+  for (size_t si = bf; si < cache_slots_.size(); ++si) {
+    const CacheSlot& cs = cache_slots_[si];
+    if (cs.layer >= 0 && cs.exp >= 0) {
+      LayerWeights& lw = layers_[static_cast<size_t>(cs.layer)];
+      lw.dev_exp[cs.exp].resident = false;
+      lw.host_exp[cs.exp].in_vram = false;
+    }
+  }
+
+  // Coalesce contiguous runs of cold experts in h_exp_arena_ for minimal PCIe DMA launches!
+  for (int l = 0; l < spec::kNumLayers; ++l) {
+    const LayerWeights& lw = layers_[static_cast<size_t>(l)];
+    ctx.cold_runs[static_cast<size_t>(l)].clear();
+    ctx.cold_off[static_cast<size_t>(l)].fill(SIZE_MAX);
+    size_t dst_off = 0;
+    int e = 0;
+    while (e < spec::kNumExperts) {
+      if (lw.dev_exp[e].resident) { ++e; continue; }
+      const HostExpert& he0 = lw.host_exp[e];
+      if (!he0.pinned_blob) { ++e; continue; }
+      const uint8_t* run_src = he0.pinned_blob;
+      const size_t run_dst = dst_off;
+      size_t run_bytes = align64(static_cast<size_t>(he0.blob_bytes));
+      ctx.cold_off[static_cast<size_t>(l)][static_cast<size_t>(e)] = run_dst;
+      int e_next = e + 1;
+      while (e_next < spec::kNumExperts && !lw.dev_exp[e_next].resident) {
+        const HostExpert& hen = lw.host_exp[e_next];
+        if (hen.pinned_blob != run_src + run_bytes) break;
+        ctx.cold_off[static_cast<size_t>(l)][static_cast<size_t>(e_next)] = run_dst + run_bytes;
+        run_bytes += align64(static_cast<size_t>(hen.blob_bytes));
+        ++e_next;
+      }
+      ctx.cold_runs[static_cast<size_t>(l)].push_back({run_src, run_dst, run_bytes});
+      dst_off += run_bytes;
+      e = e_next;
+    }
+    if (dst_off > ctx.stage_bytes) {
+      std::fprintf(stderr, "[g4x FATAL] prefill borrow stage overflow L%d: %zu > %zu\n",
+                   l, dst_off, ctx.stage_bytes);
+      exit_prefill_borrow(ctx);
+      return false;
+    }
+  }
+
+  ensure_borrow_host_buffers();
+  ctx.active = true;
+  return true;
+}
+
+void Gemma4Engine::exit_prefill_borrow(PrefillBorrowCtx& ctx) {
+  if (!ctx.active && ctx.borrow_first == 0) return;
+  cuda_chk(cudaStreamSynchronize(stream_main_), "sync main exit borrow");
+  cuda_chk(cudaStreamSynchronize(stream_pcie_), "sync pcie exit borrow");
+  for (size_t si = ctx.borrow_first; si < cache_slots_.size(); ++si) {
+    const CacheSlot& cs = cache_slots_[si];
+    if (cs.layer >= 0 && cs.exp >= 0) {
+      const HostExpert& he = layers_[static_cast<size_t>(cs.layer)].host_exp[cs.exp];
+      cuda_chk(cudaMemcpyAsync(cs.ptr, he.pinned_blob, static_cast<size_t>(he.blob_bytes),
+                               cudaMemcpyHostToDevice, stream_pcie_), "H2D restore borrowed exp");
+    }
+  }
+  cuda_chk(cudaStreamSynchronize(stream_pcie_), "sync restore borrowed");
+  for (size_t si = ctx.borrow_first; si < cache_slots_.size(); ++si) {
+    const CacheSlot& cs = cache_slots_[si];
+    if (cs.layer >= 0 && cs.exp >= 0) {
+      LayerWeights& lw = layers_[static_cast<size_t>(cs.layer)];
+      lw.dev_exp[cs.exp].resident = true;
+      lw.host_exp[cs.exp].in_vram = true;
+    }
+  }
+  ctx.active = false;
+  ctx.borrow_first = 0;
+}
+
+bool Gemma4Engine::prefill_chunk_borrowed(PrefillBorrowCtx& ctx, const int32_t* tokens, int R, int pos0,
+                                          int n_logits_tail, bool layer0_already_staged,
+                                          bool prefetch_next_layer0,
+                                          int32_t* next_tokens_out, float* max_logits_out,
+                                          std::string* err) {
+  if (R <= 0 || R > ctx.max_R) {
+    if (err) *err = "prefill_chunk_borrowed R out of range";
+    return false;
+  }
+  if (pos0 < 0 || pos0 + R > cfg_.max_ctx) {
+    if (err) *err = "prefill_chunk_borrowed position exceeds max_ctx";
+    return false;
+  }
+
+  const bool prof = cfg_.profile;
+  auto now = [] { return std::chrono::steady_clock::now(); };
+  auto ms_since = [](auto t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  };
+
+  auto kick_layer_dma = [&](int target_l, int buf) {
+    if (ctx.stage_used[buf]) {
+      cuda_chk(cudaStreamWaitEvent(stream_pcie_, ev_layer_stage_done_[buf], 0), "wait layer stage done");
+    }
+    for (const ColdRun& cr : ctx.cold_runs[static_cast<size_t>(target_l)]) {
+      cuda_chk(cudaMemcpyAsync(ctx.d_layer_stage[buf] + cr.dst_off, cr.h_src, cr.bytes,
+                               cudaMemcpyHostToDevice, stream_pcie_), "H2D lookahead layer");
+    }
+    cuda_chk(cudaEventRecord(ev_layer_stage_ready_[buf], stream_pcie_), "rec layer stage ready");
+  };
+
+  // Start Layer 0 cold-expert DMA immediately (overlaps with CPU embed lookup + Layer 0 Attention/MLP!)
+  if (!layer0_already_staged) {
+    kick_layer_dma(0, 0);
+  }
+
+  // Parallel CPU embedding lookup + H2D + Layer 0 RMSNorm/rot_in_a8
+  struct EmbedCtx {
+    const uint8_t* emb_u8;
+    const uint16_t* emb_scale;
+    const int32_t* tokens;
+    float* dst;
+    int R;
+    int dim;
+    float scale;
+  };
+  const float emb_scale = std::sqrt(static_cast<float>(spec::kHiddenSize));
+  EmbedCtx ectx{emb_u8_, emb_scale_, tokens, h_pf_embed_big_, R, emb_dim_, emb_scale};
+  pool_->parallel_for([](void* c, int tid, int nth) {
+    const auto& ec = *static_cast<const EmbedCtx*>(c);
+    for (int r = tid; r < ec.R; r += nth) {
+      float* out = ec.dst + static_cast<size_t>(r) * ec.dim;
+      int8row_lookup_f32_ref(ec.emb_u8, ec.emb_scale, ec.tokens[r], ec.dim, out);
+      for (int i = 0; i < ec.dim; ++i) out[i] *= ec.scale;
+    }
+  }, &ectx);
+  cuda_chk(cudaMemcpyAsync(ctx.d_x_big, h_pf_embed_big_,
+                           static_cast<size_t>(R) * emb_dim_ * sizeof(float),
+                           cudaMemcpyHostToDevice, stream_main_), "H2D big embed");
+  gpu::launch_rms_norm_rot_in_a8(ctx.d_x_big, layers_[0].d_attn_norm, layers_[0].d_q_sign_in,
+                                 R, spec::kHiddenSize, 256, spec::kRmsNormEps,
+                                 ctx.d_x_i8_big, ctx.d_x_sc_big, ctx.d_x_sum_big, nullptr, stream_main_);
+
+  // Pre-sized tile/wave builder reusing engine's pinned multi-wave descriptor ring
+  int wave_id = 0;
+  auto* h_desc_base = static_cast<gpu::PrefillExpDesc*>(h_pf_descs_);
+  auto* h_tile_base = static_cast<gpu::PrefillTileRef*>(h_pf_tiles_);
+  auto cur_desc = [&]() { return h_desc_base + static_cast<size_t>(wave_id) * spec::kNumExperts; };
+  auto cur_tile = [&](int list_idx) {
+    return h_tile_base + (static_cast<size_t>(wave_id) * kNumPfTileLists + static_cast<size_t>(list_idx)) * kMaxPrefillTiles;
+  };
+  auto cur_toks = [&]() { return h_pf_toks_ + static_cast<size_t>(wave_id) * kMaxBatchedPairs; };
+  auto cur_ws = [&]() { return h_pf_ws_ + static_cast<size_t>(wave_id) * kMaxBatchedPairs; };
+  auto cur_p2e = [&]() { return h_pf_p2e_ + static_cast<size_t>(wave_id) * kMaxBatchedPairs; };
+
+  struct TokWeight { int32_t tok; float w; };
+  std::array<std::vector<TokWeight>, spec::kNumExperts> exp_routes;
+  for (auto& v : exp_routes) v.reserve(static_cast<size_t>(R / 8 + 32));
+
+  int n_desc = 0, total_pairs = 0;
+  int nt[kNumPfTileLists] = {};
+  auto enqueue_tc_wave = [&](bool advance_slot) {
+    if (total_pairs <= 0) return;
+    cuda_chk(cudaMemcpyAsync(d_pf_descs_, cur_desc(), n_desc * sizeof(gpu::PrefillExpDesc),
+                             cudaMemcpyHostToDevice, stream_main_), "H2D pf big descs");
+    cuda_chk(cudaMemcpyAsync(d_pf_tiles_, cur_tile(0), kNumPfTileLists * kMaxPrefillTiles * sizeof(gpu::PrefillTileRef),
+                             cudaMemcpyHostToDevice, stream_main_), "H2D pf big tiles");
+    cuda_chk(cudaMemcpyAsync(d_pf_toks_, cur_toks(), total_pairs * sizeof(int32_t),
+                             cudaMemcpyHostToDevice, stream_main_), "H2D pf big toks");
+    cuda_chk(cudaMemcpyAsync(d_pf_ws_, cur_ws(), total_pairs * sizeof(float),
+                             cudaMemcpyHostToDevice, stream_main_), "H2D pf big ws");
+    cuda_chk(cudaMemcpyAsync(d_pf_p2e_, cur_p2e(), total_pairs * sizeof(int32_t),
+                             cudaMemcpyHostToDevice, stream_main_), "H2D pf big p2e");
+    auto* dt = static_cast<const gpu::PrefillTileRef*>(d_pf_tiles_);
+    gpu::launch_prefill_moe_tc_a8(
+        static_cast<const gpu::PrefillExpDesc*>(d_pf_descs_),
+        dt + 0 * kMaxPrefillTiles, nt[0],
+        dt + 1 * kMaxPrefillTiles, nt[1],
+        dt + 2 * kMaxPrefillTiles, nt[2],
+        dt + 3 * kMaxPrefillTiles, nt[3],
+        dt + 4 * kMaxPrefillTiles, nt[4],
+        dt + 5 * kMaxPrefillTiles, nt[5],
+        dt + 6 * kMaxPrefillTiles, nt[6],
+        dt + 7 * kMaxPrefillTiles, nt[7],
+        dt + 8 * kMaxPrefillTiles, nt[8],
+        dt + 9 * kMaxPrefillTiles, nt[9],
+        dt + 10 * kMaxPrefillTiles, nt[10],
+        dt + 11 * kMaxPrefillTiles, nt[11],
+        d_pf_toks_, d_pf_ws_, d_pf_p2e_, total_pairs,
+        ctx.d_x_i8_big, ctx.d_x_sc_big, ctx.d_x_sum_big,
+        d_exp_gu_, d_dn_x_i8_, d_dn_x_sc_, d_dn_x_sum_,
+        d_moe_each_, ctx.d_moe_sum_big, stream_main_);
+    if (advance_slot) {
+      ++wave_id;
+      if (wave_id >= kMaxPrefillWaves) {
+        cuda_chk(cudaStreamSynchronize(stream_main_), "sync pf big wave wrap");
+        wave_id = 0;
+      }
+    }
+    n_desc = total_pairs = 0;
+    for (int i = 0; i < kNumPfTileLists; ++i) nt[i] = 0;
+  };
+
+  auto push_expert_waves = [&](int e, const gpu::PrefillExpDesc& base_dd) {
+    const auto& vec = exp_routes[static_cast<size_t>(e)];
+    const int full_cnt = static_cast<int>(vec.size());
+    for (int base_i = 0; base_i < full_cnt; base_i += kMaxBatchedPairs) {
+      const int cnt = std::min(kMaxBatchedPairs, full_cnt - base_i);
+      const int need_tiles = (cnt + 31) / 32;
+      bool tiles_full = false;
+      for (int i = 0; i < kNumPfTileLists; ++i) {
+        if (nt[i] + need_tiles > kMaxPrefillTiles) tiles_full = true;
+      }
+      if (total_pairs + cnt > kMaxBatchedPairs || n_desc >= spec::kNumExperts || tiles_full) {
+        enqueue_tc_wave(true);
+      }
+      gpu::PrefillExpDesc& dd = cur_desc()[n_desc];
+      dd = base_dd;
+      dd.pair_base = total_pairs;
+      dd.cnt = cnt;
+      dd.pad = 0;
+      int32_t* ptok = cur_toks();
+      float* pws = cur_ws();
+      int32_t* pp2e = cur_p2e();
+      for (int i = 0; i < cnt; ++i) {
+        ptok[total_pairs + i] = vec[static_cast<size_t>(base_i + i)].tok;
+        pws[total_pairs + i] = vec[static_cast<size_t>(base_i + i)].w;
+        pp2e[total_pairs + i] = n_desc;
+      }
+      int off = 0;
+      while (off < cnt) {
+        const int rem = cnt - off;
+        const int bn_idx = (rem >= 96) ? 2 : (rem >= 33 ? 1 : 0);
+        const int bn_step = (bn_idx == 2) ? 128 : (bn_idx == 1 ? 64 : 32);
+        const int gu_l = (dd.gu_code ? 3 : 0) + bn_idx;
+        const int dn_l = 6 + (dd.dn_code ? 3 : 0) + bn_idx;
+        cur_tile(gu_l)[nt[gu_l]++] = {n_desc, off};
+        cur_tile(dn_l)[nt[dn_l]++] = {n_desc, off};
+        off += bn_step;
+      }
+      total_pairs += cnt;
+      ++n_desc;
+    }
+  };
+
+  for (int l = 0; l < spec::kNumLayers; ++l) {
+    LayerWeights& lw = layers_[static_cast<size_t>(l)];
+    const int cur_buf = l & 1;
+
+    // 2-layer lookahead: kick Layer l+1 cold experts on stream_pcie_ BEFORE Layer l GPU compute!
+    if (l + 1 < spec::kNumLayers) {
+      kick_layer_dma(l + 1, (l + 1) & 1);
+    } else if (prefetch_next_layer0) {
+      kick_layer_dma(0, 0);
+    }
+
+    // Sub-chunked Attention + Post-O + Router + Shared MLP + MoE input rot (reuses 1024-row permanent arena!)
+    for (int s0 = 0; s0 < R; s0 += spec::kMaxPrefillChunk) {
+      const int sub_R = std::min(spec::kMaxPrefillChunk, R - s0);
+      auto tp = now();
+      gpu::launch_plain8_mm_a8(
+          lw.qkv_concat.u8, lw.qkv_concat.s_row, lw.qkv_concat.M, lw.qkv_concat.K, sub_R,
+          ctx.d_x_i8_big + static_cast<size_t>(s0) * spec::kHiddenSize,
+          ctx.d_x_sc_big + s0, ctx.d_x_sum_big + s0, d_qkv_raw_, stream_main_);
+      if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
+
+      const float* d_q_ptr = d_qkv_raw_;
+      const float* d_k_ptr = d_qkv_raw_ + lw.q_proj.M;
+      const float* d_v_ptr = lw.is_global ? nullptr : (d_k_ptr + lw.k_proj.M);
+      ops::launch_qk_norm_rope_kv_store_i8(
+          d_q_ptr, d_k_ptr, d_v_ptr, lw.d_q_norm, lw.d_k_norm,
+          sub_R, spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs,
+          spec::kRmsNormEps, pos0 + s0, lw.kv_cap, lw.is_global,
+          d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, stream_main_,
+          lw.q_proj.out_signs, lw.k_proj.out_signs, lw.is_global ? nullptr : lw.v_proj.out_signs,
+          lw.qkv_concat.M, lw.qkv_concat.M);
+      if (lw.is_global && sub_R >= 16) {
+        constexpr int kGlobTileCap = 5632;
+        auto* ws_v = reinterpret_cast<__half*>(d_mlp_out_);
+        auto* ws_kr = reinterpret_cast<__half*>(d_moe_in_);
+        auto* ws_m = d_moe_sum_;
+        auto* ws_l = d_moe_sum_ + static_cast<size_t>(sub_R) * spec::kNumHeads;
+        ops::launch_gqa_prefill_glob_keqv_tiled(
+            d_q_rot_, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
+            sub_R, spec::kNumHeads, lw.n_kv, pos0 + s0, lw.kv_cap,
+            ws_v, ws_kr, ws_m, ws_l, kGlobTileCap, d_attn_out_, stream_main_);
+      } else {
+        ops::launch_gqa_attn_i8(
+            d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
+            sub_R, spec::kNumHeads, lw.n_kv, lw.hd, pos0 + s0, lw.kv_cap, lw.window, lw.is_global,
+            d_attn_out_, nullptr, stream_main_);
+      }
+      if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_kv_ms += ms_since(tp); tp = now(); }
+
+      gpu::launch_rot_in_a8(d_attn_out_, lw.d_o_sign_in, sub_R, lw.o_proj.K, lw.o_proj.rot_in,
+                            d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
+      gpu::launch_plain8_mm_a8(lw.o_proj.u8, lw.o_proj.s_row, lw.o_proj.M, lw.o_proj.K, sub_R,
+                               d_x_i8_, d_x_sc_, d_x_sum_, d_o_out_, stream_main_);
+      ops::launch_post_o_fused(
+          ctx.d_x_big + static_cast<size_t>(s0) * spec::kHiddenSize,
+          d_o_out_, lw.o_proj.out_signs,
+          lw.d_attn_post_norm, lw.d_ffn_pre_norm_2, lw.d_router_scale, lw.d_ffn_norm, lw.d_mlp_gu_sign_in,
+          sub_R, spec::kHiddenSize, spec::kRmsNormEps,
+          d_moe_in_, d_router_tmp_, d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
+      if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
+
+      ops::launch_router_logits_topk_gemma4(
+          d_router_tmp_, lw.d_router_proj_bf16, lw.d_per_expert_scale,
+          sub_R, spec::kHiddenSize, spec::kNumExperts, spec::kTopK,
+          d_top_ids_, d_top_w_, d_router_logits_, stream_main_);
+      cuda_chk(cudaMemcpyAsync(h_pf_top_ids_big_ + static_cast<size_t>(s0) * spec::kTopK, d_top_ids_,
+                               static_cast<size_t>(sub_R) * spec::kTopK * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream_main_), "D2H big ids");
+      cuda_chk(cudaMemcpyAsync(h_pf_top_w_big_ + static_cast<size_t>(s0) * spec::kTopK, d_top_w_,
+                               static_cast<size_t>(sub_R) * spec::kTopK * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream_main_), "D2H big w");
+      if (s0 + sub_R == R) {
+        cuda_chk(cudaEventRecord(ev_moe_in_ready_, stream_main_), "rec big router ready");
+      }
+      if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.router_ms += ms_since(tp); tp = now(); }
+
+      gpu::launch_plain8_mm_a8(lw.mlp_gu_concat.u8, lw.mlp_gu_concat.s_row, lw.mlp_gu_concat.M, lw.mlp_gu_concat.K, sub_R,
+                               d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_gu_raw_, stream_main_);
+      ops::launch_mlp_invrot_gelu_rot_a8(
+          d_mlp_gu_raw_, lw.mlp_gate.out_signs, d_mlp_gu_raw_ + spec::kSharedFfnSize, lw.mlp_up.out_signs,
+          lw.d_mlp_dn_sign_in, sub_R, spec::kSharedFfnSize, 2 * spec::kSharedFfnSize,
+          d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
+      gpu::launch_plain8_mm_a8(lw.mlp_down.u8, lw.mlp_down.s_row, lw.mlp_down.M, lw.mlp_down.K, sub_R,
+                               d_x_i8_, d_x_sc_, d_x_sum_,
+                               ctx.d_mlp_out_big + static_cast<size_t>(s0) * spec::kHiddenSize, stream_main_);
+      if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.shared_mlp_ms += ms_since(tp); tp = now(); }
+
+      gpu::launch_rot_in_a8(d_moe_in_, lw.d_exp_gu_sign_in, sub_R, spec::kHiddenSize, 256,
+                            ctx.d_x_i8_big + static_cast<size_t>(s0) * spec::kHiddenSize,
+                            ctx.d_x_sc_big + s0, ctx.d_x_sum_big + s0, d_rot_f32_, stream_main_);
+    }
+
+    // Sync all sub-chunks' router D2H (already finished during final sub-chunk's Shared MLP!)
+    cuda_chk(cudaEventSynchronize(ev_moe_in_ready_), "sync big router");
+    for (auto& v : exp_routes) v.clear();
+    int total_gpu_hits = 0, total_cold = 0;
+    for (int r = 0; r < R; ++r) {
+      for (int k = 0; k < spec::kTopK; ++k) {
+        const int id = h_pf_top_ids_big_[r * spec::kTopK + k];
+        const float wt = h_pf_top_w_big_[r * spec::kTopK + k];
+        exp_hit_counts_[l][id] += 1;
+        exp_routes[static_cast<size_t>(id)].push_back({r, wt});
+        if (lw.dev_exp[id].resident) ++total_gpu_hits;
+        else ++total_cold;
+      }
+    }
+    stats_.prof.exp_hits += total_gpu_hits;
+    stats_.prof.exp_misses += total_cold;
+
+    auto tp = now();
+    ops::launch_zero_f32(ctx.d_moe_sum_big, R * spec::kHiddenSize, stream_main_);
+
+    // A. Resident VRAM experts FIRST (grouped TC wave overlaps remaining Layer l DMA!)
+    for (int e = 0; e < spec::kNumExperts; ++e) {
+      if (exp_routes[static_cast<size_t>(e)].empty() || !lw.dev_exp[e].resident) continue;
+      const DevExpert& de = lw.dev_exp[e];
+      gpu::PrefillExpDesc dd{};
+      dd.gu_streams = de.gu_streams;
+      dd.gu_s_row = de.gu_s_row;
+      dd.gu_out_signs = de.gu_out_signs;
+      dd.dn_streams = de.dn_streams;
+      dd.dn_s_row = de.dn_s_row;
+      dd.dn_out_signs = de.dn_out_signs;
+      dd.dn_sign_in = de.dn_sign_in;
+      dd.gu_unit = de.gu_unit;
+      dd.dn_unit = de.dn_unit;
+      dd.gu_code = (de.gu_code == CodeType::T5) ? 1 : 0;
+      dd.dn_code = (de.dn_code == CodeType::T5) ? 1 : 0;
+      push_expert_waves(e, dd);
+    }
+    enqueue_tc_wave(true);
+    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.gpu_exp_ms += ms_since(tp); tp = now(); }
+
+    // B. Wait for pre-DMA'd cold experts of Layer l (ideally 0 ms — already finished!)
+    cuda_chk(cudaStreamWaitEvent(stream_main_, ev_layer_stage_ready_[cur_buf], 0), "wait layer stage ready");
+    if (prof) {
+      cudaStreamSynchronize(stream_main_);
+      stats_.prof.cpu_exp_wait_ms += ms_since(tp);
+      tp = now();
+    }
+
+    // C. ALL cold experts of Layer l in grouped FITQ Tensor Core waves!
+    for (int e = 0; e < spec::kNumExperts; ++e) {
+      if (exp_routes[static_cast<size_t>(e)].empty() || lw.dev_exp[e].resident) continue;
+      const size_t off_e = ctx.cold_off[static_cast<size_t>(l)][static_cast<size_t>(e)];
+      if (off_e == SIZE_MAX) continue;
+      const HostExpert& he = lw.host_exp[e];
+      const uint8_t* base_h = he.pinned_blob;
+      uint8_t* base_d = ctx.d_layer_stage[cur_buf] + off_e;
+      auto ptr_d = [&](const void* hp) -> const void* {
+        return hp ? static_cast<const void*>(base_d + (static_cast<const uint8_t*>(hp) - base_h)) : nullptr;
+      };
+      gpu::PrefillExpDesc dd{};
+      dd.gu_streams = static_cast<const uint32_t*>(ptr_d(he.gu_streams));
+      dd.gu_s_row = static_cast<const uint16_t*>(ptr_d(he.gu_s_row));
+      dd.gu_out_signs = static_cast<const uint32_t*>(ptr_d(he.gu_out_signs));
+      dd.dn_streams = static_cast<const uint32_t*>(ptr_d(he.dn_streams));
+      dd.dn_s_row = static_cast<const uint16_t*>(ptr_d(he.dn_s_row));
+      dd.dn_out_signs = static_cast<const uint32_t*>(ptr_d(he.dn_out_signs));
+      dd.dn_sign_in = static_cast<const uint32_t*>(ptr_d(he.dn_sign_in));
+      dd.gu_unit = he.gu_unit;
+      dd.dn_unit = he.dn_unit;
+      dd.gu_code = (he.gu_code == CodeType::T5) ? 1 : 0;
+      dd.dn_code = (he.dn_code == CodeType::T5) ? 1 : 0;
+      push_expert_waves(e, dd);
+    }
+    enqueue_tc_wave(true);
+    cuda_chk(cudaEventRecord(ev_layer_stage_done_[cur_buf], stream_main_), "rec layer stage done");
+    ctx.stage_used[cur_buf] = true;
+    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.gpu_exp_ms += ms_since(tp); tp = now(); }
+
+    // D. Fused combine + mlp inv_rot(128) + scalar + NEXT layer norm+rot_in_a8(256)
+    const float* next_norm = (l + 1 < spec::kNumLayers) ? layers_[static_cast<size_t>(l + 1)].d_attn_norm : nullptr;
+    const uint32_t* next_sign_in = (l + 1 < spec::kNumLayers) ? layers_[static_cast<size_t>(l + 1)].d_q_sign_in : nullptr;
+    ops::launch_ffn_combine_next_fused(
+        ctx.d_x_big, ctx.d_mlp_out_big, lw.mlp_down.out_signs,
+        nullptr, 0, ctx.d_moe_sum_big, true,
+        lw.d_ffn_post_norm_1, lw.d_ffn_post_norm_2, lw.d_ffn_post_norm,
+        lw.layer_scalar, R, spec::kHiddenSize, spec::kRmsNormEps,
+        next_norm, next_sign_in, ctx.d_x_i8_big, ctx.d_x_sc_big, ctx.d_x_sum_big, nullptr, stream_main_);
+    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.combine_ms += ms_since(tp); }
+  }
+  global_step_ += static_cast<uint64_t>(R);
+
+  if (n_logits_tail > 0) {
+    auto tlm = now();
+    const int tail_off = R - n_logits_tail;
+    gpu::launch_rms_norm_rot_in_a8(
+        ctx.d_x_big + static_cast<size_t>(tail_off) * spec::kHiddenSize,
+        d_final_norm_, d_lm_sign_in_,
+        n_logits_tail, spec::kHiddenSize, 256, spec::kRmsNormEps,
+        d_x_i8_, d_x_sc_, d_x_sum_, d_norm_, stream_main_);
+    ops::launch_plain8_lm_head_batch_argmax(
+        lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, n_logits_tail,
+        d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap,
+        d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
+    cuda_chk(cudaMemcpyAsync(h_next_tok_, d_lm_out_idx_, n_logits_tail * sizeof(int32_t),
+                             cudaMemcpyDeviceToHost, stream_main_), "D2H big tok");
+    cuda_chk(cudaMemcpyAsync(h_max_logit_, d_lm_out_val_, n_logits_tail * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream_main_), "D2H big logit");
+    cuda_chk(cudaStreamSynchronize(stream_main_), "sync big batch");
+    if (prof) { stats_.prof.lm_head_ms += ms_since(tlm); }
+    if (next_tokens_out) {
+      for (int i = 0; i < n_logits_tail; ++i) next_tokens_out[i] = h_next_tok_[i];
+    }
+    if (max_logits_out) {
+      for (int i = 0; i < n_logits_tail; ++i) max_logits_out[i] = h_max_logit_[i];
+    }
+  } else {
+    cuda_chk(cudaStreamSynchronize(stream_main_), "sync big chunk");
+  }
+  cpu_sum_inflight_ = false;
+  stage_slot_used_[0] = stage_slot_used_[1] = false;
+  stage_tok_slot_ = 0;
+  stats_.prof.tokens += R;
+  cur_pos_ = pos0 + R;
+  return true;
+}
+
 bool Gemma4Engine::prefill_tokens(const int32_t* tokens, int n_tokens, int pos0,
                                   int32_t* next_token_out, float* max_logit_out,
                                   std::string* err) {
   if (n_tokens <= 0) return true;
+  if (!cfg_.all_cpu_experts && !cfg_.exact_f32 && !cfg_.kv_fp16 &&
+      experts_pinned_ && n_tokens >= 1024 && cache_slots_.size() >= 300) {
+    PrefillBorrowCtx bctx;
+    int chosen_n_chunks = 0;
+    for (int r_max : {4096, 2048, 1024}) {
+      const int n_chunks = (n_tokens + r_max - 1) / r_max;
+      const int r_big = (n_tokens + n_chunks - 1) / n_chunks;
+      if (r_big >= 1024 && enter_prefill_borrow(r_big, bctx)) {
+        chosen_n_chunks = n_chunks;
+        break;
+      }
+    }
+    if (chosen_n_chunks > 0) {
+      struct BorrowGuard {
+        Gemma4Engine* self;
+        PrefillBorrowCtx& ctx;
+        ~BorrowGuard() { self->exit_prefill_borrow(ctx); }
+      } guard{this, bctx};
+      const int base = n_tokens / chosen_n_chunks;
+      const int rem = n_tokens % chosen_n_chunks;
+      int done = 0;
+      for (int c = 0; c < chosen_n_chunks; ++c) {
+        const int chunk = base + (c < rem ? 1 : 0);
+        const bool is_last = (c + 1 == chosen_n_chunks);
+        if (!prefill_chunk_borrowed(bctx, tokens + done, chunk, pos0 + done,
+                                    is_last ? 1 : 0, /*layer0_already_staged=*/c > 0,
+                                    /*prefetch_next_layer0=*/!is_last,
+                                    is_last ? next_token_out : nullptr,
+                                    is_last ? max_logit_out : nullptr, err)) {
+          return false;
+        }
+        done += chunk;
+      }
+      return true;
+    }
+  }
   int done = 0;
   while (done < n_tokens) {
     const int chunk = std::min(spec::kMaxPrefillChunk, n_tokens - done);

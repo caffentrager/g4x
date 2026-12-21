@@ -82,10 +82,10 @@ int main(int argc, char** argv) {
              : ("<bos><|turn>user\n" + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"));
   std::vector<int32_t> ids = tok.encode(full_prompt, false);
   const bool stochastic = (sp.temperature > 0.0f || sp.repeat_penalty > 1.0f);
-  const bool use_mtp = mtp.is_loaded() && !stochastic && !cfg.exact_f32;
+  const bool use_mtp = mtp.is_loaded() && !cfg.exact_f32;
   std::printf("[g4x-cli] Prompt tokens: %zu | mode=%s%s\n",
               ids.size(), cfg.exact_f32 ? "EXACT-F32" : "FAST-A8",
-              use_mtp ? " + MTP" : (stochastic ? " + SAMPLE" : ""));
+              use_mtp ? (stochastic ? " + MTP-STOCH" : " + MTP") : (stochastic ? " + SAMPLE" : ""));
 
   const auto tp0 = std::chrono::steady_clock::now();
   int32_t next_tok = 0;
@@ -128,12 +128,49 @@ int main(int argc, char** argv) {
     int tap_row_idx = 0;
     int pl_cooldown = 0;
     std::vector<int32_t> drafts, verify_in, verify_pred;
+    std::vector<g4x::SparseDist> q_dists;
     while (static_cast<int>(out_ids.size()) < max_tokens) {
       if (next_tok == tok.eos_id() || next_tok == tok.turn_end_id()) break;
       print_tok(next_tok);
       const int rem = max_tokens - static_cast<int>(out_ids.size());
       if (rem <= 0) break;
       const int max_k = std::min({spec_k, g4x::spec::kMaxVerifyRows - 1, rem});
+      const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
+
+      if (stochastic) {
+        const int n_dft = mtp.draft_tokens_stochastic(
+            engine, next_tok, tap_ptr, pos, max_k, sp, seed, all_ids,
+            tok.eos_id(), tok.turn_end_id(), drafts, q_dists, nullptr);
+        total_drafted += n_dft;
+
+        const int R = 1 + n_dft;
+        verify_in.resize(static_cast<size_t>(R));
+        verify_in[0] = next_tok;
+        for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
+        if (!engine.step_batch_logits(verify_in.data(), R, pos, engine.h_batch_logits_buf(), &err)) {
+          std::fprintf(stderr, "\nVerify logits error: %s\n", err.c_str());
+          return 1;
+        }
+        ++total_steps;
+
+        const auto vr = g4x::verify_stochastic_drafts(
+            engine.h_batch_logits_buf(), g4x::spec::kVocabSize,
+            n_dft, drafts.data(), q_dists.data(), sp, seed, all_ids);
+        bool hit_eos = false;
+        for (int a = 0; a < vr.accepted; ++a) {
+          const int32_t tid = drafts[static_cast<size_t>(a)];
+          if (tid == tok.eos_id() || tid == tok.turn_end_id()) { hit_eos = true; break; }
+          print_tok(tid);
+          if (static_cast<int>(out_ids.size()) >= max_tokens) break;
+        }
+        total_accepted += vr.accepted;
+        if (hit_eos || static_cast<int>(out_ids.size()) >= max_tokens) break;
+        next_tok = vr.next_token;
+        tap_row_idx = vr.accepted;
+        pos += (vr.accepted + 1);
+        continue;
+      }
+
       bool used_pl = false;
       int n_dft = 0;
       if (use_prompt_lookup && pl_cooldown == 0) {
@@ -143,7 +180,6 @@ int main(int argc, char** argv) {
         else n_dft = 0;
       }
       if (!used_pl) {
-        const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
         n_dft = mtp.draft_tokens(engine, next_tok, tap_ptr, pos, max_k, spec_pmin, drafts, nullptr);
       }
       total_drafted += n_dft;

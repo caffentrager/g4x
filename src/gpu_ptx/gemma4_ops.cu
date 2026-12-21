@@ -2241,6 +2241,59 @@ __global__ void plain8_lm_logits_softcap_kernel(const uint8_t* __restrict__ u8,
   }
 }
 
+template <int kR>
+__global__ void plain8_lm_batch_logits_kernel(const uint8_t* __restrict__ u8,
+                                              const uint16_t* __restrict__ s_row,
+                                              int V, int K,
+                                              const int8_t* __restrict__ x_i8,
+                                              const float* __restrict__ x_scale,
+                                              const int32_t* __restrict__ x_sum,
+                                              float softcap,
+                                              float* __restrict__ logits_out) {
+  constexpr int kWarps = 8;
+  __shared__ float sm_sc[kR];
+  __shared__ int64_t sm_bias[kR];
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+  const int k16 = K >> 4;
+
+  if (tid < kR) {
+    sm_sc[tid] = x_scale[tid];
+    sm_bias[tid] = 128LL * static_cast<int64_t>(x_sum[tid]);
+  }
+  __syncthreads();
+
+  for (int r = blockIdx.x * kWarps + wid; r < V; r += gridDim.x * kWarps) {
+    const uint4* wrow = reinterpret_cast<const uint4*>(u8 + static_cast<size_t>(r) * K);
+    int32_t acc[kR];
+#pragma unroll
+    for (int t = 0; t < kR; ++t) acc[t] = 0;
+    for (int c = lane; c < k16; c += 32) {
+      const uint4 wv = __ldg(wrow + c);
+#pragma unroll
+      for (int t = 0; t < kR; ++t) {
+        const int4 xv = __ldg(reinterpret_cast<const int4*>(x_i8 + static_cast<size_t>(t) * K) + c);
+        acc[t] = dp4a_u8_s8(wv.x, xv.x, acc[t]);
+        acc[t] = dp4a_u8_s8(wv.y, xv.y, acc[t]);
+        acc[t] = dp4a_u8_s8(wv.z, xv.z, acc[t]);
+        acc[t] = dp4a_u8_s8(wv.w, xv.w, acc[t]);
+      }
+    }
+    const float sr = (lane == 0) ? __half2float(__ushort_as_half(__ldg(s_row + r))) : 0.0f;
+#pragma unroll
+    for (int t = 0; t < kR; ++t) {
+      const int32_t a = __reduce_add_sync(0xffffffffu, acc[t]);
+      if (lane == 0) {
+        float v = static_cast<float>(static_cast<int64_t>(a) - sm_bias[t]) * sm_sc[t] * sr;
+        if (softcap > 0.0f) v = softcap * tanhf(v / softcap);
+        logits_out[static_cast<size_t>(t) * V + r] = v;
+      }
+    }
+  }
+}
+
 __global__ void argmax_s2_batch_kernel(const float* __restrict__ blk_val,
                                        const int32_t* __restrict__ blk_idx,
                                        int n, float softcap,
@@ -2554,6 +2607,26 @@ void launch_plain8_lm_head_logits(const uint8_t* d_u8, const uint16_t* d_s_row,
   const int blocks = (V + 7) / 8;
   plain8_lm_logits_softcap_kernel<<<blocks, 256, 0, s>>>(
       d_u8, d_s_row, V, K, d_x_i8, d_x_scale, d_x_sum, softcap, d_logits_out);
+}
+
+void launch_plain8_lm_head_batch_logits(const uint8_t* d_u8, const uint16_t* d_s_row,
+                                        int V, int K, int R,
+                                        const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
+                                        float softcap, float* d_logits_out, cudaStream_t s) {
+  if (R <= 1) {
+    launch_plain8_lm_head_logits(d_u8, d_s_row, V, K, d_x_i8, d_x_scale, d_x_sum, softcap, d_logits_out, s);
+    return;
+  }
+  constexpr int nblk = 276;
+  switch (R) {
+    case 2: plain8_lm_batch_logits_kernel<2><<<nblk, 256, 0, s>>>(d_u8, d_s_row, V, K, d_x_i8, d_x_scale, d_x_sum, softcap, d_logits_out); break;
+    case 3: plain8_lm_batch_logits_kernel<3><<<nblk, 256, 0, s>>>(d_u8, d_s_row, V, K, d_x_i8, d_x_scale, d_x_sum, softcap, d_logits_out); break;
+    case 4: plain8_lm_batch_logits_kernel<4><<<nblk, 256, 0, s>>>(d_u8, d_s_row, V, K, d_x_i8, d_x_scale, d_x_sum, softcap, d_logits_out); break;
+    case 5: plain8_lm_batch_logits_kernel<5><<<nblk, 256, 0, s>>>(d_u8, d_s_row, V, K, d_x_i8, d_x_scale, d_x_sum, softcap, d_logits_out); break;
+    case 6: plain8_lm_batch_logits_kernel<6><<<nblk, 256, 0, s>>>(d_u8, d_s_row, V, K, d_x_i8, d_x_scale, d_x_sum, softcap, d_logits_out); break;
+    case 7: plain8_lm_batch_logits_kernel<7><<<nblk, 256, 0, s>>>(d_u8, d_s_row, V, K, d_x_i8, d_x_scale, d_x_sum, softcap, d_logits_out); break;
+    default: plain8_lm_batch_logits_kernel<8><<<nblk, 256, 0, s>>>(d_u8, d_s_row, V, K, d_x_i8, d_x_scale, d_x_sum, softcap, d_logits_out); break;
+  }
 }
 
 // Phase 5: One-time INT8 -> FP16 V + __sincosf RoPE'd K_rot strip conversion (~0.13 ms @ 13K!)

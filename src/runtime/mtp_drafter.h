@@ -35,6 +35,17 @@ class MtpDrafter {
                    std::vector<int32_t>& out_tokens,
                    double* draft_ms_out = nullptr);
 
+  // Stochastic drafting for lossless Leviathan et al. speculative rejection sampling (temp > 0).
+  // Reuses target's d_scratch_logits() (0 extra VRAM!) and h_batch_logits_buf().
+  // `history` must end with `anchor`. Returns number of drafted tokens (0..max_k).
+  int draft_tokens_stochastic(const Gemma4Engine& target, int32_t anchor, const float* d_tap_row,
+                              int pos0, int max_k, const SamplingParams& sp, uint64_t& rng_state,
+                              const std::vector<int32_t>& history,
+                              int32_t eos_id, int32_t turn_end_id,
+                              std::vector<int32_t>& out_tokens,
+                              std::vector<SparseDist>& out_q_dists,
+                              double* draft_ms_out = nullptr);
+
  private:
   struct DevQ4 {
     uint8_t* qs = nullptr;   // [M, K/2] 16-byte aligned
@@ -113,6 +124,14 @@ class MtpDrafter {
   cudaGraphExec_t graph_exec_ = nullptr;
   const int8_t* cap_kv_swa_ = nullptr;
   const int8_t* cap_kv_glob_ = nullptr;
+
+  // Second CUDA Graph for stochastic MTP drafting (full Q4_0 LM logits -> target scratch buffer, 0 extra VRAM!)
+  cudaGraph_t graph_stoch_ = nullptr;
+  cudaGraphExec_t graph_stoch_exec_ = nullptr;
+  const int8_t* cap_stoch_kv_swa_ = nullptr;
+  const int8_t* cap_stoch_kv_glob_ = nullptr;
+  float* cap_stoch_d_logits_ = nullptr;
+  float* cap_stoch_h_logits_ = nullptr;
 };
 
 }  // namespace g4x

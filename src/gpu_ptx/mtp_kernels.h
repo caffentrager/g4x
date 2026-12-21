@@ -44,4 +44,10 @@ void launch_q4_0_lm_head_argmax_prob(const uint8_t* d_qs, const __half* d_wsc, i
                                      float* d_blk_val, int32_t* d_blk_idx, float* d_blk_lse,
                                      int32_t* d_out_idx, float* d_out_prob, cudaStream_t s);
 
+// Full-logits Q4_0 LM Head [V, K=1024] -> FP32 d_logits_out[V] (for lossless stochastic MTP sampling).
+// Caller provides scratch buffer `d_logits_out` (e.g., reusing target's d_qkv_raw_ for 0 extra VRAM).
+void launch_q4_0_lm_head_logits(const uint8_t* d_qs, const __half* d_wsc, int V, int K,
+                                const int8_t* d_xq, const float* d_xd, const int32_t* d_xs,
+                                float* d_logits_out, cudaStream_t s);
+
 }  // namespace g4x::mtp

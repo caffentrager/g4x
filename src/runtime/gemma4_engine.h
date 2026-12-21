@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -13,6 +14,7 @@
 
 #include "cpu_asm/thread_pool.h"
 #include "g4x/fitq_format.h"
+#include "g4x/sampling.h"
 #include "g4x/spec.h"
 
 namespace g4x {
@@ -46,14 +48,6 @@ struct LayerProfile {
   int64_t tokens = 0;
   int64_t exp_hits = 0;
   int64_t exp_misses = 0;
-};
-
-struct SamplingParams {
-  float temperature = 0.0f;      // <= 0 = greedy argmax (supports lossless MTP!)
-  int top_k = 64;                // <= 0 = disabled
-  float top_p = 0.95f;           // >= 1.0 = disabled
-  float repeat_penalty = 1.0f;   // 1.0 = disabled
-  int repeat_last_n = 64;
 };
 
 struct EngineStats {
@@ -96,19 +90,33 @@ class Gemma4Engine {
                              const std::vector<int32_t>& recent_tokens);
 
   // Forward one token at `pos`, returning next greedy token ID (or sampling via `sp` if temperature > 0).
+  // If `h_logits_out != nullptr`, writes full softcapped FP32 logits[V] to host buffer instead of argmax.
   bool step_token(int32_t token_id, int pos, bool compute_logits,
                   int32_t* next_token_out, float* max_logit_out = nullptr,
                   std::string* err = nullptr,
                   const SamplingParams* sp = nullptr, uint64_t* rng_state = nullptr,
-                  const std::vector<int32_t>* recent_tokens = nullptr);
+                  const std::vector<int32_t>* recent_tokens = nullptr,
+                  float* h_logits_out = nullptr);
 
   // Forward a causal batch of R tokens (1 <= R <= kMaxPrefillChunk) at positions [pos0 .. pos0+R-1].
   // - `n_logits_tail` in [0..min(R, 8)]: computes final norm (saved in d_tap_rows()) & LM-head argmax
   //   for the last `n_logits_tail` rows of the batch!
   //   (0 = intermediate prefill chunk, 1 = final prefill chunk, R = speculative verify for R<=8!)
+  // - If `h_batch_logits_out != nullptr` (for R <= 8), writes full softcapped logits[R, V] to host
+  //   instead of argmax (used by lossless stochastic MTP rejection sampling).
   bool step_batch(const int32_t* tokens, int R, int pos0, int n_logits_tail,
                   int32_t* next_tokens_out, float* max_logits_out = nullptr,
-                  std::string* err = nullptr);
+                  std::string* err = nullptr,
+                  float* h_batch_logits_out = nullptr);
+
+  // Speculative verify helper: forwards R (1 <= R <= 8) tokens and writes full softcapped logits[R, V]
+  // into `h_logits_out` (pinned host buffer of size >= R * kVocabSize floats), saving `d_tap_rows()`.
+  bool step_batch_logits(const int32_t* tokens, int R, int pos0,
+                         float* h_logits_out, std::string* err = nullptr);
+
+  // Scratch logits buffers for lossless stochastic MTP (reuses d_qkv_raw_ on GPU -> 0 extra VRAM!)
+  float* d_scratch_logits() const { return d_qkv_raw_; }
+  float* h_batch_logits_buf() const { return h_batch_logits_; }
 
   // Fast batched prompt prefill for arbitrary prompt length `n_tokens` starting at `pos0`.
   // Automatically chunks into kMaxPrefillChunk (128) using Tensor Core plain8 + 3-way MoE!
@@ -287,6 +295,8 @@ class Gemma4Engine {
   cudaEvent_t ev_cpu_sum_sent_ = nullptr;
   cudaEvent_t ev_pcie_ready_[2] = {nullptr, nullptr};
   cudaEvent_t ev_gpu_stage_done_[2] = {nullptr, nullptr};
+  cudaEvent_t ev_layer_stage_ready_[2] = {nullptr, nullptr};
+  cudaEvent_t ev_layer_stage_done_[2] = {nullptr, nullptr};
 
   // Non-layer weights
   const uint8_t* emb_u8_ = nullptr;
@@ -362,27 +372,65 @@ class Gemma4Engine {
   int stage_tok_slot_ = 0;
   static constexpr int kMaxBatchedPairs = 2048;
   static constexpr int kMaxBatchedWork = 512;
-  static constexpr int kMaxPrefillWaves = 8;
+  static constexpr int kMaxPrefillWaves = 24;
   static constexpr int kMaxPrefillTiles = 512;
+  static constexpr int kNumPfTileLists = 12;  // {gu4, gu5, dn4, dn5} x {BN=32, 64, 128}
+  static constexpr int kMaxBorrowPrefillChunk = 4096;
   static constexpr int kStageTokRing = 128;
 
-  // Phase 5: Prefill fused FITQ Tensor Core MoE descriptor buffers
+  // Phase 5/6: Prefill fused FITQ Tensor Core MoE descriptor buffers
   void* d_pf_descs_ = nullptr;          // 128 * sizeof(PrefillExpDesc)
-  void* d_pf_tiles_ = nullptr;          // 8 * kMaxPrefillTiles * sizeof(PrefillTileRef)
+  void* d_pf_tiles_ = nullptr;          // kNumPfTileLists * kMaxPrefillTiles * sizeof(PrefillTileRef)
   int32_t* d_pf_toks_ = nullptr;        // kMaxBatchedPairs
   float* d_pf_ws_ = nullptr;            // kMaxBatchedPairs
   int32_t* d_pf_p2e_ = nullptr;         // kMaxBatchedPairs
   void* h_pf_descs_ = nullptr;          // kMaxPrefillWaves * 128 * sizeof(PrefillExpDesc)
-  void* h_pf_tiles_ = nullptr;          // kMaxPrefillWaves * 8 * kMaxPrefillTiles * sizeof(PrefillTileRef)
+  void* h_pf_tiles_ = nullptr;          // kMaxPrefillWaves * kNumPfTileLists * kMaxPrefillTiles * sizeof(PrefillTileRef)
   int32_t* h_pf_toks_ = nullptr;        // kMaxPrefillWaves * kMaxBatchedPairs
   float* h_pf_ws_ = nullptr;            // kMaxPrefillWaves * kMaxBatchedPairs
   int32_t* h_pf_p2e_ = nullptr;         // kMaxPrefillWaves * kMaxBatchedPairs
 
-  // Phase 5: Contiguous pinned RAM arena holding all 3,840 experts (~11.5 GiB) + expert hit profile
+  // Phase 5/6: Contiguous pinned RAM arena holding all 3,840 experts (~11.5 GiB) + expert slab tracking
   uint8_t* h_exp_arena_ = nullptr;
   size_t h_exp_arena_bytes_ = 0;
   bool experts_pinned_ = false;
+  uint8_t* exp_slab_ = nullptr;
+  size_t exp_slab_bytes_ = 0;
   uint64_t exp_hit_counts_[spec::kNumLayers][spec::kNumExperts] = {};
+
+  // Phase 6: Borrowed-VRAM 2-layer lookahead prefill (R<=4096 with sub-chunked attention)
+  struct ColdRun {
+    const uint8_t* h_src = nullptr;
+    size_t dst_off = 0;
+    size_t bytes = 0;
+  };
+  struct PrefillBorrowCtx {
+    bool active = false;
+    size_t borrow_first = 0;
+    int max_R = 0;
+    float* d_x_big = nullptr;
+    float* d_mlp_out_big = nullptr;
+    float* d_moe_sum_big = nullptr;
+    int8_t* d_x_i8_big = nullptr;
+    float* d_x_sc_big = nullptr;
+    int32_t* d_x_sum_big = nullptr;
+    uint8_t* d_layer_stage[2] = {nullptr, nullptr};
+    size_t stage_bytes = 0;
+    bool stage_used[2] = {false, false};
+    std::array<std::vector<ColdRun>, spec::kNumLayers> cold_runs;
+    std::array<std::array<size_t, spec::kNumExperts>, spec::kNumLayers> cold_off{};
+  };
+  float* h_pf_embed_big_ = nullptr;
+  int32_t* h_pf_top_ids_big_ = nullptr;
+  float* h_pf_top_w_big_ = nullptr;
+  void ensure_borrow_host_buffers();
+  bool enter_prefill_borrow(int R_big, PrefillBorrowCtx& ctx);
+  void exit_prefill_borrow(PrefillBorrowCtx& ctx);
+  bool prefill_chunk_borrowed(PrefillBorrowCtx& ctx, const int32_t* tokens, int R, int pos0,
+                              int n_logits_tail, bool layer0_already_staged,
+                              bool prefetch_next_layer0,
+                              int32_t* next_tokens_out, float* max_logits_out,
+                              std::string* err);
 
   // Dynamic zero-stall 4-slot pipelined async LRFU cache (BG stager ring + stream_pcie_!)
   static constexpr int kPromRing = 4;
@@ -431,7 +479,8 @@ class Gemma4Engine {
   float* h_embed_row_ = nullptr;    // [2816]
   int32_t* h_next_tok_ = nullptr;
   float* h_max_logit_ = nullptr;
-  float* h_logits_ = nullptr;       // [262144] pinned host buffer for temp/top-k/top-p sampling (1 MiB)
+  float* h_logits_ = nullptr;       // aliases h_batch_logits_[0..V-1] (0 extra alloc)
+  float* h_batch_logits_ = nullptr; // [8 * 262144] pinned host buffer for stochastic MTP verify (8 MiB RAM)
   uint8_t* h_promote_bounce_ = nullptr;  // 4 MiB pinned host bounce buffer for truly async H2D promote
 
   // CPU scratch buffers (per-expert)

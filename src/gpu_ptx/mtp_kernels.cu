@@ -345,6 +345,37 @@ __global__ void q4_0_lm_argmax_s1_kernel(const uint8_t* __restrict__ qs,
   }
 }
 
+__global__ void q4_0_lm_logits_kernel(const uint8_t* __restrict__ qs,
+                                      const __half* __restrict__ wsc,
+                                      int V,
+                                      const int8_t* __restrict__ xq,
+                                      const float* __restrict__ xd,
+                                      const int32_t* __restrict__ xs,
+                                      float* __restrict__ logits_out) {
+  constexpr int kWarps = 8;
+  constexpr int kK = 1024;
+  constexpr int kNblk = 32;
+  const int tid = threadIdx.x;
+  const int lane = tid & 31;
+  const int wid = tid >> 5;
+
+  const int4* x4 = reinterpret_cast<const int4*>(xq);
+  const int4 xlo = __ldg(x4 + 2 * lane);
+  const int4 xhi = __ldg(x4 + 2 * lane + 1);
+  const float x_d = __ldg(xd + lane);
+  const int32_t x_s = __ldg(xs + lane);
+
+  for (int r = blockIdx.x * kWarps + wid; r < V; r += gridDim.x * kWarps) {
+    const uint4* wq_row = reinterpret_cast<const uint4*>(qs + static_cast<size_t>(r) * (kK >> 1));
+    const __half* ws_row = wsc + static_cast<size_t>(r) * kNblk;
+    const uint4 qv = __ldg(wq_row + lane);
+    const __half wd = __ldg(ws_row + lane);
+    const float partial = q4_0_block_dot(qv, wd, xlo, xhi, x_d, x_s);
+    const float logit = warp_sum(partial);
+    if (lane == 0) logits_out[r] = logit;
+  }
+}
+
 __global__ void q4_0_lm_argmax_s2_kernel(const float* __restrict__ blk_val,
                                          const int32_t* __restrict__ blk_idx,
                                          const float* __restrict__ blk_lse,
@@ -466,6 +497,14 @@ void launch_q4_0_lm_head_argmax_prob(const uint8_t* d_qs, const __half* d_wsc, i
       d_qs, d_wsc, V, d_xq, d_xd, d_xs, d_blk_val, d_blk_idx, d_blk_lse);
   q4_0_lm_argmax_s2_kernel<<<1, 256, 0, s>>>(
       d_blk_val, d_blk_idx, d_blk_lse, nblk, d_out_idx, d_out_prob);
+}
+
+void launch_q4_0_lm_head_logits(const uint8_t* d_qs, const __half* d_wsc, int V, int K,
+                                const int8_t* d_xq, const float* d_xd, const int32_t* d_xs,
+                                float* d_logits_out, cudaStream_t s) {
+  (void)K;
+  constexpr int nblk = 276;
+  q4_0_lm_logits_kernel<<<nblk, 256, 0, s>>>(d_qs, d_wsc, V, d_xq, d_xd, d_xs, d_logits_out);
 }
 
 }  // namespace g4x::mtp

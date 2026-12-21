@@ -1625,9 +1625,9 @@ __device__ __forceinline__ void fitq_moe_tc_core(const uint32_t* __restrict__ st
     sm_w[wr][kt * 4 + 2] = wv.z;
     sm_w[wr][kt * 4 + 3] = wv.w;
 
-    if (BN == 64 || tid < 128) {
-      const int rr = tid >> 2;  // 0..BN-1
-      const int q4 = tid & 3;   // 0..3
+    const int q4 = tid & 3;
+#pragma unroll
+    for (int rr = tid >> 2; rr < BN; rr += 64) {
       const int xrow = sm_tok[rr];
       uint4 xv = make_uint4(0, 0, 0, 0);
       if (xrow >= 0) {
@@ -2063,6 +2063,15 @@ void launch_fitq_moe_tc_single_a8(CodeType code, bool is_gate_up,
       if (t5) fitq_moe_tc_single_kernel<true, false, 32><<<grid, 256, 0, s>>>(d_streams, d_s_row, unit, cnt, d_toks, d_x_i8, d_x_scale, d_x_sum, d_y_rot);
       else    fitq_moe_tc_single_kernel<false, false, 32><<<grid, 256, 0, s>>>(d_streams, d_s_row, unit, cnt, d_toks, d_x_i8, d_x_scale, d_x_sum, d_y_rot);
     }
+  } else if (cnt >= 96) {
+    const dim3 grid(m_blks, (cnt + 127) / 128);
+    if (is_gate_up) {
+      if (t5) fitq_moe_tc_single_kernel<true, true, 128><<<grid, 256, 0, s>>>(d_streams, d_s_row, unit, cnt, d_toks, d_x_i8, d_x_scale, d_x_sum, d_y_rot);
+      else    fitq_moe_tc_single_kernel<false, true, 128><<<grid, 256, 0, s>>>(d_streams, d_s_row, unit, cnt, d_toks, d_x_i8, d_x_scale, d_x_sum, d_y_rot);
+    } else {
+      if (t5) fitq_moe_tc_single_kernel<true, false, 128><<<grid, 256, 0, s>>>(d_streams, d_s_row, unit, cnt, d_toks, d_x_i8, d_x_scale, d_x_sum, d_y_rot);
+      else    fitq_moe_tc_single_kernel<false, false, 128><<<grid, 256, 0, s>>>(d_streams, d_s_row, unit, cnt, d_toks, d_x_i8, d_x_scale, d_x_sum, d_y_rot);
+    }
   } else {
     const dim3 grid(m_blks, (cnt + 63) / 64);
     if (is_gate_up) {
@@ -2078,29 +2087,37 @@ void launch_fitq_moe_tc_single_a8(CodeType code, bool is_gate_up,
 void launch_prefill_moe_tc_a8(const PrefillExpDesc* d_descs,
                               const PrefillTileRef* d_gu_t4_32, int n_gu4_32,
                               const PrefillTileRef* d_gu_t4_64, int n_gu4_64,
+                              const PrefillTileRef* d_gu_t4_128, int n_gu4_128,
                               const PrefillTileRef* d_gu_t5_32, int n_gu5_32,
                               const PrefillTileRef* d_gu_t5_64, int n_gu5_64,
+                              const PrefillTileRef* d_gu_t5_128, int n_gu5_128,
                               const PrefillTileRef* d_dn_t4_32, int n_dn4_32,
                               const PrefillTileRef* d_dn_t4_64, int n_dn4_64,
+                              const PrefillTileRef* d_dn_t4_128, int n_dn4_128,
                               const PrefillTileRef* d_dn_t5_32, int n_dn5_32,
                               const PrefillTileRef* d_dn_t5_64, int n_dn5_64,
+                              const PrefillTileRef* d_dn_t5_128, int n_dn5_128,
                               const int32_t* d_toks, const float* d_ws,
                               const int32_t* d_pair_to_exp, int total_pairs,
                               const int8_t* d_x_i8, const float* d_x_scale, const int32_t* d_x_sum,
                               float* d_exp_gu_rot, int8_t* d_dn_x_i8, float* d_dn_x_sc, int32_t* d_dn_x_sum,
                               float* d_moe_pair_rot, float* d_moe_sum, cudaStream_t s) {
   if (total_pairs <= 0) return;
-  if (n_gu4_32 > 0) fitq_moe_tc_grouped_kernel<false, true, 32><<<dim3(22, n_gu4_32), 256, 0, s>>>(d_descs, d_gu_t4_32, d_toks, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
-  if (n_gu4_64 > 0) fitq_moe_tc_grouped_kernel<false, true, 64><<<dim3(22, n_gu4_64), 256, 0, s>>>(d_descs, d_gu_t4_64, d_toks, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
-  if (n_gu5_32 > 0) fitq_moe_tc_grouped_kernel<true, true, 32><<<dim3(22, n_gu5_32), 256, 0, s>>>(d_descs, d_gu_t5_32, d_toks, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
-  if (n_gu5_64 > 0) fitq_moe_tc_grouped_kernel<true, true, 64><<<dim3(22, n_gu5_64), 256, 0, s>>>(d_descs, d_gu_t5_64, d_toks, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
+  if (n_gu4_32 > 0)  fitq_moe_tc_grouped_kernel<false, true, 32><<<dim3(22, n_gu4_32), 256, 0, s>>>(d_descs, d_gu_t4_32, d_toks, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
+  if (n_gu4_64 > 0)  fitq_moe_tc_grouped_kernel<false, true, 64><<<dim3(22, n_gu4_64), 256, 0, s>>>(d_descs, d_gu_t4_64, d_toks, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
+  if (n_gu4_128 > 0) fitq_moe_tc_grouped_kernel<false, true, 128><<<dim3(22, n_gu4_128), 256, 0, s>>>(d_descs, d_gu_t4_128, d_toks, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
+  if (n_gu5_32 > 0)  fitq_moe_tc_grouped_kernel<true, true, 32><<<dim3(22, n_gu5_32), 256, 0, s>>>(d_descs, d_gu_t5_32, d_toks, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
+  if (n_gu5_64 > 0)  fitq_moe_tc_grouped_kernel<true, true, 64><<<dim3(22, n_gu5_64), 256, 0, s>>>(d_descs, d_gu_t5_64, d_toks, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
+  if (n_gu5_128 > 0) fitq_moe_tc_grouped_kernel<true, true, 128><<<dim3(22, n_gu5_128), 256, 0, s>>>(d_descs, d_gu_t5_128, d_toks, d_x_i8, d_x_scale, d_x_sum, d_exp_gu_rot);
 
   prefill_exp_mid_kernel<<<total_pairs, 256, 0, s>>>(d_descs, d_pair_to_exp, d_exp_gu_rot, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum);
 
-  if (n_dn4_32 > 0) fitq_moe_tc_grouped_kernel<false, false, 32><<<dim3(44, n_dn4_32), 256, 0, s>>>(d_descs, d_dn_t4_32, d_toks, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
-  if (n_dn4_64 > 0) fitq_moe_tc_grouped_kernel<false, false, 64><<<dim3(44, n_dn4_64), 256, 0, s>>>(d_descs, d_dn_t4_64, d_toks, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
-  if (n_dn5_32 > 0) fitq_moe_tc_grouped_kernel<true, false, 32><<<dim3(44, n_dn5_32), 256, 0, s>>>(d_descs, d_dn_t5_32, d_toks, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
-  if (n_dn5_64 > 0) fitq_moe_tc_grouped_kernel<true, false, 64><<<dim3(44, n_dn5_64), 256, 0, s>>>(d_descs, d_dn_t5_64, d_toks, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
+  if (n_dn4_32 > 0)  fitq_moe_tc_grouped_kernel<false, false, 32><<<dim3(44, n_dn4_32), 256, 0, s>>>(d_descs, d_dn_t4_32, d_toks, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
+  if (n_dn4_64 > 0)  fitq_moe_tc_grouped_kernel<false, false, 64><<<dim3(44, n_dn4_64), 256, 0, s>>>(d_descs, d_dn_t4_64, d_toks, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
+  if (n_dn4_128 > 0) fitq_moe_tc_grouped_kernel<false, false, 128><<<dim3(44, n_dn4_128), 256, 0, s>>>(d_descs, d_dn_t4_128, d_toks, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
+  if (n_dn5_32 > 0)  fitq_moe_tc_grouped_kernel<true, false, 32><<<dim3(44, n_dn5_32), 256, 0, s>>>(d_descs, d_dn_t5_32, d_toks, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
+  if (n_dn5_64 > 0)  fitq_moe_tc_grouped_kernel<true, false, 64><<<dim3(44, n_dn5_64), 256, 0, s>>>(d_descs, d_dn_t5_64, d_toks, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
+  if (n_dn5_128 > 0) fitq_moe_tc_grouped_kernel<true, false, 128><<<dim3(44, n_dn5_128), 256, 0, s>>>(d_descs, d_dn_t5_128, d_toks, d_dn_x_i8, d_dn_x_sc, d_dn_x_sum, d_moe_pair_rot);
 
   prefill_exp_scatter_kernel<<<dim3(22, total_pairs), 128, 0, s>>>(d_descs, d_pair_to_exp, d_toks, d_ws, d_moe_pair_rot, d_moe_sum);
 }
