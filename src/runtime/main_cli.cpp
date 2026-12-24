@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
   int tree_depth = 6;
   int tree_mode = -1;  // -1=default linear, 1=opt-in --tree, 0=auto
   bool mtp_full_vocab = false;
+  std::string mtp_shortlist_path;
   bool raw_prompt = false;
   bool enable_thinking = false;
   bool use_prompt_lookup = false;  // Opt-in via --prompt-lookup
@@ -61,6 +62,8 @@ int main(int argc, char** argv) {
     else if (a == "--moe-topk" && i + 1 < argc) cfg.moe_topk = std::atoi(argv[++i]);
     else if (a == "--moe-wthr" && i + 1 < argc) cfg.moe_wthr = std::atof(argv[++i]);
     else if (a == "--mtp-full-vocab") mtp_full_vocab = true;
+    else if (a == "--mtp-shortlist" && i + 1 < argc) mtp_shortlist_path = argv[++i];
+    else if (a == "--no-verify-graph") cfg.verify_cuda_graph = false;
     else if (a == "--vram-q2") cfg.vram_q2 = true;
     else if (a == "--vram-mixed" && i + 1 < argc) cfg.vram_mixed_exact = std::atoi(argv[++i]);
     else if (a == "--pcie-frac" && i + 1 < argc) cfg.pcie_frac = std::atof(argv[++i]);
@@ -85,6 +88,7 @@ int main(int argc, char** argv) {
     else if (a == "--seed" && i + 1 < argc) seed = std::strtoull(argv[++i], nullptr, 10);
     else if (a == "--think") enable_thinking = true;
     else if (a == "--exact") cfg.exact_f32 = true;
+    else if (a == "--kv-fp16") cfg.kv_fp16 = true;
     else if (a == "--kv-tq") cfg.kv_tq = true;
     else if (a == "--cold-q2") cfg.cold_q2 = true;
     else if (a == "--cold-q2-thr" && i + 1 < argc) cfg.cold_q2_hobbit_thr = std::atof(argv[++i]);
@@ -104,7 +108,20 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Error: --model <dir> (or G4X_MODEL_DIR) is required.\n");
     return 1;
   }
-  if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
+  if (cfg.max_ctx < 3) {
+    std::fprintf(stderr, "Error: --ctx must allow a prompt and generation.\n");
+    return 1;
+  }
+  if (!mtp_path.empty() && (cfg.kv_fp16 || cfg.exact_f32)) {
+    std::fprintf(stderr, "Error: --mtp is incompatible with --kv-fp16 or --exact.\n");
+    return 1;
+  }
+  if (image_paths.size() > g4x::vision::kMaxImages ||
+      (!image_paths.empty() && (cfg.kv_fp16 || cfg.exact_f32))) {
+    std::fprintf(stderr, "Error: Vision accepts up to 8 images and requires --exact and --kv-fp16 disabled.\n");
+    return 1;
+  }
+  if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = g4x::DFlashDrafter::vram_reserve_mib(cfg.max_ctx);
   else if (!eagle3_dir.empty()) cfg.mtp_vram_reserve_mib = 165;
   else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = mtp_full_vocab ? 240 : 115;
   if (cfg.vram_q2 && !user_spec_k) spec_k = 6;
@@ -148,7 +165,9 @@ int main(int argc, char** argv) {
     std::vector<int32_t> shortlist;
     const std::vector<int32_t>* sl_ptr = nullptr;
     if (!mtp_full_vocab) {
-      shortlist = tok.build_ko_en_shortlist(32768);
+      shortlist = mtp_shortlist_path.empty()
+          ? tok.build_ko_en_shortlist(32768)
+          : tok.build_corpus_shortlist(mtp_shortlist_path, 32768);
       sl_ptr = &shortlist;
     }
     if (!mtp.load(mtp_path.c_str(), &err, sl_ptr)) {

@@ -295,9 +295,9 @@ __global__ void vit_bidir_attn_kernel(const float* __restrict__ q,
   }
 }
 
-__global__ void vit_gelu_mul_kernel(const float* __restrict__ gate,
+__global__ void vit_gelu_mul_kernel(const float* gate,
                                     const float* __restrict__ up,
-                                    int n, float* __restrict__ out) {
+                                    int n, float* out) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = gelu_tanh_f(gate[i]) * up[i];
 }

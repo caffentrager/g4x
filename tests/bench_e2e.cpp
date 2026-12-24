@@ -40,6 +40,7 @@ int main(int argc, char** argv) {
   int tree_depth = 6;
   int tree_mode = -1;  // bench_e2e is greedy: default linear (-1), opt-in --tree (1)
   bool mtp_full_vocab = false;
+  std::string mtp_shortlist_path;
   int gen_limit = 128;
   bool check_mtp_parity = false;
   bool use_prompt_lookup = false;  // Opt-in via --prompt-lookup (beats MTP only on copy-heavy edits)
@@ -67,6 +68,8 @@ int main(int argc, char** argv) {
     else if (a == "--moe-topk" && i + 1 < argc) cfg.moe_topk = std::atoi(argv[++i]);
     else if (a == "--moe-wthr" && i + 1 < argc) cfg.moe_wthr = std::atof(argv[++i]);
     else if (a == "--mtp-full-vocab") mtp_full_vocab = true;
+    else if (a == "--mtp-shortlist" && i + 1 < argc) mtp_shortlist_path = argv[++i];
+    else if (a == "--no-verify-graph") cfg.verify_cuda_graph = false;
     else if (a == "--vram-q2") cfg.vram_q2 = true;
     else if (a == "--vram-mixed" && i + 1 < argc) cfg.vram_mixed_exact = std::atoi(argv[++i]);
     else if (a == "--pcie-frac" && i + 1 < argc) cfg.pcie_frac = std::atof(argv[++i]);
@@ -104,7 +107,15 @@ int main(int argc, char** argv) {
     cfg.expert_profile_readonly = false;
     cfg.reset_expert_profile = true;
   }
-  if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
+  if (cfg.max_ctx < 3) {
+    std::fprintf(stderr, "Error: --ctx must allow a prompt and generation.\n");
+    return 1;
+  }
+  if (!mtp_path.empty() && (cfg.kv_fp16 || cfg.exact_f32)) {
+    std::fprintf(stderr, "Error: --mtp is incompatible with --kv-fp16 or --exact.\n");
+    return 1;
+  }
+  if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = g4x::DFlashDrafter::vram_reserve_mib(cfg.max_ctx);
   else if (!eagle3_dir.empty()) cfg.mtp_vram_reserve_mib = 165;
   else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = mtp_full_vocab ? 240 : 115;
   if (cfg.vram_q2 && !user_spec_k) spec_k = 6;
@@ -145,7 +156,9 @@ int main(int argc, char** argv) {
     std::vector<int32_t> shortlist;
     const std::vector<int32_t>* sl_ptr = nullptr;
     if (!mtp_full_vocab) {
-      shortlist = tok.build_ko_en_shortlist(32768);
+      shortlist = mtp_shortlist_path.empty()
+          ? tok.build_ko_en_shortlist(32768)
+          : tok.build_corpus_shortlist(mtp_shortlist_path, 32768);
       sl_ptr = &shortlist;
     }
     if (!mtp.load(mtp_path.c_str(), &err, sl_ptr)) {
@@ -585,7 +598,8 @@ int main(int argc, char** argv) {
       std::printf("[%s PARITY %-9s] prefix_match=%d/%zu (dft=%zu ref=%zu) %s\n",
                   ptag, bp.name, match, ref_gen.size(), mg.size(), ref_gen.size(), ok ? "EXACT" : "DIFF");
     }
-    std::printf("=== %s PARITY: %d/5 EXACT ===\n", ptag, exact_prompts);
+    std::printf("=== %s PARITY: %d/%zu EXACT ===\n", ptag, exact_prompts, idx);
+    if (static_cast<size_t>(exact_prompts) != idx) return 1;
   }
   return 0;
 }

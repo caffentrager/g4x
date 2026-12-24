@@ -37,7 +37,7 @@ class GgufFile {
   void close();
 
   const GgufTensor* find(const std::string& name) const;
-  const uint8_t* tensor_ptr(const GgufTensor& t) const { return base_ + data_start_ + t.offset; }
+  const uint8_t* tensor_ptr(const GgufTensor& t) const;
 
  private:
   int fd_ = -1;

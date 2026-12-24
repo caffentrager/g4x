@@ -372,6 +372,16 @@ void DFlashDrafter::unload() {
   kv_len_ = 0;
 }
 
+int DFlashDrafter::vram_reserve_mib(int max_ctx) {
+  // Four fixed SWA rings and one full-context layer, with FP16 scales.
+  const size_t cap = static_cast<size_t>(std::max(2048, max_ctx));
+  auto kv_bytes = [](size_t n) {
+    return 2 * (align64(n * kKvDim) + align64(n * kNumKv * sizeof(__half)));
+  };
+  const size_t kv = 4 * kv_bytes(kSwaKvCap) + kv_bytes(cap);
+  return 320 + static_cast<int>((kv + (1ULL << 20) - 1) >> 20);
+}
+
 bool DFlashDrafter::load(const std::string& model_dir, int max_ctx, bool rebuild_q4, std::string* err) {
   unload();
   const auto t0 = std::chrono::steady_clock::now();
@@ -379,20 +389,28 @@ bool DFlashDrafter::load(const std::string& model_dir, int max_ctx, bool rebuild
 
   // Parse config.json for target_layer_ids
   std::ifstream cf(model_dir + "/config.json");
-  if (cf) {
-    const std::string cs((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
-    json_min::Value cv;
-    std::string jerr;
-    if (json_min::Parser(cs).parse(cv, &jerr)) {
-      const auto* dc = cv.find("dflash_config");
-      const auto* tl = dc ? dc->find("target_layer_ids") : nullptr;
-      if (tl && tl->is_array()) {
-        target_layer_ids_.clear();
-        for (const auto& id : tl->arr_val) {
-          target_layer_ids_.push_back(static_cast<int>(id.int_val));
-        }
-      }
+  if (!cf) {
+    if (err) *err = "dflash: cannot open config.json";
+    return false;
+  }
+  const std::string cs((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+  json_min::Value cv;
+  if (!json_min::parse(cs, cv, err)) return false;
+  const auto* dc = cv.find("dflash_config");
+  const auto* tl = dc ? dc->find("target_layer_ids") : nullptr;
+  if (!tl || !tl->is_array() || tl->arr_val.size() != 6) {
+    if (err) *err = "dflash: expected exactly 6 target_layer_ids";
+    return false;
+  }
+  target_layer_ids_.clear();
+  bool seen[spec::kNumLayers] = {};
+  for (const auto& id : tl->arr_val) {
+    if (!id.is_int() || id.int_val < 0 || id.int_val >= spec::kNumLayers || seen[id.int_val]) {
+      if (err) *err = "dflash: invalid or duplicate target layer";
+      return false;
     }
+    seen[id.int_val] = true;
+    target_layer_ids_.push_back(static_cast<int>(id.int_val));
   }
 
   std::vector<uint8_t> blob;

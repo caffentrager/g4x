@@ -9,6 +9,7 @@
 
 namespace g4x::vision {
 
+inline constexpr size_t kMaxImages = 8;
 inline constexpr int kVitLayers = 27;
 inline constexpr int kVitDim = 1152;
 inline constexpr int kVitFfn = 4304;

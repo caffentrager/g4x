@@ -18,6 +18,11 @@
 namespace g4x::vision {
 namespace {
 
+constexpr int kMaxPixels = 16'000'000;
+bool valid_dimensions(uint64_t w, uint64_t h) {
+  return w && h && w <= kMaxPixels / h;
+}
+
 struct RgbImage {
   int w = 0;
   int h = 0;
@@ -42,17 +47,20 @@ bool load_ppm_mem(const uint8_t* data, size_t len, RgbImage& img) {
     skip_ws();
     int v = 0;
     while (i < len && data[i] >= '0' && data[i] <= '9') {
-      v = v * 10 + (data[i++] - '0');
+      const int digit = data[i++] - '0';
+      if (v > (kMaxPixels - digit) / 10) return -1;
+      v = v * 10 + digit;
     }
     return v;
   };
   const int w = read_int();
   const int h = read_int();
   const int maxv = read_int();
-  if (w <= 0 || h <= 0 || maxv != 255 || i >= len) return false;
-  ++i;  // single whitespace byte
+  if (w <= 0 || h <= 0 || !valid_dimensions(w, h) || maxv != 255 || i >= len ||
+      (data[i] != ' ' && data[i] != '\t' && data[i] != '\r' && data[i] != '\n')) return false;
+  if (data[i++] == '\r' && i < len && data[i] == '\n') ++i;
   const size_t need = static_cast<size_t>(w) * h * 3;
-  if (i + need > len) return false;
+  if (need > len - i) return false;
   img.w = w;
   img.h = h;
   img.rgb.assign(data + i, data + i + need);
@@ -64,6 +72,10 @@ bool load_png_mem(const uint8_t* data, size_t len, RgbImage& img) {
   png_image pi{};
   pi.version = PNG_IMAGE_VERSION;
   if (!png_image_begin_read_from_memory(&pi, data, len)) return false;
+  if (!valid_dimensions(pi.width, pi.height)) {
+    png_image_free(&pi);
+    return false;
+  }
   pi.format = PNG_FORMAT_RGB;
   img.w = static_cast<int>(pi.width);
   img.h = static_cast<int>(pi.height);
@@ -95,7 +107,8 @@ bool load_jpeg_mem(const uint8_t* data, size_t len, RgbImage& img) {
   }
   jpeg_create_decompress(&cinfo);
   jpeg_mem_src(&cinfo, const_cast<unsigned char*>(data), static_cast<unsigned long>(len));
-  if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+  if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK ||
+      !valid_dimensions(cinfo.image_width, cinfo.image_height)) {
     jpeg_destroy_decompress(&cinfo);
     return false;
   }
@@ -118,7 +131,7 @@ bool decode_image_mem(const uint8_t* data, size_t len, RgbImage& img, std::strin
   if (load_png_mem(data, len, img)) return true;
   if (load_jpeg_mem(data, len, img)) return true;
   if (load_ppm_mem(data, len, img)) return true;
-  if (err) *err = "vision: unsupported or corrupt image (expected PNG, JPEG, or PPM P6)";
+  if (err) *err = "vision: invalid image (expected PNG, JPEG or PPM P6 up to 16M pixels)";
   return false;
 }
 
@@ -135,8 +148,8 @@ void choose_target_size(int orig_w, int orig_h, int& out_w, int& out_h) {
     else break;
   }
   // Ensure side lengths stay well within position_embedding_size
-  tw = std::min(tw, kVitPosSize * kVitPatch);
-  th = std::min(th, kVitPosSize * kVitPatch);
+  tw = std::min(tw, (kVitPosSize / kVitPool) * kUnit);
+  th = std::min(th, (kVitPosSize / kVitPool) * kUnit);
   out_w = tw;
   out_h = th;
 }
@@ -243,7 +256,19 @@ bool run_vision_tower(const FitqFile& ff, const RgbImage& img, VisionResult& out
     if (s) cudaStreamDestroy(s);
   };
 
-  auto upload_int8row = [&](const TensorRecord& r, uint8_t* du8, uint16_t* dsc) -> bool {
+  auto upload_bf16 = [&](const TensorRecord& r, uint16_t* dst, size_t elems) {
+    if (!r.has_data || r.dtype != ExactDtype::BF16 || r.data.nbytes != elems * sizeof(uint16_t)) {
+      if (err) *err = "vision: invalid BF16 tensor " + r.name;
+      return false;
+    }
+    return cuda_ok(cudaMemcpyAsync(dst, ff.part_ptr(r.data), r.data.nbytes, cudaMemcpyHostToDevice, s),
+                   r.name.c_str(), err);
+  };
+  auto upload_int8row = [&](const TensorRecord& r, uint8_t* du8, uint16_t* dsc, int rows, int cols) {
+    if (r.kind != StorageKind::Int8Row || r.shape[0] != rows || r.shape[1] != cols) {
+      if (err) *err = "vision: invalid int8row tensor " + r.name;
+      return false;
+    }
     return cuda_ok(cudaMemcpyAsync(du8, ff.part_ptr(r.u8), r.u8.nbytes, cudaMemcpyHostToDevice, s), "H2D u8", err) &&
            cuda_ok(cudaMemcpyAsync(dsc, ff.part_ptr(r.scale), r.scale.nbytes, cudaMemcpyHostToDevice, s), "H2D sc", err);
   };
@@ -274,7 +299,7 @@ bool run_vision_tower(const FitqFile& ff, const RgbImage& img, VisionResult& out
   uint16_t* d_kn = static_cast<uint16_t*>(dalloc(kVitHeadDim * sizeof(uint16_t)));
   uint16_t* d_sb = static_cast<uint16_t*>(dalloc(kVitDim * sizeof(uint16_t)));
   uint16_t* d_ss = static_cast<uint16_t*>(dalloc(kVitDim * sizeof(uint16_t)));
-  uint16_t* d_pos = static_cast<uint16_t*>(dalloc(r_pos_tbl->data.nbytes));
+  uint16_t* d_pos = static_cast<uint16_t*>(dalloc(2ULL * kVitPosSize * kVitDim * sizeof(uint16_t)));
 
   if (!d_patch || !d_x || !d_norm || !d_q || !d_k || !d_v || !d_attn || !d_gate || !d_up ||
       !d_soft || !d_out || !d_wu8 || !d_wsc || !d_nw || !d_qn || !d_kn || !d_sb || !d_ss || !d_pos) {
@@ -285,8 +310,8 @@ bool run_vision_tower(const FitqFile& ff, const RgbImage& img, VisionResult& out
 
   // 1. Patch embedding + 2D learned position embeddings
   if (!cuda_ok(cudaMemcpyAsync(d_patch, patches.data(), patches.size() * sizeof(float), cudaMemcpyHostToDevice, s), "H2D patch", err) ||
-      !upload_int8row(*r_in_proj, d_wu8, d_wsc) ||
-      !cuda_ok(cudaMemcpyAsync(d_pos, ff.part_ptr(r_pos_tbl->data), r_pos_tbl->data.nbytes, cudaMemcpyHostToDevice, s), "H2D pos", err)) {
+      !upload_int8row(*r_in_proj, d_wu8, d_wsc, kVitDim, kVitPatch * kVitPatch * 3) ||
+      !upload_bf16(*r_pos_tbl, d_pos, 2ULL * kVitPosSize * kVitDim)) {
     cleanup();
     return false;
   }
@@ -317,49 +342,49 @@ bool run_vision_tower(const FitqFile& ff, const RgbImage& img, VisionResult& out
     }
 
     // Input norm
-    cudaMemcpyAsync(d_nw, ff.part_ptr(r_in_ln->data), r_in_ln->data.nbytes, cudaMemcpyHostToDevice, s);
+    if (!upload_bf16(*r_in_ln, d_nw, kVitDim)) { cleanup(); return false; }
     gpu::launch_vit_rms_norm(d_x, d_nw, N_p, kVitDim, kVitEps, d_norm, s);
 
     // Q, K, V projections
-    upload_int8row(*r_qp, d_wu8, d_wsc);
+    if (!upload_int8row(*r_qp, d_wu8, d_wsc, kVitDim, kVitDim)) { cleanup(); return false; }
     gpu::launch_vit_int8row_mm(d_wu8, d_wsc, kVitDim, kVitDim, N_p, d_norm, d_q, s);
-    upload_int8row(*r_kp, d_wu8, d_wsc);
+    if (!upload_int8row(*r_kp, d_wu8, d_wsc, kVitDim, kVitDim)) { cleanup(); return false; }
     gpu::launch_vit_int8row_mm(d_wu8, d_wsc, kVitDim, kVitDim, N_p, d_norm, d_k, s);
-    upload_int8row(*r_vp, d_wu8, d_wsc);
+    if (!upload_int8row(*r_vp, d_wu8, d_wsc, kVitDim, kVitDim)) { cleanup(); return false; }
     gpu::launch_vit_int8row_mm(d_wu8, d_wsc, kVitDim, kVitDim, N_p, d_norm, d_v, s);
 
     // QK norm + V unit norm + 2D Neox RoPE
-    cudaMemcpyAsync(d_qn, ff.part_ptr(r_qnorm->data), r_qnorm->data.nbytes, cudaMemcpyHostToDevice, s);
-    cudaMemcpyAsync(d_kn, ff.part_ptr(r_knorm->data), r_knorm->data.nbytes, cudaMemcpyHostToDevice, s);
+    if (!upload_bf16(*r_qnorm, d_qn, kVitHeadDim)) { cleanup(); return false; }
+    if (!upload_bf16(*r_knorm, d_kn, kVitHeadDim)) { cleanup(); return false; }
     gpu::launch_vit_qkv_norm_rope2d(d_q, d_k, d_v, d_qn, d_kn, n_px, n_py, kVitHeads, kVitHeadDim,
                                     kVitRopeTheta, kVitEps, s);
 
     // Bidirectional unscaled attention -> O proj -> post_attn norm + residual
     gpu::launch_vit_bidir_attn(d_q, d_k, d_v, N_p, kVitHeads, kVitHeadDim, d_attn, s);
-    upload_int8row(*r_op, d_wu8, d_wsc);
+    if (!upload_int8row(*r_op, d_wu8, d_wsc, kVitDim, kVitDim)) { cleanup(); return false; }
     gpu::launch_vit_int8row_mm(d_wu8, d_wsc, kVitDim, kVitDim, N_p, d_attn, d_norm, s);
-    cudaMemcpyAsync(d_nw, ff.part_ptr(r_post_a->data), r_post_a->data.nbytes, cudaMemcpyHostToDevice, s);
+    if (!upload_bf16(*r_post_a, d_nw, kVitDim)) { cleanup(); return false; }
     gpu::launch_vit_res_add_norm(d_x, d_norm, d_nw, N_p, kVitDim, kVitEps, s);
 
     // Pre-FFN norm -> gate/up -> gelu_mul -> down -> post_ffn norm + residual
-    cudaMemcpyAsync(d_nw, ff.part_ptr(r_pre_f->data), r_pre_f->data.nbytes, cudaMemcpyHostToDevice, s);
+    if (!upload_bf16(*r_pre_f, d_nw, kVitDim)) { cleanup(); return false; }
     gpu::launch_vit_rms_norm(d_x, d_nw, N_p, kVitDim, kVitEps, d_norm, s);
-    upload_int8row(*r_gp, d_wu8, d_wsc);
+    if (!upload_int8row(*r_gp, d_wu8, d_wsc, kVitFfn, kVitDim)) { cleanup(); return false; }
     gpu::launch_vit_int8row_mm(d_wu8, d_wsc, kVitFfn, kVitDim, N_p, d_norm, d_gate, s);
-    upload_int8row(*r_up, d_wu8, d_wsc);
+    if (!upload_int8row(*r_up, d_wu8, d_wsc, kVitFfn, kVitDim)) { cleanup(); return false; }
     gpu::launch_vit_int8row_mm(d_wu8, d_wsc, kVitFfn, kVitDim, N_p, d_norm, d_up, s);
     gpu::launch_vit_gelu_mul(d_gate, d_up, N_p * kVitFfn, d_gate, s);
-    upload_int8row(*r_dp, d_wu8, d_wsc);
+    if (!upload_int8row(*r_dp, d_wu8, d_wsc, kVitDim, kVitFfn)) { cleanup(); return false; }
     gpu::launch_vit_int8row_mm(d_wu8, d_wsc, kVitDim, kVitFfn, N_p, d_gate, d_norm, s);
-    cudaMemcpyAsync(d_nw, ff.part_ptr(r_post_f->data), r_post_f->data.nbytes, cudaMemcpyHostToDevice, s);
+    if (!upload_bf16(*r_post_f, d_nw, kVitDim)) { cleanup(); return false; }
     gpu::launch_vit_res_add_norm(d_x, d_norm, d_nw, N_p, kVitDim, kVitEps, s);
   }
 
   // 3. 3x3 average pool * sqrt(1152) -> FP32 standardize -> unit RMSNorm -> embed_vision projection
-  cudaMemcpyAsync(d_sb, ff.part_ptr(r_std_bias->data), r_std_bias->data.nbytes, cudaMemcpyHostToDevice, s);
-  cudaMemcpyAsync(d_ss, ff.part_ptr(r_std_scale->data), r_std_scale->data.nbytes, cudaMemcpyHostToDevice, s);
+  if (!upload_bf16(*r_std_bias, d_sb, kVitDim)) { cleanup(); return false; }
+  if (!upload_bf16(*r_std_scale, d_ss, kVitDim)) { cleanup(); return false; }
   gpu::launch_vit_pool_std_norm(d_x, n_px, n_py, kVitDim, kVitPool, d_sb, d_ss, kVitEps, d_soft, s);
-  upload_int8row(*r_mm_proj, d_wu8, d_wsc);
+  if (!upload_int8row(*r_mm_proj, d_wu8, d_wsc, spec::kHiddenSize, kVitDim)) { cleanup(); return false; }
   gpu::launch_vit_int8row_mm(d_wu8, d_wsc, spec::kHiddenSize, kVitDim, N_soft, d_soft, d_out, s);
 
   out.emb_2816.resize(static_cast<size_t>(N_soft) * spec::kHiddenSize);
@@ -388,12 +413,16 @@ bool decode_base64(const std::string& in, std::vector<uint8_t>& out) {
   };
   out.clear();
   out.reserve((in.size() * 3) / 4);
-  int val = 0, bits = -8;
+  uint32_t val = 0;
+  int bits = -8, padding = 0;
   for (unsigned char c : in) {
     if (c == ' ' || c == '\n' || c == '\r' || c == '\t') continue;
     const int8_t d = kLut[c];
-    if (d == -2) break;  // '=' padding
-    if (d < 0) return false;
+    if (d == -2) {
+      if (++padding > 2) return false;
+      continue;
+    }
+    if (padding || d < 0) return false;
     val = (val << 6) | d;
     bits += 6;
     if (bits >= 0) {
@@ -401,7 +430,7 @@ bool decode_base64(const std::string& in, std::vector<uint8_t>& out) {
       bits -= 8;
     }
   }
-  return true;
+  return !out.empty() && bits != -2 && (!padding || bits == -8 + 2 * padding);
 }
 
 bool encode_image_bytes(const FitqFile& ff, const uint8_t* data, size_t len,

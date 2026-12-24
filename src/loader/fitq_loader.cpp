@@ -78,6 +78,33 @@ ExactDtype parse_exact_dtype(std::string_view s) {
   return ExactDtype::Unknown;
 }
 
+// Validate the sizes consumed by the CPU decoders and GPU upload paths
+// independently of whether each individual span fits in the mapping.
+bool valid_parts(const TensorRecord& r) {
+  if (r.kind == StorageKind::Exact && r.dtype == ExactDtype::BF16) {
+    uint64_t remaining = r.data.nbytes / sizeof(uint16_t);
+    for (int d = 0; d < r.ndim; ++d) {
+      if (r.shape[d] <= 0) return false;
+      remaining /= r.shape[d];
+    }
+    return r.has_data && remaining >= 1;
+  }
+  if (r.kind != StorageKind::Packed && r.kind != StorageKind::Plain8 &&
+      r.kind != StorageKind::Int8Row) return true;
+  if (r.ndim != 2 || r.shape[0] <= 0 || r.shape[1] <= 0 ||
+      r.shape[0] > INT32_MAX || r.shape[1] > INT32_MAX) return false;
+  const uint64_t m = r.shape[0], k = r.shape[1];
+  if (r.has_out_signs && r.out_signs.nbytes != ((m + 31) / 32) * 4) return false;
+  if (r.kind == StorageKind::Int8Row) {
+    return r.has_u8 && r.u8.nbytes == m * k && r.has_scale && r.scale.nbytes == 2 * m;
+  }
+  if (!r.has_s_row || r.s_row.nbytes != 2 * m) return false;
+  if (r.kind == StorageKind::Plain8) return r.has_u8 && r.u8.nbytes == m * k;
+  const auto* cs = code_spec(r.code);
+  return cs && r.has_streams && m % 16 == 0 && k % 16 == 0 &&
+         r.streams.nbytes == (m / 16) * (k / 16) * cs->W * sizeof(uint32_t);
+}
+
 bool parse_span(const json_min::Value& v, PartSpan& out) {
   if (!v.is_array() || v.arr_val.size() != 2) return false;
   if (!v.arr_val[0].is_int() || !v.arr_val[1].is_int()) return false;
@@ -360,6 +387,11 @@ bool FitqFile::open(const char* path, std::string* err) {
         set_err(err, "fitq: part span out of bounds");
         return false;
       }
+    }
+    if (!valid_parts(rec) || by_name_.count(name)) {
+      close();
+      if (err) *err = "fitq: invalid tensor layout or duplicate name: " + name;
+      return false;
     }
     const size_t idx = records_.size();
     by_name_.emplace(rec.name, idx);

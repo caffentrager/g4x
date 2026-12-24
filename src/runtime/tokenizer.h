@@ -26,6 +26,10 @@ class Tokenizer {
   // ALL Hangul syllable/jamo tokens, common Korean punctuation, and ascending pure-ASCII tokens.
   std::vector<int32_t> build_ko_en_shortlist(int target_size = 32768) const;
 
+  // Phase 16: Build corpus-ranked FR-Spec shortlist from either a G4X_SHORTLIST_V1 token-ID file
+  // or a raw UTF-8 text corpus (preserving all special/Hangul/KO-punct/1-2 char ASCII tokens first).
+  std::vector<int32_t> build_corpus_shortlist(const std::string& path, int target_size = 32768) const;
+
   size_t vocab_size() const { return id_to_tok_.size(); }
   int32_t bos_id() const { return bos_id_; }
   int32_t eos_id() const { return eos_id_; }

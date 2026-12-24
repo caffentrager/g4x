@@ -454,11 +454,12 @@ __global__ void gqa_attn_tq4_swa_kernel(
   float m_w = -FLT_MAX;
   float l_w = 0.0f;
 
-  int kv_end = kv_end_fixed ? kv_end0 : (d_tree_mask ? (kv_end0 + tree_R - 1) : (kv_end0 + row));
+  const int query_pos = kv_end0 + row;
+  int kv_end = kv_end_fixed ? kv_end0 : (d_tree_mask ? (kv_end0 + tree_R - 1) : query_pos);
   if (!d_tree_mask && !kv_end_fixed && bidir_end > bidir_start && kv_end >= bidir_start && kv_end < bidir_end) {
     kv_end = bidir_end - 1;
   }
-  const int my_pos = (d_tree_mask && d_tree_pos) ? d_tree_pos[row] : kv_end;
+  const int my_pos = (d_tree_mask && d_tree_pos) ? d_tree_pos[row] : query_pos;
   const uint16_t my_mask = d_tree_mask ? d_tree_mask[row] : 0u;
   const int t_start = (window > 0 && my_pos >= window) ? (my_pos - window + 1) : 0;
   const int n_tok = kv_end - t_start + 1;

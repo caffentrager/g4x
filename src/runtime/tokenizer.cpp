@@ -1,6 +1,8 @@
 #include "runtime/tokenizer.h"
 
 #include <algorithm>
+#include <charconv>
+#include "g4x/spec.h"
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -69,10 +71,15 @@ std::string Tokenizer::replace_all(std::string_view s, std::string_view from, st
 bool Tokenizer::load(const char* path, std::string* err) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) {
+    std::fprintf(stderr, "[g4x] Warning: cannot open tokenizer %s\n", path);
     if (err) *err = "tokenizer: cannot open file";
     return false;
   }
   const auto sz = in.tellg();
+  if (sz <= 0) {
+    if (err) *err = "tokenizer: invalid file size";
+    return false;
+  }
   in.seekg(0, std::ios::beg);
   std::string buf(static_cast<size_t>(sz), '\0');
   if (!in.read(buf.data(), sz)) {
@@ -80,6 +87,7 @@ bool Tokenizer::load(const char* path, std::string* err) {
     return false;
   }
 
+  if (buf.compare(0, 3, "\xEF\xBB\xBF") == 0) buf.erase(0, 3);
   json_min::Value root;
   if (!json_min::parse(buf, root, err)) return false;
   const auto* model = root.find("model");
@@ -95,13 +103,26 @@ bool Tokenizer::load(const char* path, std::string* err) {
 
   int32_t max_id = -1;
   for (const auto& [tok, val] : vocab->obj_val) {
-    if (val.is_int() && val.int_val > max_id) max_id = static_cast<int32_t>(val.int_val);
+    if (!val.is_int() || val.int_val < 0 || val.int_val >= spec::kVocabSize) {
+      if (err) *err = "tokenizer: invalid vocabulary ID";
+      return false;
+    }
+    max_id = std::max(max_id, static_cast<int32_t>(val.int_val));
   }
-  if (const auto* added = root.find("added_tokens"); added && added->is_array()) {
+  if (const auto* added = root.find("added_tokens")) {
+    if (!added->is_array()) {
+      if (err) *err = "tokenizer: invalid added_tokens";
+      return false;
+    }
     for (const auto& ent : added->arr_val) {
-      if (const auto* idv = ent.find("id"); idv && idv->is_int() && idv->int_val > max_id) {
-        max_id = static_cast<int32_t>(idv->int_val);
+      const auto* id = ent.find("id");
+      const auto* content = ent.find("content");
+      if (!id || !id->is_int() || id->int_val < 0 || id->int_val >= spec::kVocabSize ||
+          !content || !content->is_string() || content->str_val.empty()) {
+        if (err) *err = "tokenizer: invalid added token or ID";
+        return false;
       }
+      max_id = std::max(max_id, static_cast<int32_t>(id->int_val));
     }
   }
   if (max_id < 0) {
@@ -322,12 +343,21 @@ bool is_common_ko_punct_cp(uint32_t cp) {
     case 0x00B7u:  // '·' middle dot
     case 0x2013u: case 0x2014u: case 0x2018u: case 0x2019u:
     case 0x201Cu: case 0x201Du: case 0x2026u:
-    case 0x2190u: case 0x2192u: case 0x2194u:
+    case 0x203Bu: case 0x203Cu: case 0x2049u:  // ※ ‼ ⁉
+    case 0x2190u: case 0x2191u: case 0x2192u: case 0x2193u: case 0x2194u:
+    case 0x2600u: case 0x2605u: case 0x2606u:  // ☀ ★ ☆
+    case 0x2661u: case 0x2665u: case 0x266Au: case 0x266Bu:  // ♡ ♥ ♪ ♫
+    case 0x2728u: case 0x2753u: case 0x2757u: case 0x2764u:  // ✨ ❓ ❗ ❤
     case 0x3001u: case 0x3002u: case 0x3008u: case 0x3009u:
     case 0x300Au: case 0x300Bu: case 0x300Cu: case 0x300Du:
     case 0x300Eu: case 0x300Fu: case 0x3010u: case 0x3011u:
+    case 0xFE0Fu:  // VS16 emoji variation selector
     case 0xFF01u: case 0xFF08u: case 0xFF09u: case 0xFF0Cu:
     case 0xFF1Au: case 0xFF1Bu: case 0xFF1Fu: case 0xFF5Eu:
+    case 0x1F319u:  // 🌙
+    case 0x1F4A2u: case 0x1F4A6u: case 0x1F4A7u:  // 💢 💦 💧
+    case 0x1F525u:  // 🔥
+    case 0x1F60Au: case 0x1F62Du: case 0x1F633u: case 0x1F97Au:  // 😊 😭 😳 🥺
       return true;
     default:
       return false;
@@ -449,6 +479,149 @@ std::vector<int32_t> Tokenizer::build_ko_en_shortlist(int target_size) const {
   }
 
   // 4. Fill any remaining slots in ascending token ID order (still frequency-ordered in SentencePiece).
+  for (int id = 1024; id < V && count < target_size; ++id) {
+    if (!keep[static_cast<size_t>(id)]) mark(id);
+  }
+
+  std::vector<int32_t> out;
+  out.reserve(static_cast<size_t>(count));
+  for (int id = 0; id < V; ++id) {
+    if (keep[static_cast<size_t>(id)]) out.push_back(id);
+  }
+  return out;
+}
+
+std::vector<int32_t> Tokenizer::build_corpus_shortlist(const std::string& path, int target_size) const {
+  const int V = static_cast<int>(id_to_tok_.size());
+  if (target_size <= 0 || target_size >= V) return build_ko_en_shortlist(target_size);
+
+  std::ifstream ifs(path);
+  if (!ifs) {
+    std::fprintf(stderr, "[g4x] Warning: cannot open shortlist %s, using built-in shortlist\n", path.c_str());
+    return build_ko_en_shortlist(target_size);
+  }
+  auto trim = [](std::string_view line) {
+    const size_t begin = line.find_first_not_of("\r\n\t ");
+    if (begin == std::string_view::npos) return std::string_view{};
+    return line.substr(begin, line.find_last_not_of("\r\n\t ") - begin + 1);
+  };
+
+  std::vector<int32_t> ranked_ids;
+  std::string first_line;
+  if (std::getline(ifs, first_line)) {
+    if (first_line.compare(0, 3, "\xEF\xBB\xBF") == 0) first_line.erase(0, 3);
+    if (trim(first_line) == "G4X_SHORTLIST_V1") {
+      std::string line;
+      while (std::getline(ifs, line)) {
+        const auto field = trim(line);
+        if (field.empty() || field.front() == '#') continue;
+        int32_t tid = -1;
+        const auto end = field.data() + field.size();
+        const auto parsed = std::from_chars(field.data(), end, tid);
+        if (parsed.ec == std::errc{} && parsed.ptr == end &&
+            tid >= 0 && tid < std::min(V, spec::kVocabSize)) {
+          ranked_ids.push_back(tid);
+        }
+      }
+    } else {
+      std::ostringstream ss;
+      ss << first_line << '\n' << ifs.rdbuf();
+      const auto ids = encode(ss.str(), false);
+      std::unordered_map<int32_t, uint32_t> freq;
+      for (int32_t id : ids) freq[id] += 1u;
+      ranked_ids.reserve(freq.size());
+      for (const auto& [id, cnt] : freq) {
+        (void)cnt;
+        ranked_ids.push_back(id);
+      }
+      std::sort(ranked_ids.begin(), ranked_ids.end(), [&](int32_t a, int32_t b) {
+        const uint32_t fa = freq[a], fb = freq[b];
+        if (fa != fb) return fa > fb;
+        return a < b;
+      });
+    }
+  }
+
+  std::vector<uint8_t> keep(static_cast<size_t>(V), 0);
+  int count = 0;
+  auto mark = [&](int32_t id) {
+    if (id >= 0 && id < V && !keep[static_cast<size_t>(id)]) {
+      keep[static_cast<size_t>(id)] = 1;
+      ++count;
+    }
+  };
+
+  // (a) Special / low / byte tokens (<1024) + added tokens.
+  for (int id = 0; id < std::min(V, 1024); ++id) mark(id);
+  for (const auto& [s, id] : added_tokens_) {
+    (void)s;
+    mark(id);
+  }
+  mark(bos_id_);
+  mark(eos_id_);
+  mark(unk_id_);
+  mark(turn_end_id_);
+
+  // (b) All 1-2 char ASCII / SentencePiece-space tokens.
+  for (int id = 1024; id < V && count < target_size; ++id) {
+    const std::string& tok = id_to_tok_[static_cast<size_t>(id)];
+    if (tok.empty()) continue;
+    int n_cp = 0;
+    bool ok = true;
+    size_t pos = 0;
+    while (pos < tok.size()) {
+      uint32_t cp = 0;
+      decode_utf8_cp(tok, pos, cp);
+      if (!(cp < 0x80u || cp == 0x2581u)) { ok = false; break; }
+      if (++n_cp > 2) { ok = false; break; }
+    }
+    if (ok && n_cp >= 1 && n_cp <= 2) mark(id);
+  }
+
+  // (c) All Hangul syllable/jamo + Korean punctuation & RP symbol tokens.
+  for (int id = 1024; id < V && count < target_size; ++id) {
+    if (keep[static_cast<size_t>(id)]) continue;
+    const std::string& tok = id_to_tok_[static_cast<size_t>(id)];
+    if (tok.empty()) continue;
+    bool has_hangul = false;
+    bool has_ko_punct = false;
+    bool ascii_or_ko_punct = true;
+    size_t pos = 0;
+    while (pos < tok.size()) {
+      uint32_t cp = 0;
+      decode_utf8_cp(tok, pos, cp);
+      if (is_hangul_codepoint(cp)) {
+        has_hangul = true;
+      } else if (cp == 0x2581u || cp < 0x80u) {
+      } else if (is_common_ko_punct_cp(cp)) {
+        has_ko_punct = true;
+      } else {
+        ascii_or_ko_punct = false;
+      }
+    }
+    if (has_hangul || (has_ko_punct && ascii_or_ko_punct)) mark(id);
+  }
+
+  // (d) Corpus-ranked token IDs.
+  for (int32_t id : ranked_ids) {
+    if (count >= target_size) break;
+    mark(id);
+  }
+
+  // (e) Fill remaining slots with ascending pure-ASCII tokens, then any remaining IDs.
+  for (int id = 1024; id < V && count < target_size; ++id) {
+    if (keep[static_cast<size_t>(id)]) continue;
+    const std::string& tok = id_to_tok_[static_cast<size_t>(id)];
+    if (tok.empty()) continue;
+    bool pure_ascii_sp = true;
+    size_t pos = 0;
+    while (pos < tok.size()) {
+      uint32_t cp = 0;
+      decode_utf8_cp(tok, pos, cp);
+      if (!(cp < 0x80u || cp == 0x2581u)) { pure_ascii_sp = false; break; }
+    }
+    if (pure_ascii_sp) mark(id);
+  }
   for (int id = 1024; id < V && count < target_size; ++id) {
     if (!keep[static_cast<size_t>(id)]) mark(id);
   }

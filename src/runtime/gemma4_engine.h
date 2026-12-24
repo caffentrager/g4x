@@ -11,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "cpu_asm/thread_pool.h"
@@ -44,6 +45,7 @@ struct EngineConfig {
   float moe_wthr = 0.0f;       // Phase 14: opt-in middle-layer relative weight floor (min 4 experts, default 0=off)
   bool rebuild_cold_q2 = false;  // Force rebuild of <model_dir>/model.fitq.g4x_cold_q2
   bool auto_balance = false;   // Activation-Aware + FreeToken Roofline dynamic CPU/GPU cold-expert split in verify
+  bool verify_cuda_graph = true;  // Phase 16: capture per-layer pre-MoE verify steps (R in 2..8) as CUDA Graphs
   bool all_cpu_experts = false;
   bool pin_ram_experts = true;   // Contiguous 2MB-hugepage pinned RAM arena for zero-copy PCIe Gen4 DMA
   float pcie_frac = 0.0f;        // Fraction of decode cold misses offloaded over PCIe DMA (0.0 = CPU-only)
@@ -620,6 +622,7 @@ class Gemma4Engine {
   std::mutex promote_mtx_;
   std::condition_variable promote_cv_;
   bool promote_stop_ = false;
+  bool prefill_borrow_active_ = false;  // Owned by the inference thread.
   int prom_q_[kPromRing * 2] = {};
   int prom_q_head_ = 0;
   int prom_q_tail_ = 0;
@@ -636,8 +639,12 @@ class Gemma4Engine {
       case CodeType::T6:   return 3;
       case CodeType::T3P5: return 4;
       case CodeType::T3:   return 5;
-      default:             return 0;
+      default:             return 0xFF;
     }
+  }
+  static bool is_fitq_gpu_supported(CodeType c) { return fitq_gpu_code(c) != 0xFF; }
+  static bool gpu_supported(const HostExpert& he) {
+    return is_fitq_gpu_supported(he.gu_code) && is_fitq_gpu_supported(he.dn_code);
   }
   static int expert_bucket(CodeType gu_c, CodeType dn_c) {
     const CodeSpec* sg = code_spec(gu_c);
@@ -703,7 +710,12 @@ class Gemma4Engine {
   float* h_batch_logits_ = nullptr; // [16 * 262144] pinned host buffer for stochastic MTP/DFlash verify (16 MiB RAM)
   void* h_verify_pkts_ = nullptr;   // [16] StochCandPacket (~131 KiB pinned RAM for lossless verify compaction)
   int32_t* h_verify_rep_ = nullptr; // [16 * 256] repeat-penalty IDs (16 KiB pinned RAM)
-  uint8_t* h_promote_bounce_ = nullptr;  // 4 MiB pinned host bounce buffer for truly async H2D promote
+  int32_t* h_verify_pos0_ = nullptr;  // 4 B pinned host pos0 staging for verify CUDA Graphs
+  int32_t* d_verify_pos0_ = nullptr;  // 4 B device pos0 pointer for verify CUDA Graphs
+  void clear_verify_graphs();
+  std::unordered_map<uint64_t, cudaGraphExec_t> verify_pre_moe_graphs_;
+  bool verify_graph_warned_ = false;
+  uint8_t* h_promote_bounce_ = nullptr;  // 5 MiB pinned host bounce buffer for truly async H2D promote
 
   // CPU scratch buffers (per-expert)
   std::vector<float> cpu_x_rot_;

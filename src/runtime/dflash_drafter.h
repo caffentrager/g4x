@@ -45,6 +45,7 @@ class DFlashDrafter {
   DFlashDrafter(const DFlashDrafter&) = delete;
   DFlashDrafter& operator=(const DFlashDrafter&) = delete;
 
+  static int vram_reserve_mib(int max_ctx);
   bool load(const std::string& model_dir, int max_ctx, bool rebuild_q4 = false, std::string* err = nullptr);
   void unload();
 

@@ -305,15 +305,23 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
   GgufFile gf;
   if (!gf.open(gguf_path, err)) return false;
 
+  if (shortlist_ids) {
+    for (int32_t tid : *shortlist_ids) {
+      if (tid < 0 || tid >= kVocab) {
+        if (err) *err = "mtp: shortlist token ID out of range";
+        return false;
+      }
+    }
+  }
   const bool use_shortlist = (shortlist_ids != nullptr && !shortlist_ids->empty() &&
-                              static_cast<int>(shortlist_ids->size()) < kVocab);
+                              shortlist_ids->size() < kVocab);
   if (use_shortlist) {
     v_eff_ = static_cast<int>(shortlist_ids->size());
     h_short_to_vocab_ = *shortlist_ids;
     vocab_to_short_.assign(static_cast<size_t>(kVocab), -1);
     for (int i = 0; i < v_eff_; ++i) {
       const int32_t tid = h_short_to_vocab_[static_cast<size_t>(i)];
-      if (tid >= 0 && tid < kVocab) vocab_to_short_[static_cast<size_t>(tid)] = i;
+      vocab_to_short_[static_cast<size_t>(tid)] = i;
     }
   } else {
     v_eff_ = kVocab;
@@ -364,7 +372,7 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
   auto add_q4 = [&](const std::string& name, int M, int K, int* idx_out) -> bool {
     const auto* t = req_weight(name, K);
     if (!t) return false;
-    if (static_cast<int>(t->dims[0]) != K || static_cast<int>(t->dims[1]) != M) {
+    if (t->ndim != 2 || t->dims[0] != static_cast<uint64_t>(K) || t->dims[1] != static_cast<uint64_t>(M)) {
       if (err) *err = "mtp: shape mismatch for " + name;
       return false;
     }
@@ -380,6 +388,13 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
     const auto* t1 = req_weight(n1, K);
     const auto* t2 = req_weight(n2, K);
     if (!t1 || !t2) return false;
+    for (const auto* t : {t1, t2}) {
+      if (t->ndim != 2 || t->dims[0] != static_cast<uint64_t>(K) ||
+          t->dims[1] != static_cast<uint64_t>(M_each)) {
+        if (err) *err = "mtp: shape mismatch for " + t->name;
+        return false;
+      }
+    }
     PlanItem pi;
     pi.t1 = t1; pi.t2 = t2; pi.is_q4 = true; pi.M = 2 * M_each; pi.K = K;
     pi.qs_off = slab_bytes; slab_bytes += align64(static_cast<size_t>(pi.M) * (K / 2));
@@ -392,6 +407,10 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
     const auto* t = req_t(name, GgmlType::F32);
     if (!t) return false;
     PlanItem pi;
+    if (t->dims[0] != static_cast<uint64_t>(elems)) {
+      if (err) *err = "mtp: length mismatch for " + name;
+      return false;
+    }
     pi.t1 = t; pi.is_q4 = false; pi.M = elems;
     pi.f32_off = slab_bytes; slab_bytes += align64(static_cast<size_t>(elems) * sizeof(float));
     *idx_out = static_cast<int>(plan.size());
@@ -405,7 +424,7 @@ bool MtpDrafter::load(const char* gguf_path, std::string* err,
   {
     const auto* t = req_weight("token_embd.weight", kDim);
     if (!t) return false;
-    if (static_cast<int>(t->dims[0]) != kDim || static_cast<int>(t->dims[1]) != kVocab) {
+    if (t->ndim != 2 || t->dims[0] != static_cast<uint64_t>(kDim) || t->dims[1] != static_cast<uint64_t>(kVocab)) {
       if (err) *err = "mtp: shape mismatch for token_embd.weight";
       return false;
     }

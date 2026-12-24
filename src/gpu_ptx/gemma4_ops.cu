@@ -500,9 +500,11 @@ __global__ void qk_norm_rope_kv_store_i8_kernel(const float* __restrict__ q_raw,
                                                 float eps, int pos0, int kv_cap, bool k_eq_v,
                                                 int q_row_stride, int kv_row_stride,
                                                 const int32_t* d_tree_pos,
+                                                const int32_t* d_pos0,
                                                 float* __restrict__ q_out,
                                                 int8_t* __restrict__ k_i8, __half* __restrict__ k_sc,
                                                 int8_t* __restrict__ v_i8, __half* __restrict__ v_sc) {
+  if (d_pos0) pos0 = *d_pos0;
   const int item = blockIdx.x;
   const int row = blockIdx.y;
   const int pos = d_tree_pos ? d_tree_pos[row] : (pos0 + row);
@@ -703,11 +705,12 @@ __global__ void gqa_attn_i8_swa_kernel(const float* __restrict__ q,
   float m_w = -FLT_MAX;
   float l_w = 0.0f;
 
-  int kv_end = kv_end_fixed ? kv_end0 : (d_tree_mask ? (kv_end0 + tree_R - 1) : (kv_end0 + row));
+  const int query_pos = kv_end0 + row;
+  int kv_end = kv_end_fixed ? kv_end0 : (d_tree_mask ? (kv_end0 + tree_R - 1) : query_pos);
   if (!d_tree_mask && !kv_end_fixed && bidir_end > bidir_start && kv_end >= bidir_start && kv_end < bidir_end) {
     kv_end = bidir_end - 1;
   }
-  const int my_pos = (d_tree_mask && d_tree_pos) ? d_tree_pos[row] : kv_end;
+  const int my_pos = (d_tree_mask && d_tree_pos) ? d_tree_pos[row] : query_pos;
   const uint16_t my_mask = d_tree_mask ? d_tree_mask[row] : 0u;
   const int t_start = (window > 0 && my_pos >= window) ? (my_pos - window + 1) : 0;
   const int n_tok = kv_end - t_start + 1;
@@ -1779,17 +1782,27 @@ __global__ void router_topk_select_kernel(float* __restrict__ logits,
   top_ids += static_cast<size_t>(row) * top_k;
   top_w += static_cast<size_t>(row) * top_k;
 
+  if (top_k <= 0 || top_k > n_experts) return;
   if (n_experts == 128 && top_k <= 8) {
+    bool finite = true;
     float v[4];
     float mx = -FLT_MAX;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       v[j] = logits[lane + j * 32];
+      finite &= isfinite(v[j]);
       mx = fmaxf(mx, v[j]);
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(full, mx, o));
 
+    if (!__all_sync(full, finite)) {
+      if (lane < top_k) {
+        top_ids[lane] = lane;
+        top_w[lane] = per_exp_scale[lane] / top_k;
+      }
+      return;
+    }
     float sum_e = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -1824,17 +1837,25 @@ __global__ void router_topk_select_kernel(float* __restrict__ logits,
           best_e = oe;
         }
       }
+      if (best_e < 0 || best_e >= n_experts || !isfinite(best_p)) {
+        if (lane < top_k) {
+          top_ids[lane] = lane;
+          top_w[lane] = per_exp_scale[lane] / top_k;
+        }
+        return;
+      }
       sel_id[k] = best_e;
       sel_w[k] = best_p;
       sel_sum += best_p;
       // Mask chosen expert across the lane that owns it
-      if ((best_e & 31) == lane) {
-        v[best_e >> 5] = -2.0f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (best_e == lane + j * 32) v[j] = -2.0f;
       }
     }
     if (lane < top_k) {
       const float renorm = (sel_sum > 0.0f) ? (1.0f / sel_sum) : 0.0f;
-      const int e = sel_id[lane];
+      const int e = (unsigned(sel_id[lane]) < unsigned(n_experts)) ? sel_id[lane] : lane;
       top_ids[lane] = e;
       top_w[lane] = sel_w[lane] * renorm * per_exp_scale[e];
     }
@@ -1843,7 +1864,16 @@ __global__ void router_topk_select_kernel(float* __restrict__ logits,
 
   if (lane != 0) return;
   float mx = -FLT_MAX;
-  for (int e = 0; e < n_experts; ++e) mx = fmaxf(mx, logits[e]);
+  for (int e = 0; e < n_experts; ++e) {
+    if (!isfinite(logits[e])) {
+      for (int k = 0; k < top_k; ++k) {
+        top_ids[k] = k;
+        top_w[k] = per_exp_scale[k] / top_k;
+      }
+      return;
+    }
+    mx = fmaxf(mx, logits[e]);
+  }
   double sum_exp = 0.0;
   for (int e = 0; e < n_experts; ++e) {
     const float p = expf(logits[e] - mx);
@@ -1870,7 +1900,7 @@ __global__ void router_topk_select_kernel(float* __restrict__ logits,
   }
   const float renorm = (sel_sum > 0.0f) ? (1.0f / sel_sum) : 0.0f;
   for (int k = 0; k < top_k; ++k) {
-    const int e = top_ids[k];
+    const int e = unsigned(top_ids[k]) < unsigned(n_experts) ? top_ids[k] : k;
     top_w[k] = top_w[k] * renorm * per_exp_scale[e];
   }
 }
@@ -2852,7 +2882,8 @@ void launch_qk_norm_rope_kv_store_i8(const float* d_q_raw, const float* d_k_raw,
                                      const uint32_t* d_k_out_signs,
                                      const uint32_t* d_v_out_signs,
                                      int q_row_stride, int kv_row_stride,
-                                     const int32_t* d_tree_pos) {
+                                     const int32_t* d_tree_pos,
+                                     const int32_t* d_pos0) {
   if (!g_rope_tables_ready) init_rope_tables();
   if (q_row_stride <= 0) q_row_stride = n_q * hd;
   if (kv_row_stride <= 0) kv_row_stride = n_kv * hd;
@@ -2862,7 +2893,7 @@ void launch_qk_norm_rope_kv_store_i8(const float* d_q_raw, const float* d_k_raw,
       d_q_raw, d_k_raw, d_v_raw, d_q_norm, d_k_norm,
       d_q_out_signs, d_k_out_signs, d_v_out_signs,
       n_q, n_kv, hd, rot_pairs, eps, pos0, kv_cap, k_eq_v,
-      q_row_stride, kv_row_stride, d_tree_pos, d_q_out, d_k_i8, d_k_sc, d_v_i8, d_v_sc);
+      q_row_stride, kv_row_stride, d_tree_pos, d_pos0, d_q_out, d_k_i8, d_k_sc, d_v_i8, d_v_sc);
 }
 
 __global__ void kv_compact_tree_i8_kernel(int8_t* __restrict__ k_i8, __half* __restrict__ k_sc,
@@ -2940,6 +2971,26 @@ void launch_kv_compact_tree_fp16(__half* d_k_cache, __half* d_v_cache,
       d_k_cache, d_v_cache, n_kv, hd, pos0, kv_cap, k_eq_v, d_path, n_acc);
 }
 
+int gqa_attn_i8_num_splits(int R, int kv_end0, int window, bool is_global, bool has_split_buf, bool is_tree) {
+  if (!has_split_buf || R > spec::kMaxVerifyRows) return 1;
+  const int n_tok = (is_global || window <= 0) ? (kv_end0 + R) : std::min(kv_end0 + R, window);
+  if (is_global && !is_tree) {
+    if (n_tok >= 1024)               return (R <= 4) ? 16 : 8;
+    if (n_tok >= 256)                return (R <= 2) ? 16 : ((R <= 6) ? 8 : 4);
+    if (n_tok >= 64 && R <= 2)       return 4;
+    return 1;
+  }
+  if (is_global) {
+    if (n_tok >= 2048)               return (R <= 2) ? 16 : ((R <= 4) ? 8 : 4);
+    if (n_tok >= 512)                return (R <= 2) ? 8  : ((R <= 6) ? 4 : 2);
+    if (n_tok >= 256 && R == 1)      return 4;
+    return 1;
+  }
+  if (n_tok >= 512 && R <= 2)        return 4;
+  if (n_tok >= 512 && R <= 4)        return 2;
+  return 1;
+}
+
 void launch_gqa_attn_i8(const float* d_q,
                         const int8_t* d_k_i8, const __half* d_k_sc,
                         const int8_t* d_v_i8, const __half* d_v_sc,
@@ -2951,7 +3002,8 @@ void launch_gqa_attn_i8(const float* d_q,
                         bool kv_end_fixed,
                         const int32_t* d_tree_pos,
                         const uint16_t* d_tree_mask,
-                        int tree_R) {
+                        int tree_R,
+                        int forced_splits) {
   if (!g_rope_tables_ready) init_rope_tables();
   // Phase 4E: Ampere sm_86 FP16 Tensor Core FlashAttention-2 for causal prefill (R >= 16)!
   if (R >= 16 && d_kv_end == nullptr && bidir_end <= bidir_start && !kv_end_fixed && d_tree_mask == nullptr) {
@@ -2973,13 +3025,12 @@ void launch_gqa_attn_i8(const float* d_q,
   if (k_eq_v && n_q == 16 && n_kv == 2 && hd == 512 && d_tree_mask == nullptr) {
     int n_splits = 1;
     if (d_split_buf != nullptr && R <= spec::kMaxVerifyRows) {
-      if (d_kv_end != nullptr) {
+      if (forced_splits > 0) {
+        n_splits = std::min(forced_splits, kAttnMaxSplits);
+      } else if (d_kv_end != nullptr) {
         n_splits = (R <= 4) ? 16 : 8;
       } else {
-        const int n_tok = kv_end0 + R;
-        if (n_tok >= 1024)               n_splits = (R <= 4) ? 16 : 8;
-        else if (n_tok >= 256)           n_splits = (R <= 2) ? 16 : ((R <= 6) ? 8 : 4);
-        else if (n_tok >= 64 && R <= 2)  n_splits = 4;
+        n_splits = gqa_attn_i8_num_splits(R, kv_end0, window, true, true, false);
       }
     }
     const dim3 grid_g8(R, n_kv, n_splits);
@@ -2994,18 +3045,12 @@ void launch_gqa_attn_i8(const float* d_q,
 
   int n_splits = 1;
   if (d_split_buf != nullptr && R <= spec::kMaxVerifyRows) {
-    if (d_kv_end != nullptr) {
+    if (forced_splits > 0) {
+      n_splits = std::min(forced_splits, kAttnMaxSplits);
+    } else if (d_kv_end != nullptr) {
       if (k_eq_v) n_splits = (R <= 2) ? 8 : 4;
     } else {
-      const int n_tok = (window > 0) ? std::min(kv_end0 + R, window) : (kv_end0 + R);
-      if (k_eq_v) {
-        if (n_tok >= 2048)      n_splits = (R <= 2) ? 16 : ((R <= 4) ? 8 : 4);
-        else if (n_tok >= 512)  n_splits = (R <= 2) ? 8  : ((R <= 6) ? 4 : 2);
-        else if (n_tok >= 256 && R == 1) n_splits = 4;
-      } else {
-        if (n_tok >= 512 && R <= 2) n_splits = 4;
-        else if (n_tok >= 512 && R <= 4) n_splits = 2;
-      }
+      n_splits = gqa_attn_i8_num_splits(R, kv_end0, window, k_eq_v, true, d_tree_mask != nullptr);
     }
   }
   const dim3 grid(n_q, R, n_splits);

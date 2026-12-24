@@ -176,7 +176,23 @@ void Gemma4Engine::drain_all_promotions() {
       cuda_chk(cudaEventSynchronize(prom_ring_[r].ev_done), "sync prom ring");
     }
   }
-  poll_async_promote();
+  // The inference thread is the sole producer. Wait for both queued and
+  // already dequeued copies before recycling their host buffers.
+  std::unique_lock<std::mutex> lk(promote_mtx_);
+  promote_cv_.wait(lk, [&] {
+    for (const auto& ps : prom_ring_) {
+      if (ps.state.load(std::memory_order_acquire) == 1) return false;
+    }
+    return true;
+  });
+  for (auto& ps : prom_ring_) {
+    if (ps.state.load(std::memory_order_acquire) != 2) continue;
+    ps.layer = ps.exp = ps.cache_slot = -1;
+    ps.bytes = 0;
+    ps.state.store(0, std::memory_order_release);
+  }
+  lk.unlock();
+  poll_async_promote(/*launch_dmas=*/false);
 }
 
 void Gemma4Engine::promote_worker_loop() {
@@ -194,8 +210,13 @@ void Gemma4Engine::promote_worker_loop() {
     const LayerWeights& lw = layers_[static_cast<size_t>(ps.layer)];
     const HostExpert& he = lw.host_exp[ps.exp];
     uint64_t loff = 0;
+    bool fits = true;
     auto copy_part = [&](const void* src, uint64_t nb) {
       if (nb == 0 || !src) return;
+      if (nb > stage_cap_bytes_ - loff) {
+        fits = false;
+        return;
+      }
       std::memcpy(ps.h_buf + loff, src, static_cast<size_t>(nb));
       loff += align64(nb);
     };
@@ -206,8 +227,12 @@ void Gemma4Engine::promote_worker_loop() {
     copy_part(he.dn_s_row, spec::kHiddenSize * sizeof(uint16_t));
     copy_part(he.dn_out_signs, he.dn_out_sign_bytes);
     copy_part(he.dn_sign_in, he.dn_in_sign_bytes);
-    ps.bytes = loff;
-    ps.state.store(2, std::memory_order_release);  // READY_DMA
+    {
+      std::lock_guard<std::mutex> lk(promote_mtx_);
+      ps.bytes = fits ? loff : 0;
+      ps.state.store(fits ? 2 : 0, std::memory_order_release);
+    }
+    promote_cv_.notify_all();
   }
 }
 
@@ -305,7 +330,13 @@ bool Gemma4Engine::save_expert_profile(const std::string& path) const {
   return std::rename(tmp_path.c_str(), path.c_str()) == 0;
 }
 
+void Gemma4Engine::clear_verify_graphs() {
+  for (const auto& kv : verify_pre_moe_graphs_) cudaGraphExecDestroy(kv.second);
+  verify_pre_moe_graphs_.clear();
+}
+
 void Gemma4Engine::unload() {
+  lm_head_ = DevPlain8{};
   if (!cfg_.expert_profile_path.empty() && !cfg_.expert_profile_readonly && !layers_.empty()) {
     save_expert_profile(cfg_.expert_profile_path);
   }
@@ -366,6 +397,10 @@ void Gemma4Engine::unload() {
   if (h_batch_logits_) { cudaFreeHost(h_batch_logits_); h_batch_logits_ = nullptr; }
   h_logits_ = nullptr;
   if (h_verify_pkts_) { cudaFreeHost(h_verify_pkts_); h_verify_pkts_ = nullptr; }
+  clear_verify_graphs();
+  verify_graph_warned_ = false;
+  if (h_verify_pos0_) { cudaFreeHost(h_verify_pos0_); h_verify_pos0_ = nullptr; }
+  d_verify_pos0_ = nullptr;
   if (h_verify_rep_) { cudaFreeHost(h_verify_rep_); h_verify_rep_ = nullptr; }
   if (h_verify_blob_) { cudaFreeHost(h_verify_blob_); h_verify_blob_ = nullptr; }
   d_verify_blob_ = nullptr;
@@ -443,6 +478,7 @@ void Gemma4Engine::unload() {
 
 bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   unload();
+  lm_head_ = DevPlain8{};
   cfg_ = cfg;
   if (cfg_.vram_q2) {
     cfg_.cold_q2 = true;
@@ -459,6 +495,30 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
 
   const std::string fitq_path = cfg.model_dir + "/model.fitq";
   if (!ff_.open(fitq_path.c_str(), err)) return false;
+
+  // Check model geometry before sidecar conversion or fixed-size copies.
+  auto matrix = [&](const std::string& name, int rows, int cols) {
+    const auto* r = ff_.find(name);
+    if (r && r->ndim == 2 && r->shape[0] == rows && r->shape[1] == cols) return true;
+    if (err) *err = "missing or invalid matrix shape: " + name;
+    return false;
+  };
+  constexpr int H = spec::kHiddenSize;
+  if (!matrix("model.language_model.embed_tokens.weight", spec::kVocabSize, H) ||
+      !matrix("lm_head.weight", spec::kVocabSize, H)) return false;
+  for (int l = 0; l < spec::kNumLayers; ++l) {
+    const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+    const int q = spec::kNumHeads * spec::head_dim_for_layer(l);
+    const int kv = spec::kv_heads_for_layer(l) * spec::head_dim_for_layer(l);
+    if (!matrix(p + "self_attn.q_proj.weight", q, H) ||
+        !matrix(p + "self_attn.k_proj.weight", kv, H) ||
+        (!spec::is_global_layer(l) && !matrix(p + "self_attn.v_proj.weight", kv, H)) ||
+        !matrix(p + "self_attn.o_proj.weight", H, q) ||
+        !matrix(p + "mlp.gate_proj.weight", spec::kSharedFfnSize, H) ||
+        !matrix(p + "mlp.up_proj.weight", spec::kSharedFfnSize, H) ||
+        !matrix(p + "mlp.down_proj.weight", H, spec::kSharedFfnSize) ||
+        !matrix(p + "router.proj.weight", spec::kNumExperts, H)) return false;
+  }
 
   pool_ = new cpu::SpinPool(cfg.cpu_threads);
   ops::init_rope_tables();
@@ -822,7 +882,8 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
 
     // Router
     const auto* rp = ff_.find(p + "router.proj.weight");
-    if (!rp || !rp->has_data) {
+    if (!rp || !rp->has_data || rp->dtype != ExactDtype::BF16 ||
+        rp->data.nbytes != spec::kNumExperts * H * sizeof(uint16_t)) {
       if (err) *err = "missing router.proj.weight at layer " + std::to_string(l);
       return false;
     }
@@ -1002,6 +1063,8 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
                           static_cast<size_t>(kVR) * sizeof(mtp::StochCandPacket)), "pin h_verify_pkts");
   cuda_chk(cudaMallocHost(&h_verify_rep_,
                           static_cast<size_t>(kVR) * 256 * sizeof(int32_t)), "pin h_verify_rep");
+  cuda_chk(cudaMallocHost(&h_verify_pos0_, sizeof(int32_t)), "pin h_verify_pos0");
+  d_verify_pos0_ = static_cast<int32_t*>(salloc(sizeof(int32_t)));
   cuda_chk(cudaMallocHost(&h_promote_bounce_, stage_cap_bytes_), "pin h_promote_bounce");
   cuda_chk(cudaMallocHost(&h_stage_[0], stage_cap_bytes_), "pin h_stage0");
   cuda_chk(cudaMallocHost(&h_stage_[1], stage_cap_bytes_), "pin h_stage1");
@@ -1042,11 +1105,18 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
       const std::string ep = p + std::to_string(e);
       const auto* gu = ff_.find(ep + ".gate_up");
       const auto* dn = ff_.find(ep + ".down");
-      if (!gu || !dn) {
+      if (!gu || !dn || gu->kind != StorageKind::Packed || dn->kind != StorageKind::Packed ||
+          !matrix(gu->name, 2 * spec::kExpertFfnSize, H) ||
+          !matrix(dn->name, H, spec::kExpertFfnSize)) {
         if (err) *err = "missing expert tensor at " + ep;
         return false;
       }
       const auto* dn_sig_rec = ff_.find(dn->sign_in_name);
+      if ((gu_sig_rec && gu_sig_rec->bits.nbytes != H / 8) ||
+          (dn_sig_rec && dn_sig_rec->bits.nbytes != spec::kExpertFfnSize / 8)) {
+        if (err) *err = "invalid expert signs at " + ep;
+        return false;
+      }
       HostExpert& he = layers_[static_cast<size_t>(l)].host_exp[e];
       he.gu_streams = reinterpret_cast<const uint32_t*>(ff_.part_ptr(gu->streams));
       he.gu_s_row = reinterpret_cast<const uint16_t*>(ff_.part_ptr(gu->s_row));
@@ -1071,7 +1141,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
       const uint64_t total_eb = he.gu_stream_bytes + he.dn_stream_bytes +
                                 gu->s_row.nbytes + dn->s_row.nbytes +
                                 he.gu_out_sign_bytes + he.dn_out_sign_bytes + he.dn_in_sign_bytes;
-      order.push_back({l, e, he.calib_freq, total_eb});
+      if (gpu_supported(he)) order.push_back({l, e, he.calib_freq, total_eb});
     }
   }
 
@@ -1084,6 +1154,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
       for (int e = 0; e < spec::kNumExperts; ++e) {
         const auto qv = cold_q2_.expert_view(l, e);
         HostExpert& he = layers_[static_cast<size_t>(l)].host_exp[e];
+        if (!gpu_supported(he)) continue;
         he.gu_q2_qs = qv.gu_qs;
         he.gu_q2_sc = qv.gu_sc;
         he.dn_q2_qs = qv.dn_qs;
@@ -1114,6 +1185,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
     for (int l = 0; l < spec::kNumLayers; ++l) {
       for (int e = 0; e < spec::kNumExperts; ++e) {
         const HostExpert& he = layers_[static_cast<size_t>(l)].host_exp[e];
+        if (!gpu_supported(he)) continue;
         const uint64_t eb = align64_u(he.gu_stream_bytes) +
                             align64_u(2 * spec::kExpertFfnSize * sizeof(uint16_t)) +
                             align64_u(he.gu_out_sign_bytes) +
@@ -1122,6 +1194,10 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
                             align64_u(he.dn_out_sign_bytes) +
                             align64_u(he.dn_in_sign_bytes);
         offsets[static_cast<size_t>(l * spec::kNumExperts + e)] = total_arena;
+        if (eb > stage_cap_bytes_) {
+          if (err) *err = "expert exceeds staging capacity";
+          return false;
+        }
         total_arena += eb;
       }
     }
@@ -1146,6 +1222,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
             const int l = idx / spec::kNumExperts;
             const int e = idx % spec::kNumExperts;
             HostExpert& he = (*ctx.layers)[static_cast<size_t>(l)].host_exp[e];
+            if (!gpu_supported(he)) continue;
             uint8_t* base = ctx.arena + (*ctx.offsets)[static_cast<size_t>(idx)];
             uint64_t loff = 0;
             auto copy_part = [&](const void* src, uint64_t nb) -> uint8_t* {
@@ -1194,6 +1271,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
     for (int l = 0; l < spec::kNumLayers; ++l) {
       for (int e = 0; e < spec::kNumExperts; ++e) {
         const HostExpert& he = layers_[static_cast<size_t>(l)].host_exp[e];
+        if (!gpu_supported(he)) continue;
         const uint64_t qb = align64_u(ColdQ2Sidecar::kGuQsBytes) +
                             align64_u(ColdQ2Sidecar::kGuScBytes) +
                             align64_u(he.gu_out_sign_bytes) +
@@ -1202,6 +1280,10 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
                             align64_u(he.dn_out_sign_bytes) +
                             align64_u(he.dn_in_sign_bytes);
         q2_off[static_cast<size_t>(l * spec::kNumExperts + e)] = total_q2;
+        if (qb > stage_cap_bytes_) {
+          if (err) *err = "expert exceeds staging capacity";
+          return false;
+        }
         total_q2 += qb;
       }
     }
@@ -1225,6 +1307,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
             const int l = idx / spec::kNumExperts;
             const int e = idx % spec::kNumExperts;
             HostExpert& he = (*ctx.layers)[static_cast<size_t>(l)].host_exp[e];
+            if (!gpu_supported(he)) continue;
             uint8_t* base = ctx.arena + (*ctx.offs)[static_cast<size_t>(idx)];
             uint64_t loff = 0;
             auto copy_part = [&](const void* src, uint64_t nb) -> uint8_t* {
@@ -1454,7 +1537,7 @@ void Gemma4Engine::poll_async_promote(bool launch_dmas, int cur_layer) {
     ++total_promotions_;
   }
   // FineMoE preemption: pause promotion DMAs whenever an urgent staged PCIe DMA is active.
-  if (!launch_dmas) return;
+  if (!launch_dmas || prefill_borrow_active_) return;
 
   // FineMoE priority order: launch READY_DMA slots closest ahead of `cur_layer` first.
   int ready_ord[kPromRing];
@@ -1497,12 +1580,18 @@ void Gemma4Engine::poll_async_promote(bool launch_dmas, int cur_layer) {
                          cold_q2_.is_open() && he.gu_q2_qs && he.dn_q2_qs;
     const int bkt = prom_q2 ? 3 : expert_bucket(he.gu_code, he.dn_code);
     const uint64_t need = ps.bytes;
+    if (!gpu_supported(he) || !need || need > stage_cap_bytes_) {
+      ps.state.store(0, std::memory_order_release);
+      continue;
+    }
 
     int best_slot = -1;
     float best_score = 1e30f;
     for (size_t si = 0; si < cache_slots_.size(); ++si) {
       const CacheSlot& cs = cache_slots_[si];
-      if (cs.bucket != bkt || cs.cap_bytes < need) continue;
+      // Phase 16: Allow cross-bucket promotion among exact FITQ slots (keep bucket 3 strictly Q2_LM)
+      // while mildly preferring same-bucket cold slots so mixed-code Official models don't starve.
+      if ((cs.bucket == 3) != prom_q2 || cs.cap_bytes < need) continue;
       // Never evict a cache slot that currently has an inflight DMA!
       bool locked = false;
       for (int o = 0; o < kPromRing; ++o) {
@@ -1515,6 +1604,7 @@ void Gemma4Engine::poll_async_promote(bool launch_dmas, int cur_layer) {
       if (locked) continue;
       const uint64_t age = (global_step_ > cs.last_step) ? (global_step_ - cs.last_step) : 0;
       float eff = cs.score * decay_pow(age);
+      if (cs.bucket != bkt) eff += 0.35f;
       // Farthest-Future eviction (arXiv:2611.15842): protect upcoming/affinity-pinned experts.
       if (cs.layer >= 0 && cs.exp >= 0) {
         if (exp_future_pin_[cs.layer][cs.exp] >= global_step_) {
@@ -1601,6 +1691,8 @@ void Gemma4Engine::poll_async_promote(bool launch_dmas, int cur_layer) {
 }
 
 void Gemma4Engine::maybe_promote_expert(int layer, int exp, const int32_t* protected_ids, int n_prot, int min_streak) {
+  if (prefill_borrow_active_ || layer < 0 || layer >= spec::kNumLayers ||
+      exp < 0 || exp >= spec::kNumExperts) return;
   if (protected_ids && n_prot > 0 && layer >= 0 && layer < spec::kNumLayers) {
     for (int i = 0; i < n_prot; ++i) {
       const int pid = protected_ids[i];
@@ -1609,7 +1701,7 @@ void Gemma4Engine::maybe_promote_expert(int layer, int exp, const int32_t* prote
   }
   if (cfg_.all_cpu_experts || cache_slots_.empty()) return;
   LayerWeights& lw = layers_[static_cast<size_t>(layer)];
-  if (lw.dev_exp[exp].resident) return;
+  if (!gpu_supported(lw.host_exp[exp]) || lw.dev_exp[exp].resident) return;
   if (lw.exp_miss_streak[exp] < min_streak) return;
 
   // Deduplicate against already queued/inflight ring slots & find a FREE slot
@@ -1737,6 +1829,7 @@ void Gemma4Engine::record_and_prefetch_affinity(int layer, const int32_t* top_id
 void Gemma4Engine::calibrate_roofline() {
   if ((!experts_pinned_ && !q2_pinned_) || cfg_.all_cpu_experts || layers_.empty() || !d_stage_[0]) return;
   const HostExpert& he = layers_[0].host_exp[0];
+  if (!gpu_supported(he)) return;
   const uint8_t* pcie_src = (experts_pinned_ && he.pinned_blob) ? he.pinned_blob : he.pinned_q2_blob;
   const uint64_t pcie_bytes = (experts_pinned_ && he.pinned_blob) ? he.blob_bytes : he.q2_blob_bytes;
   if (!pcie_src || pcie_bytes == 0 || pcie_bytes > stage_cap_bytes_) return;
@@ -2138,6 +2231,10 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
       int n_gpu = 0, n_cpu = 0;
       for (int k = 0; k < spec::kTopK; ++k) {
         const int id = h_top_ids_[k];
+        if (id < 0 || id >= spec::kNumExperts) {
+          if (err) *err = "router returned invalid expert ID";
+          return false;
+        }
         if (!cfg_.all_cpu_experts && lw.dev_exp[id].resident) {
           gpu_ids[n_gpu] = id; gpu_w[n_gpu++] = h_top_w_[k];
         } else {
@@ -2300,6 +2397,10 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
     int n_gpu = 0, n_cpu = 0;
     for (int k = 0; k < n_route_k; ++k) {
       const int id = h_top_ids_[k];
+      if (id < 0 || id >= spec::kNumExperts) {
+        if (err) *err = "router returned invalid expert ID";
+        return false;
+      }
       exp_hit_counts_[l][id] += 1;
       if (!cfg_.all_cpu_experts && lw.dev_exp[id].resident) {
         const DevExpert& de = lw.dev_exp[id];
@@ -2566,7 +2667,11 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
     return false;
   }
   // Single-token fallback or exact/fp16 fallback
-  if (R == 1) {
+  if (h_override_emb && (cfg_.exact_f32 || cfg_.kv_fp16)) {
+    if (err) *err = "embedding overrides require INT8 or TurboQuant batch attention";
+    return false;
+  }
+  if (R == 1 && !h_override_emb) {
     return step_token(tokens[0], pos0, n_logits_tail > 0, next_tokens_out, max_logits_out, err,
                       nullptr, nullptr, nullptr, h_batch_logits_out);
   }
@@ -2594,7 +2699,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   };
 
-  const bool is_verify = (R <= spec::kMaxVerifyRows);
+  const bool is_verify = !in_prefill_ && R <= spec::kMaxVerifyRows;
   // If large prefill will use stream_pcie_ for cold expert staging, drain any inflight LRFU promotes first!
   if (!is_verify) {
     drain_all_promotions();
@@ -2644,91 +2749,186 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
 
   auto align64 = [](uint64_t x) { return (x + 63ULL) & ~63ULL; };
 
+  // Phase 16: Verify pre-MoE CUDA Graph (captures sections 2.1..2.4 router kernel into 1 launch/layer).
+  const bool use_vgraph = (cfg_.verify_cuda_graph && is_verify && R >= 2 && R <= 8 &&
+                           !cfg_.kv_tq && !cfg_.exact_f32 && !cfg_.kv_fp16 &&
+                           !prof && bidir_end <= bidir_start &&
+                           d_verify_pos0_ != nullptr && h_verify_pos0_ != nullptr);
+  if (use_vgraph) {
+    *h_verify_pos0_ = pos0;
+    cuda_chk(cudaMemcpyAsync(d_verify_pos0_, h_verify_pos0_, sizeof(int32_t),
+                             cudaMemcpyHostToDevice, stream_main_), "H2D verify pos0");
+  }
+
   // 2. 30 Transformer layers
   for (int l = 0; l < spec::kNumLayers; ++l) {
     if (is_verify) poll_async_promote(true, l);
     LayerWeights& lw = layers_[static_cast<size_t>(l)];
 
-    auto tp = now();
-    // 2.1 Batched QKV (dp4a weight-reuse for R<=8, Ampere INT8 Tensor Core mma.sync for R>=9!)
-    run_dense_mm_a8(lw.qkv_concat, R, d_x_i8_, d_x_sc_, d_x_sum_, d_qkv_raw_, stream_main_);
-    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
+    auto emit_pre_moe_router = [&](const int32_t* d_pos0_ptr, int forced_splits) {
+      // 2.1 Batched QKV (dp4a weight-reuse for R<=8, Ampere INT8 Tensor Core mma.sync for R>=9!)
+      run_dense_mm_a8(lw.qkv_concat, R, d_x_i8_, d_x_sc_, d_x_sum_, d_qkv_raw_, stream_main_);
 
-    // 2.2 Fused inv_rot(128) + QK norm + RoPE + INT8/k_eq_v KV store + causal GQA attention
-    const float* d_q_ptr = d_qkv_raw_;
-    const float* d_k_ptr = d_qkv_raw_ + lw.q_proj.M;
-    const float* d_v_ptr = lw.is_global ? nullptr : (d_k_ptr + lw.k_proj.M);
-    if (cfg_.kv_tq && !cfg_.kv_fp16) {
-      tq::launch_qk_norm_rope_kv_store_tq4(
-          d_q_ptr, d_k_ptr, d_v_ptr, lw.d_q_norm, lw.d_k_norm,
-          R, spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs,
-          spec::kRmsNormEps, pos0, lw.kv_cap, lw.is_global,
-          d_q_rot_, lw.d_k_tq4, lw.d_k_sc, lw.d_k_qjl_sc, lw.d_v_tq4, lw.d_v_sc, stream_main_,
-          lw.q_proj.out_signs, lw.k_proj.out_signs, lw.is_global ? nullptr : lw.v_proj.out_signs,
-          lw.qkv_concat.M, lw.qkv_concat.M, active_tree_pos_);
-      if (lw.is_global && R >= 16 && bidir_end <= bidir_start && !active_tree_mask_) {
-        constexpr int kGlobTileCap = 5632;
-        auto* ws_v = reinterpret_cast<__half*>(d_mlp_out_);
-        auto* ws_kr = reinterpret_cast<__half*>(d_moe_in_);
-        auto* ws_m = d_moe_sum_;
-        auto* ws_l = d_moe_sum_ + static_cast<size_t>(R) * spec::kNumHeads;
-        ops::launch_gqa_prefill_glob_keqv_tiled(
-            d_q_rot_, nullptr, lw.d_v_sc, lw.d_k_norm,
-            R, spec::kNumHeads, lw.n_kv, pos0, lw.kv_cap,
-            ws_v, ws_kr, ws_m, ws_l, kGlobTileCap, d_attn_out_, stream_main_, lw.d_v_tq4);
-      } else {
-        tq::launch_gqa_attn_tq4(
-            d_q_rot_, lw.d_k_tq4, lw.d_k_sc, lw.d_k_qjl_sc, lw.d_v_tq4, lw.d_v_sc, lw.d_k_norm,
-            R, spec::kNumHeads, lw.n_kv, lw.hd, pos0, lw.kv_cap, lw.window, lw.is_global,
-            d_attn_out_, is_verify ? d_attn_split_buf_ : nullptr, stream_main_, nullptr, bidir_start, bidir_end,
-            false, active_tree_pos_, active_tree_mask_, active_tree_R_);
-      }
-    } else {
+      // 2.2 Fused inv_rot(128) + QK norm + RoPE + INT8/k_eq_v KV store + causal GQA attention
+      const float* d_q_ptr = d_qkv_raw_;
+      const float* d_k_ptr = d_qkv_raw_ + lw.q_proj.M;
+      const float* d_v_ptr = lw.is_global ? nullptr : (d_k_ptr + lw.k_proj.M);
       ops::launch_qk_norm_rope_kv_store_i8(
           d_q_ptr, d_k_ptr, d_v_ptr, lw.d_q_norm, lw.d_k_norm,
           R, spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs,
           spec::kRmsNormEps, pos0, lw.kv_cap, lw.is_global,
           d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, stream_main_,
           lw.q_proj.out_signs, lw.k_proj.out_signs, lw.is_global ? nullptr : lw.v_proj.out_signs,
-          lw.qkv_concat.M, lw.qkv_concat.M, active_tree_pos_);
-      if (lw.is_global && R >= 16 && !cfg_.kv_fp16 && bidir_end <= bidir_start && !active_tree_mask_) {
-        // Phase 5: 3.95x faster Global k_eq_v FP16 Tensor Core FlashAttention-2 (zero extra VRAM!)
-        // Reuse d_mlp_out_ (11 MiB -> tile_cap=5632 V_fp16) and d_moe_in_ (11 MiB -> K_rot + d_m/d_l).
-        constexpr int kGlobTileCap = 5632;  // 5632 * 2 * 512 * 2 = 11.0 MiB exact!
-        auto* ws_v = reinterpret_cast<__half*>(d_mlp_out_);
-        auto* ws_kr = reinterpret_cast<__half*>(d_moe_in_);
-        auto* ws_m = d_moe_sum_;
-        auto* ws_l = d_moe_sum_ + static_cast<size_t>(R) * spec::kNumHeads;
-        ops::launch_gqa_prefill_glob_keqv_tiled(
-            d_q_rot_, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
-            R, spec::kNumHeads, lw.n_kv, pos0, lw.kv_cap,
-            ws_v, ws_kr, ws_m, ws_l, kGlobTileCap, d_attn_out_, stream_main_);
-      } else {
-        ops::launch_gqa_attn_i8(
-            d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
-            R, spec::kNumHeads, lw.n_kv, lw.hd, pos0, lw.kv_cap, lw.window, lw.is_global,
-            d_attn_out_, is_verify ? d_attn_split_buf_ : nullptr, stream_main_, nullptr, bidir_start, bidir_end,
-            false, active_tree_pos_, active_tree_mask_, active_tree_R_);
+          lw.qkv_concat.M, lw.qkv_concat.M, active_tree_pos_, d_pos0_ptr);
+      ops::launch_gqa_attn_i8(
+          d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
+          R, spec::kNumHeads, lw.n_kv, lw.hd, pos0, lw.kv_cap, lw.window, lw.is_global,
+          d_attn_out_, is_verify ? d_attn_split_buf_ : nullptr, stream_main_, d_pos0_ptr, bidir_start, bidir_end,
+          false, active_tree_pos_, active_tree_mask_, active_tree_R_, forced_splits);
+
+      // 2.3 Batched O projection + 5-in-1 post_o_fused for all R rows
+      gpu::launch_rot_in_a8(d_attn_out_, lw.d_o_sign_in, R, lw.o_proj.K, lw.o_proj.rot_in,
+                            d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
+      run_dense_mm_a8(lw.o_proj, R, d_x_i8_, d_x_sc_, d_x_sum_, d_o_out_, stream_main_);
+      ops::launch_post_o_fused(
+          d_x_, d_o_out_, lw.o_proj.out_signs,
+          lw.d_attn_post_norm, lw.d_ffn_pre_norm_2, lw.d_router_scale, lw.d_ffn_norm, lw.d_mlp_gu_sign_in,
+          R, spec::kHiddenSize, spec::kRmsNormEps,
+          d_moe_in_, d_router_tmp_, d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
+
+      // 2.4 Batched router logits + top-8 select
+      ops::launch_router_logits_topk_gemma4(
+          d_router_tmp_, lw.d_router_proj_bf16, lw.d_per_expert_scale,
+          R, spec::kHiddenSize, spec::kNumExperts, spec::kTopK,
+          d_top_ids_, d_top_w_, d_router_logits_, stream_main_);
+    };
+
+    auto tp = now();
+    bool launched_graph = false;
+    if (use_vgraph && cfg_.verify_cuda_graph) {
+      const bool is_tree = (active_tree_mask_ != nullptr);
+      const int n_splits = ops::gqa_attn_i8_num_splits(
+          R, pos0, lw.window, lw.is_global, d_attn_split_buf_ != nullptr, is_tree);
+      const uint64_t gkey = (static_cast<uint64_t>(l) << 32) |
+                            (static_cast<uint64_t>(R) << 16) |
+                            (static_cast<uint64_t>(is_tree ? 1 : 0) << 8) |
+                            static_cast<uint64_t>(n_splits);
+      auto it = verify_pre_moe_graphs_.find(gkey);
+      if (it == verify_pre_moe_graphs_.end() && verify_pre_moe_graphs_.size() < 256) {
+        cudaGraph_t gr = nullptr;
+        cudaError_t ce = cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal);
+        if (ce == cudaSuccess) {
+          emit_pre_moe_router(d_verify_pos0_, n_splits);
+          ce = cudaStreamEndCapture(stream_main_, &gr);
+        }
+        cudaGraphExec_t exec = nullptr;
+        if (ce == cudaSuccess && gr != nullptr) {
+          ce = cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0);
+        }
+        if (gr) cudaGraphDestroy(gr);
+        if (ce == cudaSuccess && exec != nullptr) {
+          it = verify_pre_moe_graphs_.emplace(gkey, exec).first;
+        } else {
+          if (exec) cudaGraphExecDestroy(exec);
+          if (!verify_graph_warned_) {
+            std::fprintf(stderr, "[g4x] Verify pre-MoE CUDA Graph capture failed (%s); falling back to eager.\n",
+                         cudaGetErrorString(ce));
+            verify_graph_warned_ = true;
+          }
+          cudaGetLastError();
+          cfg_.verify_cuda_graph = false;
+          clear_verify_graphs();
+          it = verify_pre_moe_graphs_.end();
+        }
+      }
+      if (it != verify_pre_moe_graphs_.end()) {
+        cuda_chk(cudaGraphLaunch(it->second, stream_main_), "launch verify pre-MoE graph");
+        launched_graph = true;
       }
     }
-    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_kv_ms += ms_since(tp); tp = now(); }
 
-    // 2.3 Batched O projection + 5-in-1 post_o_fused for all R rows
-    gpu::launch_rot_in_a8(d_attn_out_, lw.d_o_sign_in, R, lw.o_proj.K, lw.o_proj.rot_in,
-                          d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
-    run_dense_mm_a8(lw.o_proj, R, d_x_i8_, d_x_sc_, d_x_sum_, d_o_out_, stream_main_);
-    ops::launch_post_o_fused(
-        d_x_, d_o_out_, lw.o_proj.out_signs,
-        lw.d_attn_post_norm, lw.d_ffn_pre_norm_2, lw.d_router_scale, lw.d_ffn_norm, lw.d_mlp_gu_sign_in,
-        R, spec::kHiddenSize, spec::kRmsNormEps,
-        d_moe_in_, d_router_tmp_, d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
-    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
+    if (!launched_graph) {
+      // Eager fallback / prefill / profile path
+      // 2.1 Batched QKV (dp4a weight-reuse for R<=8, Ampere INT8 Tensor Core mma.sync for R>=9!)
+      run_dense_mm_a8(lw.qkv_concat, R, d_x_i8_, d_x_sc_, d_x_sum_, d_qkv_raw_, stream_main_);
+      if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
 
-    // 2.4 Batched router + async D2H (overlaps with Shared MLP!)
-    ops::launch_router_logits_topk_gemma4(
-        d_router_tmp_, lw.d_router_proj_bf16, lw.d_per_expert_scale,
-        R, spec::kHiddenSize, spec::kNumExperts, spec::kTopK,
-        d_top_ids_, d_top_w_, d_router_logits_, stream_main_);
+      // 2.2 Fused inv_rot(128) + QK norm + RoPE + INT8/k_eq_v KV store + causal GQA attention
+      const float* d_q_ptr = d_qkv_raw_;
+      const float* d_k_ptr = d_qkv_raw_ + lw.q_proj.M;
+      const float* d_v_ptr = lw.is_global ? nullptr : (d_k_ptr + lw.k_proj.M);
+      if (cfg_.kv_tq && !cfg_.kv_fp16) {
+        tq::launch_qk_norm_rope_kv_store_tq4(
+            d_q_ptr, d_k_ptr, d_v_ptr, lw.d_q_norm, lw.d_k_norm,
+            R, spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs,
+            spec::kRmsNormEps, pos0, lw.kv_cap, lw.is_global,
+            d_q_rot_, lw.d_k_tq4, lw.d_k_sc, lw.d_k_qjl_sc, lw.d_v_tq4, lw.d_v_sc, stream_main_,
+            lw.q_proj.out_signs, lw.k_proj.out_signs, lw.is_global ? nullptr : lw.v_proj.out_signs,
+            lw.qkv_concat.M, lw.qkv_concat.M, active_tree_pos_);
+        if (lw.is_global && R >= 16 && bidir_end <= bidir_start && !active_tree_mask_) {
+          constexpr int kGlobTileCap = 5632;
+          auto* ws_v = reinterpret_cast<__half*>(d_mlp_out_);
+          auto* ws_kr = reinterpret_cast<__half*>(d_moe_in_);
+          auto* ws_m = d_moe_sum_;
+          auto* ws_l = d_moe_sum_ + static_cast<size_t>(R) * spec::kNumHeads;
+          ops::launch_gqa_prefill_glob_keqv_tiled(
+              d_q_rot_, nullptr, lw.d_v_sc, lw.d_k_norm,
+              R, spec::kNumHeads, lw.n_kv, pos0, lw.kv_cap,
+              ws_v, ws_kr, ws_m, ws_l, kGlobTileCap, d_attn_out_, stream_main_, lw.d_v_tq4);
+        } else {
+          tq::launch_gqa_attn_tq4(
+              d_q_rot_, lw.d_k_tq4, lw.d_k_sc, lw.d_k_qjl_sc, lw.d_v_tq4, lw.d_v_sc, lw.d_k_norm,
+              R, spec::kNumHeads, lw.n_kv, lw.hd, pos0, lw.kv_cap, lw.window, lw.is_global,
+              d_attn_out_, is_verify ? d_attn_split_buf_ : nullptr, stream_main_, nullptr, bidir_start, bidir_end,
+              false, active_tree_pos_, active_tree_mask_, active_tree_R_);
+        }
+      } else {
+        ops::launch_qk_norm_rope_kv_store_i8(
+            d_q_ptr, d_k_ptr, d_v_ptr, lw.d_q_norm, lw.d_k_norm,
+            R, spec::kNumHeads, lw.n_kv, lw.hd, lw.rot_pairs,
+            spec::kRmsNormEps, pos0, lw.kv_cap, lw.is_global,
+            d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, stream_main_,
+            lw.q_proj.out_signs, lw.k_proj.out_signs, lw.is_global ? nullptr : lw.v_proj.out_signs,
+            lw.qkv_concat.M, lw.qkv_concat.M, active_tree_pos_);
+        if (lw.is_global && R >= 16 && !cfg_.kv_fp16 && bidir_end <= bidir_start && !active_tree_mask_) {
+          constexpr int kGlobTileCap = 5632;
+          auto* ws_v = reinterpret_cast<__half*>(d_mlp_out_);
+          auto* ws_kr = reinterpret_cast<__half*>(d_moe_in_);
+          auto* ws_m = d_moe_sum_;
+          auto* ws_l = d_moe_sum_ + static_cast<size_t>(R) * spec::kNumHeads;
+          ops::launch_gqa_prefill_glob_keqv_tiled(
+              d_q_rot_, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
+              R, spec::kNumHeads, lw.n_kv, pos0, lw.kv_cap,
+              ws_v, ws_kr, ws_m, ws_l, kGlobTileCap, d_attn_out_, stream_main_);
+        } else {
+          ops::launch_gqa_attn_i8(
+              d_q_rot_, lw.d_k_i8, lw.d_k_sc, lw.d_v_i8, lw.d_v_sc, lw.d_k_norm,
+              R, spec::kNumHeads, lw.n_kv, lw.hd, pos0, lw.kv_cap, lw.window, lw.is_global,
+              d_attn_out_, is_verify ? d_attn_split_buf_ : nullptr, stream_main_, nullptr, bidir_start, bidir_end,
+              false, active_tree_pos_, active_tree_mask_, active_tree_R_);
+        }
+      }
+      if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_kv_ms += ms_since(tp); tp = now(); }
+
+      // 2.3 Batched O projection + 5-in-1 post_o_fused for all R rows
+      gpu::launch_rot_in_a8(d_attn_out_, lw.d_o_sign_in, R, lw.o_proj.K, lw.o_proj.rot_in,
+                            d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
+      run_dense_mm_a8(lw.o_proj, R, d_x_i8_, d_x_sc_, d_x_sum_, d_o_out_, stream_main_);
+      ops::launch_post_o_fused(
+          d_x_, d_o_out_, lw.o_proj.out_signs,
+          lw.d_attn_post_norm, lw.d_ffn_pre_norm_2, lw.d_router_scale, lw.d_ffn_norm, lw.d_mlp_gu_sign_in,
+          R, spec::kHiddenSize, spec::kRmsNormEps,
+          d_moe_in_, d_router_tmp_, d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
+      if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.attn_proj_ms += ms_since(tp); tp = now(); }
+
+      // 2.4 Batched router logits + top-8 select
+      ops::launch_router_logits_topk_gemma4(
+          d_router_tmp_, lw.d_router_proj_bf16, lw.d_per_expert_scale,
+          R, spec::kHiddenSize, spec::kNumExperts, spec::kTopK,
+          d_top_ids_, d_top_w_, d_router_logits_, stream_main_);
+    }
+
+    // Async router D2H (overlaps with Shared MLP!)
     cuda_chk(cudaEventRecord(ev_router_done_, stream_main_), "rec batch router");
     cuda_chk(cudaStreamWaitEvent(stream_d2h_, ev_router_done_, 0), "wait batch router");
     cuda_chk(cudaMemcpyAsync(h_top_ids_, d_top_ids_, static_cast<size_t>(R) * spec::kTopK * sizeof(int32_t),
@@ -2790,6 +2990,10 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       float wmx = 0.0f, wr2 = 0.0f;
       for (int k = 0; k < n_rk; ++k) {
         const int id = h_top_ids_[r * spec::kTopK + k];
+        if (id < 0 || id >= spec::kNumExperts) {
+          if (err) *err = "router returned invalid expert ID";
+          return false;
+        }
         const float wt = h_top_w_[r * spec::kTopK + k];
         if (wt >= wmx) { wr2 = wmx; wmx = wt; }
         else if (wt > wr2) wr2 = wt;
@@ -2990,6 +3194,10 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
           const int pidx = pair_of[r][k];
           if (pidx >= 0) {
             const int id = h_top_ids_[r * spec::kTopK + k];
+            if (id < 0 || id >= spec::kNumExperts) {
+              if (err) *err = "router returned invalid expert ID";
+              return false;
+            }
             rm.pair_idx[rm.count] = pidx;
             rm.dn_out_signs[rm.count] = lw.dev_exp[id].dn_out_signs;
             rm.weight[rm.count] = h_top_w_[r * spec::kTopK + k];
@@ -3057,6 +3265,12 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
           if (t_pcie_us < 0.75 * t_cpu_us) ++n_dec_pcie;
           else break;
         }
+      }
+      // CPU-only experts must remain in the suffix processed by the CPU.
+      if (n_dec_pcie > 0) {
+        auto end = std::partition(cold_exps.begin(), cold_exps.begin() + n_dec_pcie,
+                                  [&](int e) { return gpu_supported(lw.host_exp[e]); });
+        n_dec_pcie = static_cast<int>(end - cold_exps.begin());
       }
       // FineMoE preemption: pause promotion DMAs while urgent staged PCIe DMA is active!
       if (n_dec_pcie > 0) poll_async_promote(false, l);
@@ -3429,6 +3643,10 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
           }
         }
 
+        auto stage_end = std::partition(cold_exps.begin(), cold_exps.begin() + n_pcie,
+                                        [&](int e) { return gpu_supported(lw.host_exp[e]); });
+        n_pcie = static_cast<size_t>(stage_end - cold_exps.begin());
+
         // Pre-kick first 2 heavy cold experts on stream_pcie_ BEFORE CPU starts (zero-copy pinned DMA!)
         const bool pf_stage_q2 = (cfg_.vram_q2 || cfg_.vram_mixed_exact > 0) && q2_pinned_;
         if ((pf_stage_q2 || experts_pinned_) && n_pcie > 0) {
@@ -3563,7 +3781,12 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
             CopyJob jobs[7];
             int nj = 0;
             uint64_t loff = 0;
+            bool fits = true;
             auto pack = [&](const void* src, uint64_t nb) -> void* {
+              if (nb > stage_cap_bytes_ - loff) {
+                fits = false;
+                return nullptr;
+              }
               if (nb == 0 || !src) return nullptr;
               jobs[nj++] = {h_stage_[buf] + loff, src, static_cast<size_t>(nb)};
               void* dptr = d_stage_[buf] + loff;
@@ -3577,6 +3800,10 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
             d_dn_sr = static_cast<const uint16_t*>(pack(he.dn_s_row, spec::kHiddenSize * sizeof(uint16_t)));
             d_dn_os = static_cast<const uint32_t*>(pack(he.dn_out_signs, he.dn_out_sign_bytes));
             d_dn_is = static_cast<const uint32_t*>(pack(he.dn_sign_in, he.dn_in_sign_bytes));
+            if (!fits) {
+              if (err) *err = "expert exceeds staging capacity";
+              return false;
+            }
             struct PackCtx { CopyJob* jobs; int nj; };
             PackCtx pctx{jobs, nj};
             pool_->parallel_for([](void* c, int tid, int nth) {
@@ -3804,6 +4031,10 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
 bool Gemma4Engine::encode_image_file(const std::string& path, std::vector<float>& out_emb,
                                      int& out_n_tokens, int& out_proc_w, int& out_proc_h,
                                      double& out_ms, std::string* err) const {
+  if (cfg_.exact_f32 || cfg_.kv_fp16) {
+    if (err) *err = "Vision is incompatible with --exact or --kv-fp16";
+    return false;
+  }
   vision::VisionResult vr;
   if (!vision::encode_image_file(ff_, path, vr, err)) return false;
   out_n_tokens = vr.n_soft_tokens;
@@ -3817,6 +4048,10 @@ bool Gemma4Engine::encode_image_file(const std::string& path, std::vector<float>
 bool Gemma4Engine::encode_image_bytes(const uint8_t* data, size_t len, std::vector<float>& out_emb,
                                       int& out_n_tokens, int& out_proc_w, int& out_proc_h,
                                       double& out_ms, std::string* err) const {
+  if (cfg_.exact_f32 || cfg_.kv_fp16) {
+    if (err) *err = "Vision is incompatible with --exact or --kv-fp16";
+    return false;
+  }
   vision::VisionResult vr;
   if (!vision::encode_image_bytes(ff_, data, len, vr, err)) return false;
   out_n_tokens = vr.n_soft_tokens;
@@ -3827,6 +4062,15 @@ bool Gemma4Engine::encode_image_bytes(const uint8_t* data, size_t len, std::vect
   return true;
 }
 
+namespace {
+struct PrefillGuard {
+  bool& flag;
+  bool previous;
+  explicit PrefillGuard(bool& f) : flag(f), previous(f) { flag = true; }
+  ~PrefillGuard() { flag = previous; }
+};
+}  // namespace
+
 bool Gemma4Engine::prefill_multimodal(const int32_t* tokens, int n_tokens, int pos0,
                                       const std::vector<ImageSpan>& images,
                                       int32_t* next_token_out, float* max_logit_out,
@@ -3834,11 +4078,25 @@ bool Gemma4Engine::prefill_multimodal(const int32_t* tokens, int n_tokens, int p
   if (images.empty()) {
     return prefill_tokens(tokens, n_tokens, pos0, next_token_out, max_logit_out, err);
   }
-  if (n_tokens <= 0 || pos0 < 0 || pos0 + n_tokens > cfg_.max_ctx) {
+  PrefillGuard prefill_guard{in_prefill_};
+  if (cfg_.exact_f32 || cfg_.kv_fp16) {
+    if (err) *err = "Vision is incompatible with --exact or --kv-fp16";
+    return false;
+  }
+  if (n_tokens <= 0 || pos0 < 0 || n_tokens > cfg_.max_ctx - pos0 || images.size() > vision::kMaxImages) {
     if (err) *err = "prefill_multimodal: invalid length or exceeds max_ctx";
     return false;
   }
   const float emb_scale = std::sqrt(static_cast<float>(spec::kHiddenSize));
+  int previous_end = 0;
+  for (const auto& img : images) {
+    if (!img.emb_2816 || img.start_idx < previous_end || img.n_tokens <= 0 ||
+        img.n_tokens > spec::kMaxPrefillChunk || img.start_idx > n_tokens - img.n_tokens) {
+      if (err) *err = "invalid, overlapping or oversized image span";
+      return false;
+    }
+    previous_end = img.start_idx + img.n_tokens;
+  }
   int off = 0;
   std::vector<float> chunk_emb;
   while (off < n_tokens) {
@@ -3849,14 +4107,12 @@ bool Gemma4Engine::prefill_multimodal(const int32_t* tokens, int n_tokens, int p
       const int is0 = img.start_idx;
       const int is1 = img.start_idx + img.n_tokens;
       if (is0 >= off && is0 < off + chunk) {
-        if (is1 > off + chunk) {
-          if (is0 > off) chunk = is0 - off;
-          else chunk = std::min(spec::kMaxPrefillChunk, is1 - off);
+        if (b_end > b_start || is1 > off + chunk) {
+          chunk = is0 - off;
+          break;
         }
-        if (is0 >= off && is1 <= off + chunk) {
-          b_start = pos0 + is0;
-          b_end = pos0 + is1;
-        }
+        b_start = pos0 + is0;
+        b_end = pos0 + is1;
       }
     }
     chunk_emb.resize(static_cast<size_t>(chunk) * emb_dim_);
@@ -3916,7 +4172,7 @@ bool Gemma4Engine::step_batch_verify_stochastic(const int32_t* tokens, int R, in
   const int V = lm_head_.M;
 
   // Fallback when greedy, frequency_penalty active, missing pinned buffers, or exact_f32.
-  if (sp.temperature <= 0.0f || sp.frequency_penalty != 0.0f || !h_verify_pkts_ || !h_verify_rep_ || cfg_.exact_f32) {
+  if (sp.temperature <= 0.0f || sp.frequency_penalty != 0.0f || !h_verify_pkts_ || !h_verify_rep_ || cfg_.exact_f32 || cfg_.kv_fp16) {
     if (!step_batch(tokens, R, pos0, R, nullptr, nullptr, err, h_batch_logits_)) return false;
     out_vr = verify_stochastic_drafts(h_batch_logits_, V, n_dft, drafts, q_dists, sp, rng_state,
                                       history_before_drafts);
@@ -4381,6 +4637,8 @@ bool Gemma4Engine::enter_prefill_borrow(int R_big, PrefillBorrowCtx& ctx) {
     for (int e = 0; e < spec::kNumExperts; ++e) {
       if (!lw.dev_exp[e].resident) {
         const HostExpert& he = lw.host_exp[e];
+        // Borrowed prefill has no CPU path for cold experts.
+        if (!gpu_supported(he) || !(use_q2_b ? he.pinned_q2_blob : he.pinned_blob)) return false;
         cold_bytes[l] += align64(static_cast<size_t>(use_q2_b ? he.q2_blob_bytes : he.blob_bytes));
       }
     }
@@ -4427,6 +4685,7 @@ bool Gemma4Engine::enter_prefill_borrow(int R_big, PrefillBorrowCtx& ctx) {
   ctx.stage_bytes = stage_bytes;
   ctx.stage_used[0] = ctx.stage_used[1] = false;
   ctx.borrow_first = bf;
+  ctx.active = prefill_borrow_active_ = true;
   ctx.max_R = R_big;
 
   // Temporarily mark borrowed tail experts non-resident (pointers & slot metadata stay intact for restore!)
@@ -4477,7 +4736,6 @@ bool Gemma4Engine::enter_prefill_borrow(int R_big, PrefillBorrowCtx& ctx) {
   }
 
   ensure_borrow_host_buffers();
-  ctx.active = true;
   return true;
 }
 
@@ -4513,7 +4771,7 @@ void Gemma4Engine::exit_prefill_borrow(PrefillBorrowCtx& ctx) {
       }
     }
   }
-  ctx.active = false;
+  ctx.active = prefill_borrow_active_ = false;
   ctx.q2_borrow = false;
   ctx.borrow_first = 0;
 }
@@ -4854,6 +5112,10 @@ bool Gemma4Engine::prefill_chunk_borrowed(PrefillBorrowCtx& ctx, const int32_t* 
       }
       for (int k = 0; k < n_rk; ++k) {
         const int id = h_pf_top_ids_big_[r * spec::kTopK + k];
+        if (id < 0 || id >= spec::kNumExperts) {
+          if (err) *err = "router returned invalid expert ID";
+          return false;
+        }
         const float wt = h_pf_top_w_big_[r * spec::kTopK + k];
         exp_hit_counts_[l][id] += 1;
         exp_routes[static_cast<size_t>(id)].push_back({r, wt});
@@ -5013,11 +5275,7 @@ bool Gemma4Engine::prefill_tokens(const int32_t* tokens, int n_tokens, int pos0,
                                   std::string* err,
                                   bool compute_last_logits) {
   if (n_tokens <= 0) return true;
-  struct PrefillGuard {
-    bool& flag;
-    explicit PrefillGuard(bool& f) : flag(f) { flag = true; }
-    ~PrefillGuard() { flag = false; }
-  } prefill_guard{in_prefill_};
+  PrefillGuard prefill_guard{in_prefill_};
   const bool use_q2_b = (cfg_.vram_q2 || cfg_.vram_mixed_exact > 0) && q2_pinned_;
   const int min_r = use_q2_b ? 256 : 512;
   if (!dflash_prefill_cb_ && !cfg_.all_cpu_experts && !cfg_.exact_f32 && !cfg_.kv_fp16 &&

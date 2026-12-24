@@ -35,10 +35,37 @@ void handle_signal(int) {
   g_stop_server.store(true, std::memory_order_relaxed);
 }
 
+// Replace malformed UTF-8, including overlong encodings, surrogates and
+// code points above U+10FFFF. Streaming callers retain incomplete suffixes.
+std::string sanitize_utf8(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (size_t i = 0; i < s.size();) {
+    const unsigned char c = s[i];
+    if (c < 0x80) {
+      out.push_back(s[i++]);
+      continue;
+    }
+    const size_t n = c < 0xC2 || c > 0xF4 ? 0 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+    size_t j = 1;
+    while (j < n && i + j < s.size()) {
+      const unsigned char b = s[i + j];
+      if ((b & 0xC0) != 0x80) break;
+      if (j == 1 && ((c == 0xE0 && b < 0xA0) || (c == 0xED && b >= 0xA0) ||
+                     (c == 0xF0 && b < 0x90) || (c == 0xF4 && b >= 0x90))) break;
+      ++j;
+    }
+    if (j == n) out.append(s.data() + i, n);
+    else out += "\xEF\xBF\xBD";
+    i += j;
+  }
+  return out;
+}
+
 std::string json_escape(std::string_view s) {
   std::string out;
   out.reserve(s.size() + 16);
-  for (unsigned char c : s) {
+  for (unsigned char c : sanitize_utf8(s)) {
     switch (c) {
       case '"': out += "\\\""; break;
       case '\\': out += "\\\\"; break;
@@ -49,9 +76,10 @@ std::string json_escape(std::string_view s) {
       case '\t': out += "\\t"; break;
       default:
         if (c < 0x20u) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
-          out += buf;
+          constexpr char hex[] = "0123456789abcdef";
+          out += "\\u00";
+          out += hex[c >> 4];
+          out += hex[c & 15];
         } else {
           out.push_back(static_cast<char>(c));
         }
@@ -96,19 +124,13 @@ bool send_all(int fd, std::string_view data) {
 }
 
 void send_json_response(int fd, int status, const char* status_text, std::string_view body) {
-  std::string hdr;
-  hdr.reserve(512 + body.size());
-  char head[512];
-  std::snprintf(head, sizeof(head),
-                "HTTP/1.1 %d %s\r\n"
-                "Content-Type: application/json; charset=utf-8\r\n"
-                "Content-Length: %zu\r\n"
-                "Access-Control-Allow-Origin: *\r\n"
-                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                "Connection: close\r\n\r\n",
-                status, status_text, body.size());
-  hdr += head;
+  std::string hdr = "HTTP/1.1 " + std::to_string(status) + " " + status_text +
+      "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " +
+      std::to_string(body.size()) +
+      "\r\nAccess-Control-Allow-Origin: *\r\n"
+      "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+      "Connection: close\r\n\r\n";
   hdr += body;
   send_all(fd, hdr);
 }
@@ -209,15 +231,18 @@ std::string strip_gemma4_thinking(std::string_view s) {
   return std::string(tv.data(), tv.size());
 }
 
-// Render OpenAI messages[] into Gemma 4 chat template (also extracts any image_url items!)
-// Matches official Gemma 4 chat_template.jinja: trims message content, strips thinking blocks
-// from historical assistant turns (no fake empty thought channels), preserves trailing system turns.
-// If the final message is a trailing system/developer turn (e.g. lorebook appended at end) preceded by
-// earlier messages, writes its byte offset into `out_trailing_sys_byte_off` for SWA KV checkpointing.
-std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable_thinking,
-                                   std::vector<std::string>* out_image_urls = nullptr,
-                                   size_t* out_trailing_sys_byte_off = nullptr) {
-  if (out_trailing_sys_byte_off) *out_trailing_sys_byte_off = 0;
+struct PromptSegment {
+  enum class Kind { Text, ImageUrl };
+  Kind kind;
+  std::string value;
+};
+
+// Keep adjacent text together so chat template boundaries and BPE merges
+// are identical to a single text prompt. Only image parts split the text.
+bool render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable_thinking,
+                            std::vector<PromptSegment>& segments, size_t& trailing_sys_byte_off,
+                            std::string& err) {
+  size_t image_count = 0;
   std::string out = "<bos>";
   bool emitted_think_header = false;
   bool first_role_checked = false;
@@ -232,7 +257,6 @@ std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable
   }
 
   size_t valid_seen = 0;
-  std::string prev_role;
   bool open_model_turn = false;
   for (size_t idx = 0; idx < msgs.arr_val.size(); ++idx) {
     const auto& m = msgs.arr_val[idx];
@@ -253,83 +277,58 @@ std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable
       out += "<turn|>\n";
       open_model_turn = false;
     }
-    if (out_trailing_sys_byte_off && idx == last_valid_idx && valid_seen > 0 &&
+    if (!image_count && idx == last_valid_idx && valid_seen > 0 &&
         (role == "system" || role == "developer")) {
-      *out_trailing_sys_byte_off = out.size();
+      trailing_sys_byte_off = out.size();
     }
     const bool is_leading = (valid_seen == 0);
     ++valid_seen;
 
-    // Extract text and image_url parts from string content or OpenAI content-part array
-    // matching official Gemma 4 chat_template.jinja exact trimming & joining rules.
-    std::string content;
-    if (c_v && c_v->is_string()) {
-      content = c_v->str_val;
-    } else if (c_v && c_v->is_array()) {
-      for (const auto& part : c_v->arr_val) {
-        if (!part.is_object()) continue;
-        const auto* ty = part.find("type");
-        if (ty && ty->is_string() && (ty->str_val == "image_url" || ty->str_val == "image")) {
-          std::string url;
-          if (const auto* iu = part.find("image_url")) {
-            if (iu->is_string()) url = iu->str_val;
-            else if (iu->is_object()) {
-              if (const auto* u = iu->find("url"); u && u->is_string()) url = u->str_val;
-            }
-          }
-          if (!url.empty() && out_image_urls) {
-            out_image_urls->push_back(std::move(url));
-            content += "\x1eG4XIMG\x1e";
-          }
-          continue;
-        }
-        const auto* tv = part.find("text");
-        if (tv && tv->is_string()) {
-          if (role == "assistant") {
-            content += strip_gemma4_thinking(tv->str_val);
-          } else {
-            const std::string_view sv = trim_ws(tv->str_val);
-            content.append(sv.data(), sv.size());
-            if (is_leading && (role == "system" || role == "developer")) content += ' ';
-          }
-        }
-      }
-    }
-
-    if (is_leading && (role == "system" || role == "developer")) {
+    const bool leading_system = is_leading && (role == "system" || role == "developer");
+    if (leading_system) {
       out += "<|turn>system\n";
       if (enable_thinking && !emitted_think_header) {
         out += "<|think|>\n";
         emitted_think_header = true;
       }
-      if (c_v && c_v->is_string()) {
-        const std::string_view tv = trim_ws(content);
-        out.append(tv.data(), tv.size());
-      } else {
-        out += content;
-      }
-      out += "<turn|>\n";
     } else if (role == "assistant") {
-      if (!open_model_turn) {
-        out += "<|turn>model\n";
-        open_model_turn = true;
-      }
-      if (c_v && c_v->is_string()) {
-        out += strip_gemma4_thinking(content);
-      } else {
-        out += content;
-      }
+      if (!open_model_turn) out += "<|turn>model\n";
+      open_model_turn = true;
     } else {
       out += "<|turn>" + role + "\n";
-      if (c_v && c_v->is_string()) {
-        const std::string_view tv = trim_ws(content);
-        out.append(tv.data(), tv.size());
-      } else {
-        out += content;
-      }
-      out += "<turn|>\n";
     }
-    prev_role = role;
+
+    auto append_text = [&](const std::string& text) {
+      if (role == "assistant") out += strip_gemma4_thinking(text);
+      else out += trim_ws(text);
+    };
+    if (c_v && c_v->is_string()) {
+      append_text(c_v->str_val);
+    } else if (c_v && c_v->is_array()) {
+      for (const auto& part : c_v->arr_val) {
+        const auto* ty = part.find("type");
+        const auto* iu = part.find("image_url");
+        if (iu || (ty && ty->is_string() && (ty->str_val == "image_url" || ty->str_val == "image"))) {
+          const auto* url = iu && iu->is_object() ? iu->find("url") : iu;
+          if (!url || !url->is_string() || trim_ws(url->str_val).empty() ||
+              url->str_val.find('\0') != std::string::npos) {
+            err = "Invalid or empty image_url";
+            return false;
+          }
+          if (++image_count > g4x::vision::kMaxImages) {
+            err = "At most 8 images per request";
+            return false;
+          }
+          if (!out.empty()) segments.push_back({PromptSegment::Kind::Text, std::move(out)});
+          out.clear();
+          segments.push_back({PromptSegment::Kind::ImageUrl, url->str_val});
+        } else if (const auto* tv = part.find("text"); tv && tv->is_string()) {
+          append_text(tv->str_val);
+          if (leading_system) out += ' ';
+        }
+      }
+    }
+    if (role != "assistant") out += "<turn|>\n";
   }
   if (open_model_turn) {
     out += "<turn|>\n";
@@ -338,15 +337,18 @@ std::string render_gemma4_messages(const g4x::json_min::Value& msgs, bool enable
   if (!enable_thinking) {
     out += "<|channel>thought\n<channel|>";
   }
-  return out;
+  segments.push_back({PromptSegment::Kind::Text, std::move(out)});
+  return true;
 }
 
-// Check if `text` ends with or contains any stop sequence; returns earliest cut position or npos.
-size_t find_stop_seq(const std::string& text, const std::vector<std::string>& stops) {
+// Only matches touching the newly appended bytes can be new.
+size_t find_stop_seq(const std::string& text, size_t previous_size,
+                     const std::vector<std::string>& stops) {
   size_t best = std::string::npos;
   for (const auto& st : stops) {
     if (st.empty()) continue;
-    const size_t p = text.find(st);
+    const size_t start = previous_size >= st.size() ? previous_size - st.size() + 1 : 0;
+    const size_t p = text.find(st, start);
     if (p != std::string::npos && (best == std::string::npos || p < best)) {
       best = p;
     }
@@ -377,6 +379,9 @@ int main(int argc, char** argv) {
   int tree_depth = 6;
   int tree_mode = -1;  // -1=default linear, 1=opt-in --tree, 0=auto
   bool mtp_full_vocab = false;
+  std::string mtp_shortlist_path;
+  const char* file_images_env = std::getenv("G4X_ALLOW_FILE_IMAGES");
+  bool allow_file_images = file_images_env && std::strcmp(file_images_env, "1") == 0;
   bool use_prompt_lookup = false;  // Opt-in via --prompt-lookup
 
   for (int i = 1; i < argc; ++i) {
@@ -403,12 +408,15 @@ int main(int argc, char** argv) {
     else if (a == "--moe-topk" && i + 1 < argc) cfg.moe_topk = std::atoi(argv[++i]);
     else if (a == "--moe-wthr" && i + 1 < argc) cfg.moe_wthr = std::atof(argv[++i]);
     else if (a == "--mtp-full-vocab") mtp_full_vocab = true;
+    else if (a == "--mtp-shortlist" && i + 1 < argc) mtp_shortlist_path = argv[++i];
+    else if (a == "--no-verify-graph") cfg.verify_cuda_graph = false;
     else if (a == "--vram-q2") cfg.vram_q2 = true;
     else if (a == "--vram-mixed" && i + 1 < argc) cfg.vram_mixed_exact = std::atoi(argv[++i]);
     else if (a == "--pcie-frac" && i + 1 < argc) cfg.pcie_frac = std::atof(argv[++i]);
     else if (a == "--expert-profile" && i + 1 < argc) cfg.expert_profile_path = argv[++i];
     else if (a == "--expert-profile-ro") cfg.expert_profile_readonly = true;
     else if (a == "--no-pin-ram") cfg.pin_ram_experts = false;
+    else if (a == "--allow-file-images") allow_file_images = true;
     else if (a == "--prompt-lookup") use_prompt_lookup = true;
     else if (a == "--no-prompt-lookup") use_prompt_lookup = false;
     else if (a == "--model-name" && i + 1 < argc) model_name = argv[++i];
@@ -417,6 +425,8 @@ int main(int argc, char** argv) {
     else if (a == "--dense-q6-mask" && i + 1 < argc) { cfg.dense_q6_mask = std::atoi(argv[++i]); cfg.dense_q4 = ((cfg.dense_q4_mask | cfg.dense_q6_mask) != 0); }
     else if (a == "--rebuild-q4") cfg.rebuild_q4_cache = true;
     else if (a == "--all-cpu") cfg.all_cpu_experts = true;
+    else if (a == "--exact") cfg.exact_f32 = true;
+    else if (a == "--kv-fp16") cfg.kv_fp16 = true;
     else if (a == "--kv-tq") cfg.kv_tq = true;
     else if (a == "--cold-q2") cfg.cold_q2 = true;
     else if (a == "--cold-q2-thr" && i + 1 < argc) cfg.cold_q2_hobbit_thr = std::atof(argv[++i]);
@@ -446,6 +456,8 @@ int main(int argc, char** argv) {
           "  --tree-nodes <N>         Max Tree-MTP nodes (default 8)\n"
           "  --tree-depth <D>         Max Tree-MTP depth (default 6)\n"
           "  --mtp-full-vocab         Disable FR-Spec 32K KO+EN MTP shortlist (use full 262K vocab)\n"
+          "  --mtp-shortlist <path>   Build FR-Spec 32K shortlist from G4X_SHORTLIST_V1 or UTF-8 corpus\n"
+          "  --no-verify-graph        Disable target verify pre-MoE CUDA Graph capture (R in 2..8)\n"
           "  --vram-q2                Store all VRAM-resident MoE experts as GPU-native Q2_LM (2.25 bpw)\n"
           "  --vram-mixed <N>         HOBBIT-VRAM: keep top N hottest experts exact 4.5bpw, rest Q2_LM\n"
           "  --moe-topk <K>           Opt-in middle-layer MoE top-K pruning (4..8, default 8=off, L0/L29 full)\n"
@@ -463,6 +475,9 @@ int main(int argc, char** argv) {
           "  --rebuild-cold-q2        Force rebuild of model.fitq.g4x_cold_q2 sidecar\n"
           "  --rebuild-q4             Force rebuild of model.fitq.g4x_q4 sidecar\n"
           "  --no-pin-ram             Disable contiguous pinned RAM expert arena\n"
+          "  --allow-file-images      Allow local file:// image URLs (trusted clients only)\n"
+          "  --exact                  Exact FP32 reference path (no Vision or MTP)\n"
+          "  --kv-fp16                FP16 KV cache (no Vision or MTP)\n"
           "  --prompt-lookup          Enable opt-in context prompt-lookup auxiliary drafter\n"
           "  --model-name <id>        Reported OpenAI model id\n");
       return 0;
@@ -472,7 +487,15 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "Error: --model <dir> (or G4X_MODEL_DIR) is required.\n");
     return 1;
   }
-  if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = 320;
+  if (cfg.max_ctx < 3) {
+    std::fprintf(stderr, "Error: --ctx must allow a prompt and generation.\n");
+    return 1;
+  }
+  if (!mtp_path.empty() && (cfg.kv_fp16 || cfg.exact_f32)) {
+    std::fprintf(stderr, "Error: --mtp is incompatible with --kv-fp16 or --exact.\n");
+    return 1;
+  }
+  if (!dflash_dir.empty()) cfg.mtp_vram_reserve_mib = g4x::DFlashDrafter::vram_reserve_mib(cfg.max_ctx);
   else if (!eagle3_dir.empty()) cfg.mtp_vram_reserve_mib = 165;
   else if (!mtp_path.empty()) cfg.mtp_vram_reserve_mib = mtp_full_vocab ? 240 : 115;
   if (cfg.vram_q2 && !user_spec_k) spec_k = 6;
@@ -519,7 +542,9 @@ int main(int argc, char** argv) {
     std::vector<int32_t> shortlist;
     const std::vector<int32_t>* sl_ptr = nullptr;
     if (!mtp_full_vocab) {
-      shortlist = tok.build_ko_en_shortlist(32768);
+      shortlist = mtp_shortlist_path.empty()
+          ? tok.build_ko_en_shortlist(32768)
+          : tok.build_corpus_shortlist(mtp_shortlist_path, 32768);
       sl_ptr = &shortlist;
     }
     if (!mtp.load(mtp_path.c_str(), &err, sl_ptr)) {
@@ -604,29 +629,24 @@ int main(int argc, char** argv) {
     }
 
     if (req.method == "GET" && req.path == "/health") {
-      char buf[512];
-      std::snprintf(
-          buf, sizeof(buf),
-          "{\"status\":\"ok\",\"engine\":\"g4x\",\"model\":\"%s\",\"max_ctx\":%d,"
-          "\"vram_experts\":%d,\"total_experts\":%d,\"mtp\":%s,\"eagle3\":%s,\"cached_tokens\":%zu}",
-          json_escape(model_name).c_str(), cfg.max_ctx,
-          engine.stats().vram_experts, engine.stats().total_experts,
-          mtp.is_loaded() ? "true" : "false",
-          eagle3.is_loaded() ? "true" : "false", cached_tokens.size());
-      send_json_response(cfd, 200, "OK", buf);
+      const std::string body = "{\"status\":\"ok\",\"engine\":\"g4x\",\"model\":\"" +
+          json_escape(model_name) + "\",\"max_ctx\":" + std::to_string(cfg.max_ctx) +
+          ",\"vram_experts\":" + std::to_string(engine.stats().vram_experts) +
+          ",\"total_experts\":" + std::to_string(engine.stats().total_experts) +
+          ",\"mtp\":" + (mtp.is_loaded() ? "true" : "false") +
+          ",\"eagle3\":" + (eagle3.is_loaded() ? "true" : "false") +
+          ",\"cached_tokens\":" + std::to_string(cached_tokens.size()) + "}";
+      send_json_response(cfd, 200, "OK", body);
       ::close(cfd);
       continue;
     }
 
     if (req.method == "GET" && req.path == "/v1/models") {
       const long long now_ts = static_cast<long long>(std::time(nullptr));
-      char buf[512];
-      std::snprintf(
-          buf, sizeof(buf),
-          "{\"object\":\"list\",\"data\":[{\"id\":\"%s\",\"object\":\"model\","
-          "\"created\":%lld,\"owned_by\":\"g4x\"}]}",
-          json_escape(model_name).c_str(), now_ts);
-      send_json_response(cfd, 200, "OK", buf);
+      const std::string body = "{\"object\":\"list\",\"data\":[{\"id\":\"" +
+          json_escape(model_name) + "\",\"object\":\"model\",\"created\":" +
+          std::to_string(now_ts) + ",\"owned_by\":\"g4x\"}]}";
+      send_json_response(cfd, 200, "OK", body);
       ::close(cfd);
       continue;
     }
@@ -652,9 +672,9 @@ int main(int argc, char** argv) {
 
       int max_tokens = 512;
       if (const auto* v = root.find("max_tokens"); v && v->is_number())
-        max_tokens = std::max(1, static_cast<int>(v->as_double()));
+        max_tokens = static_cast<int>(std::clamp(v->as_double(), 1.0, static_cast<double>(cfg.max_ctx)));
       else if (const auto* v2 = root.find("max_completion_tokens"); v2 && v2->is_number())
-        max_tokens = std::max(1, static_cast<int>(v2->as_double()));
+        max_tokens = static_cast<int>(std::clamp(v2->as_double(), 1.0, static_cast<double>(cfg.max_ctx)));
 
       g4x::SamplingParams sp;
       if (const auto* v = root.find("temperature"); v && v->is_number())
@@ -701,76 +721,69 @@ int main(int argc, char** argv) {
         }
       }
 
-      std::vector<std::string> image_urls;
+      std::vector<PromptSegment> segments;
       size_t trailing_sys_byte_off = 0;
-      const std::string prompt_str =
-          render_gemma4_messages(*msgs, enable_thinking, &image_urls, &trailing_sys_byte_off);
+      std::string img_err_msg;
+      bool img_err = !render_gemma4_messages(*msgs, enable_thinking, segments,
+                                            trailing_sys_byte_off, img_err_msg);
       std::vector<int32_t> prompt_ids;
       size_t stable_prefix_len = 0;
       std::vector<std::vector<float>> img_embs;
+      img_embs.reserve(8);
       std::vector<g4x::Gemma4Engine::ImageSpan> img_spans;
-      bool img_err = false;
-      std::string img_err_msg;
+      auto append_tokens = [&](std::string_view text) {
+        const auto ids = tok.encode(text, false);
+        prompt_ids.insert(prompt_ids.end(), ids.begin(), ids.end());
+      };
+      for (const auto& seg : segments) {
+        if (img_err) break;
+        if (seg.kind == PromptSegment::Kind::Text) {
+          std::string_view text = seg.value;
+          if (segments.size() == 1 && trailing_sys_byte_off > 0) {
+            append_tokens(text.substr(0, trailing_sys_byte_off));
+            stable_prefix_len = prompt_ids.size();
+            text.remove_prefix(trailing_sys_byte_off);
+          }
+          append_tokens(text);
+          continue;
+        }
 
-      if (image_urls.empty()) {
-        if (trailing_sys_byte_off > 0 && trailing_sys_byte_off < prompt_str.size()) {
-          // Exact tokenization boundary (trailing system turn starts with added token "<|turn>").
-          prompt_ids = tok.encode(std::string_view(prompt_str).substr(0, trailing_sys_byte_off), false);
-          stable_prefix_len = prompt_ids.size();
-          const auto tail_ids = tok.encode(std::string_view(prompt_str).substr(trailing_sys_byte_off), false);
-          prompt_ids.insert(prompt_ids.end(), tail_ids.begin(), tail_ids.end());
+        if (img_embs.size() >= 8) {
+          img_err_msg = "Too many images in a single request (max 8)";
+          img_err = true;
+          break;
+        }
+        const std::string& url = seg.value;
+        int n_soft = 0, pw = 0, ph = 0;
+        double vms = 0.0;
+        auto& emb = img_embs.emplace_back();
+        bool ok = false;
+        if (cfg.exact_f32 || cfg.kv_fp16) {
+          img_err_msg = "Vision is incompatible with --exact or --kv-fp16";
+        } else if (url.rfind("data:", 0) == 0) {
+          const size_t comma = url.find(',');
+          std::vector<uint8_t> raw;
+          if (comma == std::string::npos || comma < 12 || url.compare(comma - 7, 7, ";base64") ||
+              !g4x::vision::decode_base64(url.substr(comma + 1), raw)) {
+            img_err_msg = "Malformed base64 image URL";
+          } else {
+            ok = engine.encode_image_bytes(raw.data(), raw.size(), emb, n_soft, pw, ph, vms, &img_err_msg);
+          }
+        } else if (allow_file_images && url.rfind("file://", 0) == 0 && url.size() > 7) {
+          ok = engine.encode_image_file(url.substr(7), emb, n_soft, pw, ph, vms, &img_err_msg);
         } else {
-          prompt_ids = tok.encode(prompt_str, false);
+          img_err_msg = "Unsupported or disabled image_url (use a base64 data URL)";
         }
-      } else {
-        const std::string marker = "\x1eG4XIMG\x1e";
-        size_t cur = 0, img_i = 0;
-        img_embs.resize(image_urls.size());
-        while (cur < prompt_str.size()) {
-          const size_t mp = prompt_str.find(marker, cur);
-          const std::string seg = prompt_str.substr(cur, (mp == std::string::npos) ? std::string::npos : (mp - cur));
-          if (!seg.empty()) {
-            const auto seg_ids = tok.encode(seg, false);
-            prompt_ids.insert(prompt_ids.end(), seg_ids.begin(), seg_ids.end());
-          }
-          if (mp == std::string::npos) break;
-          if (img_i < image_urls.size()) {
-            const std::string& url = image_urls[img_i];
-            int n_soft = 0, pw = 0, ph = 0;
-            double vms = 0.0;
-            bool ok = false;
-            if (url.rfind("data:", 0) == 0) {
-              const size_t comma = url.find(',');
-              if (comma != std::string::npos) {
-                std::vector<uint8_t> raw;
-                if (g4x::vision::decode_base64(url.substr(comma + 1), raw)) {
-                  ok = engine.encode_image_bytes(raw.data(), raw.size(), img_embs[img_i],
-                                                 n_soft, pw, ph, vms, &img_err_msg);
-                } else {
-                  img_err_msg = "Invalid base64 image data";
-                }
-              } else {
-                img_err_msg = "Malformed data URL";
-              }
-            } else if (url.rfind("file://", 0) == 0) {
-              ok = engine.encode_image_file(url.substr(7), img_embs[img_i], n_soft, pw, ph, vms, &img_err_msg);
-            } else {
-              img_err_msg = "Unsupported image_url scheme (use data:...;base64,... or file://...)";
-            }
-            if (!ok) {
-              img_err = true;
-              break;
-            }
-            std::printf("[g4x-serve] Vision encoded %dx%d -> %d soft tokens in %.1f ms\n", pw, ph, n_soft, vms);
-            prompt_ids.push_back(g4x::vision::kBoiTokenId);
-            const int start_idx = static_cast<int>(prompt_ids.size());
-            for (int k = 0; k < n_soft; ++k) prompt_ids.push_back(g4x::vision::kImageTokenId);
-            prompt_ids.push_back(g4x::vision::kEoiTokenId);
-            img_spans.push_back({start_idx, n_soft, img_embs[img_i].data()});
-            ++img_i;
-          }
-          cur = mp + marker.size();
+        if (!ok) {
+          img_err = true;
+          break;
         }
+        std::printf("[g4x-serve] Vision encoded %dx%d -> %d soft tokens in %.1f ms\n", pw, ph, n_soft, vms);
+        prompt_ids.push_back(g4x::vision::kBoiTokenId);
+        const int start_idx = static_cast<int>(prompt_ids.size());
+        prompt_ids.insert(prompt_ids.end(), n_soft, g4x::vision::kImageTokenId);
+        prompt_ids.push_back(g4x::vision::kEoiTokenId);
+        img_spans.push_back({start_idx, n_soft, emb.data()});
       }
       if (img_err) {
         send_json_response(cfd, 400, "Bad Request",
@@ -778,18 +791,19 @@ int main(int argc, char** argv) {
         ::close(cfd);
         continue;
       }
-      if (prompt_ids.empty() || static_cast<int>(prompt_ids.size()) >= cfg.max_ctx) {
+      if (prompt_ids.empty() || prompt_ids.size() >= static_cast<size_t>(cfg.max_ctx - 1)) {
         send_json_response(cfd, 400, "Bad Request",
                            "{\"error\":{\"message\":\"Prompt exceeds max_ctx\"}}");
         ::close(cfd);
         continue;
       }
-      max_tokens = std::min(max_tokens, cfg.max_ctx - static_cast<int>(prompt_ids.size()) - 1);
+      max_tokens = std::clamp(max_tokens, 1, cfg.max_ctx - static_cast<int>(prompt_ids.size()) - 1);
 
       // SWA-safe KV prefix cache reuse (with zero-VRAM SWA ring checkpoint restore for trailing system turns)
       size_t lcp = 0;
       bool restored_ckpt = false;
-      if (img_spans.empty() && !dflash.is_loaded() && !eagle3.is_loaded()) {
+      const bool cacheable = img_spans.empty() && !dflash.is_loaded() && !eagle3.is_loaded();
+      if (cacheable) {
         const size_t lim = std::min(cached_tokens.size(), prompt_ids.size());
         while (lcp < lim && cached_tokens[lcp] == prompt_ids[lcp]) ++lcp;
         if (lcp > 0) {
@@ -838,7 +852,7 @@ int main(int argc, char** argv) {
       const int n_eval = static_cast<int>(prompt_ids.size() - lcp);
       cur_prefill_toks = prompt_ids.data();
       bool pp_ok = false;
-      const bool want_ckpt = img_spans.empty() && !dflash.is_loaded() && !eagle3.is_loaded() &&
+      const bool want_ckpt = cacheable &&
                              stable_prefix_len >= 512 && stable_prefix_len < prompt_ids.size() &&
                              (prompt_ids.size() - stable_prefix_len) >= 128 && lcp < stable_prefix_len;
       if (!img_spans.empty()) {
@@ -874,7 +888,7 @@ int main(int argc, char** argv) {
         ::close(cfd);
         continue;
       }
-      if (img_spans.empty()) {
+      if (cacheable) {
         cached_tokens = prompt_ids;
       } else {
         cached_tokens.clear();  // don't cache raw <|image|> placeholder tokens across turns
@@ -892,6 +906,8 @@ int main(int argc, char** argv) {
       const long long created_ts = static_cast<long long>(std::time(nullptr));
       const std::string esc_model = json_escape(model_name);
 
+      bool client_alive = true;
+      bool decode_err = false;
       if (stream) {
         const std::string sse_hdr =
             "HTTP/1.1 200 OK\r\n"
@@ -899,16 +915,12 @@ int main(int argc, char** argv) {
             "Cache-Control: no-cache\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Connection: close\r\n\r\n";
-        send_all(cfd, sse_hdr);
-        // Role delta chunk
-        char role_chunk[1024];
-        std::snprintf(
-            role_chunk, sizeof(role_chunk),
-            "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,"
-            "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},"
-            "\"finish_reason\":null}]}\n\n",
-            comp_id.c_str(), created_ts, esc_model.c_str());
-        send_all(cfd, role_chunk);
+        const std::string role_chunk =
+            "data: {\"id\":\"" + comp_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+            std::to_string(created_ts) + ",\"model\":\"" + esc_model +
+            "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},"
+            "\"finish_reason\":null}]}\n\n";
+        client_alive = send_all(cfd, sse_hdr) && send_all(cfd, role_chunk);
       }
 
       const auto td0 = std::chrono::steady_clock::now();
@@ -920,7 +932,6 @@ int main(int argc, char** argv) {
       std::string full_text;
       size_t emitted_bytes = 0;
       const char* finish_reason = "length";
-      bool client_alive = true;
       int64_t total_drafted = 0, total_accepted = 0;
 
       auto emit_token = [&](int32_t tid) -> bool {
@@ -931,10 +942,11 @@ int main(int argc, char** argv) {
         gen_ids.push_back(tid);
         all_ids.push_back(tid);
         const std::string piece = tok.decode_token(tid);
+        const size_t prev_size = full_text.size();
         full_text += piece;
 
         if (!stop_seqs.empty()) {
-          const size_t cut = find_stop_seq(full_text, stop_seqs);
+          const size_t cut = find_stop_seq(full_text, prev_size, stop_seqs);
           if (cut != std::string::npos) {
             full_text.resize(cut);
             finish_reason = "stop";
@@ -1000,6 +1012,7 @@ int main(int argc, char** argv) {
             g4x::StochasticVerifyResult vr;
             if (!engine.step_batch_verify_stochastic(
                     verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, rng, all_ids, vr, &err)) {
+              decode_err = true;
               cached_tokens.clear(); kv_written_max = 0; swa_valid_min = 0; swa_ckpt.pos = 0; swa_ckpt_tokens.clear(); break;
             }
             bool keep_going = true;
@@ -1024,7 +1037,8 @@ int main(int argc, char** argv) {
           for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
           verify_pred.resize(static_cast<size_t>(R));
           if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
-            cached_tokens.clear(); kv_written_max = 0; swa_ckpt.pos = 0; swa_ckpt_tokens.clear(); break;
+            decode_err = true;
+            cached_tokens.clear(); kv_written_max = 0; swa_valid_min = 0; swa_ckpt.pos = 0; swa_ckpt_tokens.clear(); break;
           }
           int acc = 0;
           bool keep_going = true;
@@ -1062,6 +1076,7 @@ int main(int argc, char** argv) {
             g4x::StochasticVerifyResult vr;
             if (!engine.step_batch_verify_stochastic(
                     verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, rng, all_ids, vr, &err)) {
+              decode_err = true;
               cached_tokens.clear(); kv_written_max = 0; swa_valid_min = 0; swa_ckpt.pos = 0; swa_ckpt_tokens.clear(); break;
             }
             bool keep_going = true;
@@ -1086,7 +1101,8 @@ int main(int argc, char** argv) {
           for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
           verify_pred.resize(static_cast<size_t>(R));
           if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
-            cached_tokens.clear(); kv_written_max = 0; swa_ckpt.pos = 0; swa_ckpt_tokens.clear(); break;
+            decode_err = true;
+            cached_tokens.clear(); kv_written_max = 0; swa_valid_min = 0; swa_ckpt.pos = 0; swa_ckpt_tokens.clear(); break;
           }
           int acc = 0;
           bool keep_going = true;
@@ -1109,6 +1125,7 @@ int main(int argc, char** argv) {
           if (!engine.step_token(fed_tok, pos++, true, &next_tok, nullptr, &err,
                                  stochastic ? &sp : nullptr, stochastic ? &rng : nullptr,
                                  stochastic ? &all_ids : nullptr)) {
+            decode_err = true;
             cached_tokens.clear();
             kv_written_max = 0;
             swa_valid_min = 0;
@@ -1116,7 +1133,7 @@ int main(int argc, char** argv) {
             swa_ckpt_tokens.clear();
             break;
           }
-          cached_tokens.push_back(fed_tok);
+          if (cacheable) cached_tokens.push_back(fed_tok);
           note_kv_written(static_cast<size_t>(pos));
         }
       } else {
@@ -1134,7 +1151,7 @@ int main(int argc, char** argv) {
           const float* tap_ptr = engine.d_tap_rows() + static_cast<size_t>(tap_row_idx) * g4x::spec::kHiddenSize;
 
           if (!cfg.kv_fp16 && !cfg.exact_f32 && (tree_mode == 1 || (tree_mode == 0 && stochastic)) &&
-              tree_nodes > 1 && !(use_prompt_lookup && pl_cooldown == 0)) {
+              tree_nodes > 1 && !(!stochastic && use_prompt_lookup && pl_cooldown == 0)) {
             const int eff_nodes = std::min({tree_nodes, g4x::spec::kMaxVerifyRows, rem + 1});
             if (eff_nodes >= 2) {
               g4x::SpecTree tree;
@@ -1153,6 +1170,7 @@ int main(int argc, char** argv) {
                      engine.step_tree_greedy(tree, pos, acc_toks, bonus_tok, tap_row, &err);
               }
               if (!ok) {
+                decode_err = true;
                 cached_tokens.clear();
                 kv_written_max = 0;
                 swa_valid_min = 0;
@@ -1162,10 +1180,10 @@ int main(int argc, char** argv) {
               }
               total_drafted += (tree.n_nodes - 1);
               note_kv_written(static_cast<size_t>(pos + tree.n_nodes));
-              cached_tokens.push_back(next_tok);
+              if (cacheable) cached_tokens.push_back(next_tok);
               bool keep_going = true;
               for (int32_t dtok : acc_toks) {
-                cached_tokens.push_back(dtok);
+                if (cacheable) cached_tokens.push_back(dtok);
                 if (!emit_token(dtok)) { keep_going = false; break; }
               }
               total_accepted += static_cast<int64_t>(acc_toks.size());
@@ -1190,6 +1208,7 @@ int main(int argc, char** argv) {
             g4x::StochasticVerifyResult vr;
             if (!engine.step_batch_verify_stochastic(
                     verify_in.data(), R, pos, drafts.data(), q_dists.data(), sp, rng, all_ids, vr, &err)) {
+              decode_err = true;
               cached_tokens.clear();
               kv_written_max = 0;
               swa_valid_min = 0;
@@ -1198,12 +1217,12 @@ int main(int argc, char** argv) {
               break;
             }
             note_kv_written(static_cast<size_t>(pos + R));
-            cached_tokens.push_back(verify_in[0]);
+            if (cacheable) cached_tokens.push_back(verify_in[0]);
 
             bool keep_going = true;
             for (int a = 0; a < vr.accepted; ++a) {
               const int32_t dtok = drafts[static_cast<size_t>(a)];
-              cached_tokens.push_back(dtok);
+              if (cacheable) cached_tokens.push_back(dtok);
               if (!emit_token(dtok)) {
                 keep_going = false;
                 break;
@@ -1238,6 +1257,7 @@ int main(int argc, char** argv) {
           for (int i = 0; i < n_dft; ++i) verify_in[static_cast<size_t>(1 + i)] = drafts[static_cast<size_t>(i)];
           verify_pred.resize(static_cast<size_t>(R));
           if (!engine.step_batch(verify_in.data(), R, pos, R, verify_pred.data(), nullptr, &err)) {
+            decode_err = true;
             cached_tokens.clear();
             kv_written_max = 0;
             swa_valid_min = 0;
@@ -1246,14 +1266,14 @@ int main(int argc, char** argv) {
             break;
           }
           note_kv_written(static_cast<size_t>(pos + R));
-          cached_tokens.push_back(verify_in[0]);
+          if (cacheable) cached_tokens.push_back(verify_in[0]);
 
           int acc = 0;
           bool keep_going = true;
           while (acc < n_dft && verify_pred[static_cast<size_t>(acc)] == drafts[static_cast<size_t>(acc)]) {
             const int32_t dtok = drafts[static_cast<size_t>(acc)];
             ++acc;
-            cached_tokens.push_back(dtok);
+            if (cacheable) cached_tokens.push_back(dtok);
             if (!emit_token(dtok)) {
               keep_going = false;
               break;
@@ -1272,7 +1292,7 @@ int main(int argc, char** argv) {
       const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
 
       if (stream) {
-        if (client_alive && full_text.size() > emitted_bytes) {
+        if (client_alive && !decode_err && full_text.size() > emitted_bytes) {
           const std::string_view raw_rem(full_text.data() + emitted_bytes, full_text.size() - emitted_bytes);
           const size_t ok_len = utf8_complete_len(raw_rem);
           if (ok_len > 0) {
@@ -1285,48 +1305,56 @@ int main(int argc, char** argv) {
             client_alive = send_all(cfd, chunk);
           }
         }
-        if (client_alive) {
+        if (client_alive && decode_err) {
+          std::string err_chunk =
+              "data: {\"error\":{\"message\":\"Decode failed: " +
+              json_escape(err.empty() ? std::string("engine error") : err) +
+              "\"}}\n\ndata: [DONE]\n\n";
+          send_all(cfd, err_chunk);
+        } else if (client_alive) {
           const double pp_tps = (pp_ms > 0.0) ? (n_eval * 1000.0 / pp_ms) : 0.0;
           const double dec_tps = (dec_ms > 0.0) ? (gen_ids.size() * 1000.0 / dec_ms) : 0.0;
-          char fin[1536];
+          char num_buf[512];
           std::snprintf(
-              fin, sizeof(fin),
-              "data: {\"id\":\"%s\",\"object\":\"chat.completion.chunk\",\"created\":%lld,"
-              "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}],"
+              num_buf, sizeof(num_buf),
               "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu,"
               "\"prompt_tokens_details\":{\"cached_tokens\":%zu}},"
               "\"timings\":{\"prompt_ms\":%.1f,\"prompt_eval_tokens\":%d,\"cache_n\":%zu,"
-              "\"prompt_per_second\":%.1f,\"predicted_ms\":%.1f,\"predicted_per_second\":%.2f}}\n\n"
-              "data: [DONE]\n\n",
-              comp_id.c_str(), created_ts, esc_model.c_str(), finish_reason,
+              "\"prompt_per_second\":%.1f,\"predicted_ms\":%.1f,\"predicted_per_second\":%.2f}}",
               prompt_ids.size(), gen_ids.size(), prompt_ids.size() + gen_ids.size(), lcp,
               pp_ms, n_eval, lcp, pp_tps, dec_ms, dec_tps);
+          std::string fin =
+              "data: {\"id\":\"" + comp_id + "\",\"object\":\"chat.completion.chunk\",\"created\":" +
+              std::to_string(created_ts) + ",\"model\":\"" + esc_model +
+              "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish_reason + "\"}]," +
+              num_buf + "\n\ndata: [DONE]\n\n";
           send_all(cfd, fin);
         }
+      } else if (decode_err) {
+        send_json_response(cfd, 500, "Internal Server Error",
+                           "{\"error\":{\"message\":\"Decode failed: " +
+                           json_escape(err.empty() ? std::string("engine error") : err) + "\"}}");
       } else {
         const double pp_tps = (pp_ms > 0.0) ? (n_eval * 1000.0 / pp_ms) : 0.0;
         const double dec_tps = (dec_ms > 0.0) ? (gen_ids.size() * 1000.0 / dec_ms) : 0.0;
         std::string body;
-        body.reserve(full_text.size() + 1024);
-        char head[1024];
-        std::snprintf(
-            head, sizeof(head),
-            "{\"id\":\"%s\",\"object\":\"chat.completion\",\"created\":%lld,\"model\":\"%s\","
-            "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"",
-            comp_id.c_str(), created_ts, esc_model.c_str());
-        body += head;
+        body.reserve(full_text.size() + esc_model.size() + 1024);
+        body += "{\"id\":\"" + comp_id + "\",\"object\":\"chat.completion\",\"created\":" +
+                std::to_string(created_ts) + ",\"model\":\"" + esc_model +
+                "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"";
         const size_t valid_utf8_len = utf8_complete_len(full_text);
         body += json_escape(std::string_view(full_text.data(), valid_utf8_len));
-        char tail[1024];
+        char tail[512];
         std::snprintf(
             tail, sizeof(tail),
             "\"},\"finish_reason\":\"%s\"}],"
-            "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu},"
-            "\"timings\":{\"prompt_ms\":%.1f,\"prompt_eval_tokens\":%d,\"kv_prefix_hit\":%zu,"
+            "\"usage\":{\"prompt_tokens\":%zu,\"completion_tokens\":%zu,\"total_tokens\":%zu,"
+            "\"prompt_tokens_details\":{\"cached_tokens\":%zu}},"
+            "\"timings\":{\"prompt_ms\":%.1f,\"prompt_eval_tokens\":%d,\"cache_n\":%zu,\"kv_prefix_hit\":%zu,"
             "\"prompt_per_second\":%.1f,\"predicted_ms\":%.1f,\"predicted_per_second\":%.2f,"
             "\"mtp_accepted\":%lld,\"mtp_drafted\":%lld}}",
-            finish_reason, prompt_ids.size(), gen_ids.size(), prompt_ids.size() + gen_ids.size(),
-            pp_ms, n_eval, lcp, pp_tps, dec_ms, dec_tps,
+            finish_reason, prompt_ids.size(), gen_ids.size(), prompt_ids.size() + gen_ids.size(), lcp,
+            pp_ms, n_eval, lcp, lcp, pp_tps, dec_ms, dec_tps,
             static_cast<long long>(total_accepted), static_cast<long long>(total_drafted));
         body += tail;
         send_json_response(cfd, 200, "OK", body);

@@ -219,19 +219,23 @@ bool Eagle3Drafter::load(const std::string& model_dir, int max_ctx, bool rebuild
 
   if (const auto* dv = cj.find("draft_vocab_size"); dv && dv->is_number()) draft_vocab_ = static_cast<int>(dv->int_val);
   target_layer_ids_.clear();
-  if (const auto* al = cj.find("eagle_aux_hidden_state_layer_ids"); al && al->is_array()) {
-    // vLLM Gemma4Model passes `layer_idx + 1` to _maybe_add_hidden_state (0=embed, 1=after layer 0).
-    for (const auto& lv : al->arr_val) {
-      const int lid = static_cast<int>(lv.int_val) - 1;
-      if (lid >= 0 && lid < spec::kNumLayers) target_layer_ids_.push_back(lid);
-    }
-  }
-  if (target_layer_ids_.empty()) target_layer_ids_ = {1, 14, 26};
-  n_taps_ = static_cast<int>(target_layer_ids_.size());
-  if (n_taps_ != 3) {
+  const auto* al = cj.find("eagle_aux_hidden_state_layer_ids");
+  if (!al || !al->is_array() || al->arr_val.size() != 3) {
     if (err) *err = "eagle3: expected exactly 3 aux hidden state layers";
     return false;
   }
+  // vLLM indexes after-layer states from one (zero denotes embeddings).
+  bool seen[spec::kNumLayers] = {};
+  for (const auto& lv : al->arr_val) {
+    if (!lv.is_int() || lv.int_val < 1 || lv.int_val > spec::kNumLayers || seen[lv.int_val - 1]) {
+      if (err) *err = "eagle3: invalid or duplicate target layer";
+      return false;
+    }
+    const int lid = static_cast<int>(lv.int_val) - 1;
+    seen[lid] = true;
+    target_layer_ids_.push_back(lid);
+  }
+  n_taps_ = static_cast<int>(target_layer_ids_.size());
   if (const auto* tc = cj.find("transformer_layer_config"); tc && tc->is_object()) {
     if (const auto* re = tc->find("rms_norm_eps"); re && re->is_number()) rms_eps_ = static_cast<float>(re->as_double());
     if (const auto* rp = tc->find("rope_parameters"); rp && rp->is_object()) {
