@@ -189,16 +189,20 @@ def dequant_ggml_to_f32(raw_bytes: bytes, t: int, shape_row_major: tuple[int, ..
 
 
 def quant_f32_to_q4_0_bytes(arr: np.ndarray) -> bytes:
+    # Match g4x pack_f32_row_to_q4_0 (symmetric positive FP16 scale amax/7.0 rounded BEFORE quantization)
     x = np.asarray(arr, dtype=np.float32).reshape(-1, 32)
-    idx = np.argmax(np.abs(x), axis=1)
-    maxv = x[np.arange(x.shape[0]), idx]
-    d = maxv / -8.0
-    if np.any(np.abs(d) > np.finfo(np.float16).max):
+    amax = np.max(np.abs(x), axis=1)
+    if np.any((amax / 7.0) > np.finfo(np.float16).max):
         raise ValueError("Q4_0 scale exceeds finite F16 range")
-    inv_d = np.divide(1.0, d, out=np.zeros_like(d), where=d != 0.0)[:, None]
-    q = np.clip(np.floor(x * inv_d + 8.5), 0, 15).astype(np.uint8)
+    dh = (amax / 7.0).astype(np.float16)
+    d_f32 = dh.astype(np.float32)
+    inv_d = np.divide(1.0, d_f32, out=np.zeros_like(d_f32), where=d_f32 > 0.0)[:, None]
+    q = np.clip(np.rint(x * inv_d) + 8.0, 0, 15).astype(np.uint8)
+    zero_mask = d_f32 <= 0.0
+    if np.any(zero_mask):
+        q[zero_mask] = 8
     qs = (q[:, :16] | (q[:, 16:] << 4)).astype(np.uint8)
-    d_bytes = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+    d_bytes = dh.view(np.uint8).reshape(-1, 2)
     return np.concatenate([d_bytes, qs], axis=1).tobytes()
 
 
