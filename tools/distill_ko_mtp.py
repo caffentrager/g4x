@@ -631,22 +631,29 @@ def run_training(args: argparse.Namespace) -> None:
     t0 = time.time()
     print(f"[Teacher] Loading {args.teacher_id} ...")
     tok = AutoTokenizer.from_pretrained(args.teacher_id, token=hf_token)
+    extra_load_kw: dict[str, Any] = {}
+    if args.experts_impl:
+        extra_load_kw["experts_implementation"] = args.experts_impl
+    elif not hasattr(torch.cuda.get_device_properties(0), "memory_clock_rate"):
+        # Work around transformers 5.x moe._cuda_strategy requiring PyTorch 2.7+ device properties
+        # (batched_mm copies expert weights per token*top_k and OOMs on T=1024 prefill; eager uses ~50 MiB)
+        extra_load_kw["experts_implementation"] = "eager"
     if vram_gb >= 65 and not args.force_4bit:
         # transformers 5.x prefers `dtype`, fall back to `torch_dtype` for older versions
         try:
             teacher = AutoModelForCausalLM.from_pretrained(
-                args.teacher_id, dtype=torch.bfloat16, device_map="cuda", token=hf_token
+                args.teacher_id, dtype=torch.bfloat16, device_map="cuda", token=hf_token, **extra_load_kw
             )
         except TypeError:
             teacher = AutoModelForCausalLM.from_pretrained(
-                args.teacher_id, torch_dtype=torch.bfloat16, device_map="cuda", token=hf_token
+                args.teacher_id, torch_dtype=torch.bfloat16, device_map="cuda", token=hf_token, **extra_load_kw
             )
     else:
         from transformers import BitsAndBytesConfig
 
         bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_quant_type="nf4")
         teacher = AutoModelForCausalLM.from_pretrained(
-            args.teacher_id, quantization_config=bnb, device_map="cuda", token=hf_token
+            args.teacher_id, quantization_config=bnb, device_map="cuda", token=hf_token, **extra_load_kw
         )
     teacher.eval()
     for p in teacher.parameters():
@@ -983,6 +990,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42, help="Random seed for validation split & shuffle")
     p.add_argument("--incremental-rope", action="store_true", help="Use pos0+k instead of runtime-aligned fixed pos0")
     p.add_argument("--force-4bit", action="store_true", help="Force 4-bit NF4 teacher even on >=65GB GPUs")
+    p.add_argument("--experts-impl", default="", help="Override transformers MoE experts_implementation (e.g. batched_mm, eager)")
     p.add_argument("--skip-f16", action="store_true", help="Skip F16 GGUF export (keep Q4_0 only)")
     p.add_argument("--no-resume", action="store_true", help="Ignore existing student_ckpt_unroll.pt")
     p.add_argument("--eval-only", action="store_true", help="Run baseline Korean RP validation only and exit")
