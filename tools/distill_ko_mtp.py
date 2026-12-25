@@ -491,9 +491,9 @@ def run_training(args: argparse.Namespace) -> None:
             pos = torch.arange(T, device=h.device) + pos_offset
             q = apply_rope_neox(q, pos, self.rot_pairs, self.rope_theta)
             rep = self.n_q // self.n_kv
-            k = k_cache.repeat_interleave(rep, dim=2).transpose(1, 2)
-            v = v_cache.repeat_interleave(rep, dim=2).transpose(1, 2)
             qt = q.transpose(1, 2)
+            k = k_cache.to(qt.dtype).repeat_interleave(rep, dim=2).transpose(1, 2)
+            v = v_cache.to(qt.dtype).repeat_interleave(rep, dim=2).transpose(1, 2)
             att = F.scaled_dot_product_attention(qt, k, v, attn_mask=attn_mask, scale=1.0)
             att = att.transpose(1, 2).contiguous().view(B, T, -1)
             h = h + self.post_attention_norm(self.wo(att))
@@ -616,13 +616,15 @@ def run_training(args: argparse.Namespace) -> None:
         ce = torch.stack(ce_losses).mean()
         return 0.7 * kl + 0.3 * ce, kl.detach(), ce.detach()
 
-    # Load Warm-start GGUF
+    # Load Warm-start GGUF — keep student master weights in FP32 for AMP (autocast BF16)
+    # so lr=1.5e-4..1.5e-5 AdamW updates never underflow BF16 precision (~6.7 GiB total).
     t0 = time.time()
     print(f"[Warmstart] Loading {args.warmstart} ...")
     gguf_kvs, gguf_tensors, gguf_align = read_gguf_v3(args.warmstart)
-    student = Gemma4MtpStudent(vocab=262144).to(device="cuda", dtype=torch.bfloat16)
+    student_dtype = torch.float32 if vram_gb >= 65 else torch.bfloat16
+    student = Gemma4MtpStudent(vocab=262144).to(device="cuda", dtype=student_dtype)
     student.load_from_gguf_tensors(gguf_tensors)
-    print(f"[Warmstart] Loaded {len(gguf_tensors)} tensors in {time.time() - t0:.1f}s")
+    print(f"[Warmstart] Loaded {len(gguf_tensors)} tensors ({student_dtype}) in {time.time() - t0:.1f}s")
 
     # Load Frozen Teacher
     hf_token = args.hf_token or os.environ.get("HF_TOKEN") or None
