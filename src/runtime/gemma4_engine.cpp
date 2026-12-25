@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -333,10 +334,14 @@ bool Gemma4Engine::save_expert_profile(const std::string& path) const {
 void Gemma4Engine::clear_verify_graphs() {
   for (const auto& kv : verify_pre_moe_graphs_) cudaGraphExecDestroy(kv.second);
   verify_pre_moe_graphs_.clear();
+  for (const auto& kv : verify_post_router_graphs_) cudaGraphExecDestroy(kv.second);
+  verify_post_router_graphs_.clear();
 }
 
 void Gemma4Engine::unload() {
   lm_head_ = DevPlain8{};
+  lm_short_to_vocab_.clear();
+  lm_vocab_to_short_.clear();
   if (!cfg_.expert_profile_path.empty() && !cfg_.expert_profile_readonly && !layers_.empty()) {
     save_expert_profile(cfg_.expert_profile_path);
   }
@@ -479,6 +484,8 @@ void Gemma4Engine::unload() {
 bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   unload();
   lm_head_ = DevPlain8{};
+  lm_short_to_vocab_.clear();
+  lm_vocab_to_short_.clear();
   cfg_ = cfg;
   if (cfg_.vram_q2) {
     cfg_.cold_q2 = true;
@@ -822,7 +829,113 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   const int prec_lm = group_prec(1);
   const int prec_attn = group_prec(2);
   const int prec_mlp = group_prec(4);
-  if (!upload_plain8("lm_head.weight", "lm_head", prec_lm == 4 ? 4 : 0, d_lm_sign_in_, &stats_.non_expert_vram_bytes, lm_head_)) return false;
+  // Phase 17: Opt-in target LM head vocab shortlist (--lm-shortlist, e.g., 81920 KO+EN+RP+Emoji+Kana+CJK tokens).
+  // Uploads ONLY the selected rows BEFORE expert slab allocation (+272 MiB VRAM -> ~+170 Q2 or +88 FITQ experts!).
+  lm_short_to_vocab_.clear();
+  lm_vocab_to_short_.clear();
+  if (!cfg.lm_shortlist_path.empty() && !cfg.exact_f32) {
+    std::ifstream sl_ifs(cfg.lm_shortlist_path);
+    if (!sl_ifs) {
+      if (err) *err = "failed to open --lm-shortlist: " + cfg.lm_shortlist_path;
+      return false;
+    }
+    std::vector<uint8_t> seen_sl(spec::kVocabSize, 0);
+    std::string line;
+    while (std::getline(sl_ifs, line)) {
+      const size_t b = line.find_first_not_of("\r\n\t ");
+      if (b == std::string::npos) continue;
+      const size_t e = line.find_last_not_of("\r\n\t ");
+      std::string_view sv(line.data() + b, e - b + 1);
+      if (sv.empty() || sv[0] == '#' || sv == "G4X_SHORTLIST_V1") continue;
+      int32_t tid = -1;
+      auto res = std::from_chars(sv.data(), sv.data() + sv.size(), tid);
+      if (res.ec == std::errc{} && res.ptr == sv.data() + sv.size() &&
+          tid >= 0 && tid < spec::kVocabSize && !seen_sl[static_cast<size_t>(tid)]) {
+        seen_sl[static_cast<size_t>(tid)] = 1;
+        lm_short_to_vocab_.push_back(tid);
+      }
+    }
+    if (lm_short_to_vocab_.empty()) {
+      if (err) *err = "empty/invalid --lm-shortlist: " + cfg.lm_shortlist_path;
+      return false;
+    }
+    if (static_cast<int>(lm_short_to_vocab_.size()) < spec::kVocabSize) {
+      std::sort(lm_short_to_vocab_.begin(), lm_short_to_vocab_.end());
+      lm_vocab_to_short_.assign(spec::kVocabSize, -1);
+      for (size_t i = 0; i < lm_short_to_vocab_.size(); ++i) {
+        lm_vocab_to_short_[static_cast<size_t>(lm_short_to_vocab_[i])] = static_cast<int32_t>(i);
+      }
+    } else {
+      lm_short_to_vocab_.clear();
+    }
+  }
+  if (!lm_short_to_vocab_.empty()) {
+    const auto* r = ff_.find("lm_head.weight");
+    if (!r || (r->kind != StorageKind::Plain8 && r->kind != StorageKind::Packed)) {
+      if (err) *err = "missing plain8/packed lm_head.weight";
+      return false;
+    }
+    const int V_full = static_cast<int>(r->shape[0]);
+    const int K = static_cast<int>(r->shape[1]);
+    const int V_eff = static_cast<int>(lm_short_to_vocab_.size());
+    lm_head_.M = V_eff;
+    lm_head_.K = K;
+    lm_head_.rot_in = r->rot_in;
+    lm_head_.rot_out = r->rot_out;
+    lm_head_.sign_in = d_lm_sign_in_;
+    size_t saved_bytes = 0;
+    if (prec_lm == 4) {
+      Q4PackView pv{};
+      if (!q4_sidecar.find("lm_head", pv) || pv.M != V_full || pv.K != K) {
+        if (err) *err = "missing/mismatched q4 sidecar tensor: lm_head";
+        return false;
+      }
+      const size_t qs_row = static_cast<size_t>(K >> 1);
+      const size_t sc_row = static_cast<size_t>(K >> 5) * sizeof(uint16_t);
+      std::vector<uint8_t> sub_qs(static_cast<size_t>(V_eff) * qs_row);
+      std::vector<uint8_t> sub_sc(static_cast<size_t>(V_eff) * sc_row);
+      const uint8_t* src_qs = pv.qs;
+      const uint8_t* src_sc = reinterpret_cast<const uint8_t*>(pv.sc);
+      for (int i = 0; i < V_eff; ++i) {
+        const size_t gid = static_cast<size_t>(lm_short_to_vocab_[static_cast<size_t>(i)]);
+        std::memcpy(sub_qs.data() + static_cast<size_t>(i) * qs_row, src_qs + gid * qs_row, qs_row);
+        std::memcpy(sub_sc.data() + static_cast<size_t>(i) * sc_row, src_sc + gid * sc_row, sc_row);
+      }
+      lm_head_.q4_qs = static_cast<uint8_t*>(upload_bytes(sub_qs.data(), sub_qs.size(), &stats_.non_expert_vram_bytes));
+      lm_head_.q4_sc = static_cast<uint16_t*>(upload_bytes(sub_sc.data(), sub_sc.size(), &stats_.non_expert_vram_bytes));
+      saved_bytes = static_cast<size_t>(V_full - V_eff) * (qs_row + sc_row);
+    } else {
+      std::vector<uint8_t> full_u8;
+      std::vector<uint16_t> full_sr;
+      const uint8_t* src_u8 = nullptr;
+      const uint16_t* src_sr = nullptr;
+      if (r->kind == StorageKind::Packed) {
+        decode_packed_to_plain8_host(*r, full_u8, full_sr);
+        src_u8 = full_u8.data();
+        src_sr = full_sr.data();
+      } else {
+        src_u8 = ff_.part_ptr(r->u8);
+        src_sr = reinterpret_cast<const uint16_t*>(ff_.part_ptr(r->s_row));
+      }
+      std::vector<uint8_t> sub_u8(static_cast<size_t>(V_eff) * static_cast<size_t>(K));
+      std::vector<uint16_t> sub_sr(static_cast<size_t>(V_eff));
+      for (int i = 0; i < V_eff; ++i) {
+        const size_t gid = static_cast<size_t>(lm_short_to_vocab_[static_cast<size_t>(i)]);
+        std::memcpy(sub_u8.data() + static_cast<size_t>(i) * static_cast<size_t>(K),
+                    src_u8 + gid * static_cast<size_t>(K), static_cast<size_t>(K));
+        sub_sr[static_cast<size_t>(i)] = src_sr[gid];
+      }
+      lm_head_.u8 = static_cast<uint8_t*>(upload_bytes(sub_u8.data(), sub_u8.size(), &stats_.non_expert_vram_bytes));
+      lm_head_.s_row = static_cast<uint16_t*>(upload_bytes(sub_sr.data(), sub_sr.size() * sizeof(uint16_t), &stats_.non_expert_vram_bytes));
+      saved_bytes = static_cast<size_t>(V_full - V_eff) * (static_cast<size_t>(K) + sizeof(uint16_t));
+    }
+    if (cfg.verbose) {
+      std::printf("[g4x] Target LM head shortlist: V=%d/%d (saved %.1f MiB VRAM -> extra experts)\n",
+                  V_eff, V_full, saved_bytes / (1024.0 * 1024.0));
+    }
+  } else {
+    if (!upload_plain8("lm_head.weight", "lm_head", prec_lm == 4 ? 4 : 0, d_lm_sign_in_, &stats_.non_expert_vram_bytes, lm_head_)) return false;
+  }
 
   // Load 30 layers non-expert weights + KV caches
   layers_.resize(spec::kNumLayers);
@@ -1010,11 +1123,16 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   d_lm_out_val_ = static_cast<float*>(salloc(kVR * sizeof(float)));
   d_lm_out_idx_ = static_cast<int32_t*>(salloc(kVR * sizeof(int32_t)));
   // Zero-extra-VRAM Split-K buffer: aliases d_mlp_out_ (11.0 MiB, 100% idle during attention & MTP drafting;
-  // max Split-K usage = kMaxVerifyRows(16) * 16 * kAttnMaxSplits(16) * 514 * 4 B = 8.42 MiB <= 11.0 MiB!).
+  // R<=8 allows up to kAttnMaxSplits(32): 8 * 16 * 32 * 514 * 4 B = 8.42 MiB <= 11.0 MiB;
+  // R in 9..16 caps at 16 splits: 16 * 16 * 16 * 514 * 4 B = 8.42 MiB <= 11.0 MiB!).
+  static_assert(static_cast<size_t>(spec::kMaxPrefillChunk) * spec::kHiddenSize >=
+                    static_cast<size_t>(8) * spec::kNumHeads *
+                        ops::kAttnMaxSplits * (spec::kGlobalHeadDim + 2),
+                "d_mlp_out_ must be large enough to alias d_attn_split_buf_ for R<=8 x kAttnMaxSplits");
   static_assert(static_cast<size_t>(spec::kMaxPrefillChunk) * spec::kHiddenSize >=
                     static_cast<size_t>(spec::kMaxVerifyRows) * spec::kNumHeads *
-                        ops::kAttnMaxSplits * (spec::kGlobalHeadDim + 2),
-                "d_mlp_out_ must be large enough to alias d_attn_split_buf_");
+                        16 * (spec::kGlobalHeadDim + 2),
+                "d_mlp_out_ must be large enough to alias d_attn_split_buf_ for R<=16 x 16 splits");
   d_attn_split_buf_ = d_mlp_out_;
 
   // Double-buffered PCIe staging slots (2 x 5 MiB, fits max (t6,t6)=4.25 MiB expert) + batched MoE descriptors
@@ -1062,7 +1180,7 @@ bool Gemma4Engine::load(const EngineConfig& cfg, std::string* err) {
   cuda_chk(cudaMallocHost(&h_verify_pkts_,
                           static_cast<size_t>(kVR) * sizeof(mtp::StochCandPacket)), "pin h_verify_pkts");
   cuda_chk(cudaMallocHost(&h_verify_rep_,
-                          static_cast<size_t>(kVR) * 256 * sizeof(int32_t)), "pin h_verify_rep");
+                          (static_cast<size_t>(kVR) * 256 + static_cast<size_t>(kVR)) * sizeof(int32_t)), "pin h_verify_rep");
   cuda_chk(cudaMallocHost(&h_verify_pos0_, sizeof(int32_t)), "pin h_verify_pos0");
   d_verify_pos0_ = static_cast<int32_t*>(salloc(sizeof(int32_t)));
   cuda_chk(cudaMallocHost(&h_promote_bounce_, stage_cap_bytes_), "pin h_promote_bounce");
@@ -2062,8 +2180,8 @@ int32_t Gemma4Engine::sample_last_logits(const SamplingParams& sp, uint64_t& rng
                                : 0;
       uniq.reserve(recent_tokens.size() - start);
       for (size_t i = start; i < recent_tokens.size(); ++i) {
-        const int32_t tid = recent_tokens[i];
-        if (tid >= 0 && tid < V) uniq.push_back(tid);
+        const int32_t lid = vocab_to_lm(recent_tokens[i]);
+        if (lid >= 0 && lid < V) uniq.push_back(lid);
       }
       std::sort(uniq.begin(), uniq.end());
       uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
@@ -2088,17 +2206,17 @@ int32_t Gemma4Engine::sample_last_logits(const SamplingParams& sp, uint64_t& rng
       SparseDist dist;
       if (h_pkt->count <= mtp::kStochMaxCand) {
         build_sparse_dist_from_cands(h_pkt->vals, h_pkt->ids, h_pkt->count, sp, dist);
-        const int32_t sampled = sample_from_dist(dist, rng_state);
+        const int32_t sampled_local = sample_from_dist(dist, rng_state);
         for (int i = 0; i < h_pkt->count; ++i) {
-          if (h_pkt->ids[i] == sampled) { h_logits_[sampled] = h_pkt->vals[i]; break; }
+          if (h_pkt->ids[i] == sampled_local) { h_logits_[sampled_local] = h_pkt->vals[i]; break; }
         }
-        return sampled;
+        return lm_to_vocab(sampled_local);
       }
       cuda_chk(cudaMemcpyAsync(h_logits_, d_logits, static_cast<size_t>(V) * sizeof(float),
                                cudaMemcpyDeviceToHost, stream_main_), "D2H sample fallback");
       cuda_chk(cudaStreamSynchronize(stream_main_), "sync sample fallback");
       build_sparse_dist(h_logits_, V, sp, nullptr, 0, dist);
-      return sample_from_dist(dist, rng_state);
+      return lm_to_vocab(sample_from_dist(dist, rng_state));
     }
   }
 
@@ -2108,8 +2226,18 @@ int32_t Gemma4Engine::sample_last_logits(const SamplingParams& sp, uint64_t& rng
   cpu_sum_inflight_ = false;
 
   SparseDist dist;
-  build_sparse_dist(h_logits_, V, sp, recent_tokens.data(), recent_tokens.size(), dist);
-  return sample_from_dist(dist, rng_state);
+  if (lm_vocab_to_short_.empty()) {
+    build_sparse_dist(h_logits_, V, sp, recent_tokens.data(), recent_tokens.size(), dist);
+  } else {
+    std::vector<int32_t> mapped_recent;
+    mapped_recent.reserve(recent_tokens.size());
+    for (int32_t tid : recent_tokens) {
+      const int32_t lid = vocab_to_lm(tid);
+      if (lid >= 0 && lid < V) mapped_recent.push_back(lid);
+    }
+    build_sparse_dist(h_logits_, V, sp, mapped_recent.data(), mapped_recent.size(), dist);
+  }
+  return lm_to_vocab(sample_from_dist(dist, rng_state));
 }
 
 bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
@@ -2117,7 +2245,8 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
                               std::string* err,
                               const SamplingParams* sp, uint64_t* rng_state,
                               const std::vector<int32_t>* recent_tokens,
-                              float* h_logits_out) {
+                              float* h_logits_out,
+                              bool skip_logits_d2h) {
   if (pos < 0 || pos >= cfg_.max_ctx) {
     if (err) *err = "position exceeds max_ctx";
     return false;
@@ -2570,11 +2699,13 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
             lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K,
             d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap, d_logits, stream_main_);
       }
-      cuda_chk(cudaMemcpyAsync(h_logits_out, d_logits, static_cast<size_t>(lm_head_.M) * sizeof(float),
-                               cudaMemcpyDeviceToHost, stream_main_), "D2H step logits");
-      cuda_chk(cudaStreamSynchronize(stream_main_), "sync step logits");
-      cpu_sum_inflight_ = false;
-      if (prof) stats_.prof.lm_head_ms += ms_since(tl);
+      if (!skip_logits_d2h) {
+        cuda_chk(cudaMemcpyAsync(h_logits_out, d_logits, static_cast<size_t>(lm_head_.M) * sizeof(float),
+                                 cudaMemcpyDeviceToHost, stream_main_), "D2H step logits");
+        cuda_chk(cudaStreamSynchronize(stream_main_), "sync step logits");
+        cpu_sum_inflight_ = false;
+        if (prof) stats_.prof.lm_head_ms += ms_since(tl);
+      }
       ++stats_.prof.tokens;
       cur_pos_ = pos + 1;
       return true;
@@ -2584,7 +2715,20 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
       const int32_t sampled = sample_last_logits(*sp, *rng_state, recent_tokens ? *recent_tokens : empty_recent);
       if (prof) stats_.prof.lm_head_ms += ms_since(tl);
       if (next_token_out) *next_token_out = sampled;
-      if (max_logit_out) *max_logit_out = h_logits_[sampled];
+      if (max_logit_out) {
+        const int32_t lid = vocab_to_lm(sampled);
+        *max_logit_out = (lid >= 0 && lid < lm_head_.M) ? h_logits_[lid] : 0.0f;
+      }
+      ++stats_.prof.tokens;
+      cur_pos_ = pos + 1;
+      return true;
+    } else if (next_token_out == nullptr && max_logit_out == nullptr) {
+      // Phase 17: Caller will run sample_last_logits() directly; d_x_i8_/sc/sum/d_norm_ are already prepared!
+      if (cfg_.exact_f32) {
+        ops::launch_rms_norm(d_x_, d_final_norm_, 1, spec::kHiddenSize, spec::kRmsNormEps, d_norm_, stream_main_);
+      }
+      cuda_chk(cudaStreamSynchronize(stream_main_), "sync token norm");
+      cpu_sum_inflight_ = false;
       ++stats_.prof.tokens;
       cur_pos_ = pos + 1;
       return true;
@@ -2614,7 +2758,7 @@ bool Gemma4Engine::step_token(int32_t token_id, int pos, bool compute_logits,
     cpu_sum_inflight_ = false;
     if (prof) stats_.prof.lm_head_ms += ms_since(tl);
 
-    if (next_token_out) *next_token_out = *h_next_tok_;
+    if (next_token_out) *next_token_out = lm_to_vocab(*h_next_tok_);
     if (max_logit_out) *max_logit_out = *h_max_logit_;
   } else {
     cuda_chk(cudaStreamSynchronize(stream_main_), "sync prefill token");
@@ -2673,7 +2817,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
   }
   if (R == 1 && !h_override_emb) {
     return step_token(tokens[0], pos0, n_logits_tail > 0, next_tokens_out, max_logits_out, err,
-                      nullptr, nullptr, nullptr, h_batch_logits_out);
+                      nullptr, nullptr, nullptr, h_batch_logits_out, skip_logits_d2h);
   }
   if (cfg_.exact_f32 || cfg_.kv_fp16) {
     if (active_tree_mask_ != nullptr) {
@@ -2814,7 +2958,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
                             (static_cast<uint64_t>(is_tree ? 1 : 0) << 8) |
                             static_cast<uint64_t>(n_splits);
       auto it = verify_pre_moe_graphs_.find(gkey);
-      if (it == verify_pre_moe_graphs_.end() && verify_pre_moe_graphs_.size() < 256) {
+      if (it == verify_pre_moe_graphs_.end() && verify_pre_moe_graphs_.size() < 1024) {
         cudaGraph_t gr = nullptr;
         cudaError_t ce = cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal);
         if (ce == cudaSuccess) {
@@ -2942,21 +3086,67 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
     cuda_chk(cudaEventRecord(ev_moe_in_ready_, stream_d2h_), "rec batch moe_in");
     if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.router_ms += ms_since(tp); tp = now(); }
 
-    // 2.5 Batched Shared MLP (Tensor Core for R>=9, weight-reuse dp4a for R<=8!)
-    run_dense_mm_a8(lw.mlp_gu_concat, R, d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_gu_raw_, stream_main_);
-    ops::launch_mlp_invrot_gelu_rot_a8(
-        d_mlp_gu_raw_, lw.mlp_gate.out_signs, d_mlp_gu_raw_ + spec::kSharedFfnSize, lw.mlp_up.out_signs,
-        lw.d_mlp_dn_sign_in, R, spec::kSharedFfnSize, 2 * spec::kSharedFfnSize,
-        d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
-    run_dense_mm_a8(lw.mlp_down, R, d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_out_, stream_main_);
-    if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.shared_mlp_ms += ms_since(tp); tp = now(); }
+    // 2.5 Batched Shared MLP + early MoE input rotation (overlapped with router D2H + CPU routing!)
+    // Phase 17: Capture the 4 fixed post-router kernels into a single CUDA Graph on verify (120 -> 30 launches/step!).
+    auto emit_post_router_mlp_rot = [&]() {
+      run_dense_mm_a8(lw.mlp_gu_concat, R, d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_gu_raw_, stream_main_);
+      ops::launch_mlp_invrot_gelu_rot_a8(
+          d_mlp_gu_raw_, lw.mlp_gate.out_signs, d_mlp_gu_raw_ + spec::kSharedFfnSize, lw.mlp_up.out_signs,
+          lw.d_mlp_dn_sign_in, R, spec::kSharedFfnSize, 2 * spec::kSharedFfnSize,
+          d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
+      run_dense_mm_a8(lw.mlp_down, R, d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_out_, stream_main_);
+      gpu::launch_rot_in_a8(d_moe_in_, lw.d_exp_gu_sign_in, R, spec::kHiddenSize, 256,
+                            d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
+    };
+    bool launched_post_graph = false;
+    if (use_vgraph && cfg_.verify_cuda_graph) {
+      const uint64_t pkey = (static_cast<uint64_t>(l) << 16) | static_cast<uint64_t>(R);
+      auto pit = verify_post_router_graphs_.find(pkey);
+      if (pit == verify_post_router_graphs_.end() && verify_post_router_graphs_.size() < 1024) {
+        cudaGraph_t gr = nullptr;
+        cudaError_t ce = cudaStreamBeginCapture(stream_main_, cudaStreamCaptureModeThreadLocal);
+        if (ce == cudaSuccess) {
+          emit_post_router_mlp_rot();
+          ce = cudaStreamEndCapture(stream_main_, &gr);
+        }
+        cudaGraphExec_t exec = nullptr;
+        if (ce == cudaSuccess && gr != nullptr) {
+          ce = cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0);
+        }
+        if (gr) cudaGraphDestroy(gr);
+        if (ce == cudaSuccess && exec != nullptr) {
+          pit = verify_post_router_graphs_.emplace(pkey, exec).first;
+        } else {
+          if (exec) cudaGraphExecDestroy(exec);
+          cudaGetLastError();
+          pit = verify_post_router_graphs_.end();
+        }
+      }
+      if (pit != verify_post_router_graphs_.end()) {
+        cuda_chk(cudaGraphLaunch(pit->second, stream_main_), "launch verify post-router graph");
+        launched_post_graph = true;
+      }
+    }
+    if (!launched_post_graph) {
+      run_dense_mm_a8(lw.mlp_gu_concat, R, d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_gu_raw_, stream_main_);
+      ops::launch_mlp_invrot_gelu_rot_a8(
+          d_mlp_gu_raw_, lw.mlp_gate.out_signs, d_mlp_gu_raw_ + spec::kSharedFfnSize, lw.mlp_up.out_signs,
+          lw.d_mlp_dn_sign_in, R, spec::kSharedFfnSize, 2 * spec::kSharedFfnSize,
+          d_x_i8_, d_x_sc_, d_x_sum_, stream_main_);
+      run_dense_mm_a8(lw.mlp_down, R, d_x_i8_, d_x_sc_, d_x_sum_, d_mlp_out_, stream_main_);
+      if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.shared_mlp_ms += ms_since(tp); tp = now(); }
+      gpu::launch_rot_in_a8(d_moe_in_, lw.d_exp_gu_sign_in, R, spec::kHiddenSize, 256,
+                            d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
+    }
 
     // 2.6 Sync router D2H and group all R*8 routed pairs by expert ID (0..127)
     cuda_chk(cudaEventSynchronize(ev_moe_in_ready_), "sync batch moe_in");
 
     struct TokWeight { int32_t tok; float w; };
     static thread_local std::array<std::vector<TokWeight>, spec::kNumExperts> exp_routes;
-    for (auto& v : exp_routes) v.clear();
+    int touched_exps[spec::kNumExperts];
+    int n_touched = 0;
+    uint8_t exp_seen[spec::kNumExperts] = {};
     static thread_local std::vector<float> row_w_max;
     static thread_local std::vector<float> row_w_rank2;
     row_w_max.assign(static_cast<size_t>(R), 0.0f);
@@ -2998,6 +3188,11 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         if (wt >= wmx) { wr2 = wmx; wmx = wt; }
         else if (wt > wr2) wr2 = wt;
         exp_hit_counts_[l][id] += 1;
+        if (!exp_seen[id]) {
+          exp_seen[id] = 1;
+          exp_routes[static_cast<size_t>(id)].clear();
+          touched_exps[n_touched++] = id;
+        }
         exp_routes[static_cast<size_t>(id)].push_back({r, wt});
         if (!cfg_.all_cpu_experts && lw.dev_exp[id].resident) {
           ++total_gpu_hits;
@@ -3042,16 +3237,13 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       return max_rel < cfg_.cold_q2_hobbit_thr;
     };
 
-    // Rotate moe_in on GPU for all R rows (shared across all resident + PCIe-staged experts!)
-    gpu::launch_rot_in_a8(d_moe_in_, lw.d_exp_gu_sign_in, R, spec::kHiddenSize, 256,
-                          d_x_i8_, d_x_sc_, d_x_sum_, d_rot_f32_, stream_main_);
-
-    // Collect resident GPU experts and cold RAM experts
+    // Collect resident GPU experts and cold RAM experts (only scan touched experts, keep ascending ID order!)
+    if (n_touched > 1) std::sort(touched_exps, touched_exps + n_touched);
     static thread_local std::vector<int> gpu_exps, cold_exps;
     gpu_exps.clear();
     cold_exps.clear();
-    for (int e = 0; e < spec::kNumExperts; ++e) {
-      if (exp_routes[static_cast<size_t>(e)].empty()) continue;
+    for (int ti = 0; ti < n_touched; ++ti) {
+      const int e = touched_exps[ti];
       if (!cfg_.all_cpu_experts && lw.dev_exp[e].resident) gpu_exps.push_back(e);
       else cold_exps.push_back(e);
     }
@@ -3239,15 +3431,23 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       }
       if (prof) { cudaStreamSynchronize(stream_main_); stats_.prof.gpu_exp_ms += ms_since(tp); tp = now(); }
 
-      // Decode --pcie-frac or --auto-balance (Activation-Aware + FreeToken Roofline dynamic split!)
+      // Decode --pcie-frac or --auto-balance (Phase 17: per-expert Q2/FITQ precision & cost parity!)
+      auto stage_uses_q2 = [&](int e, const HostExpert& he) -> bool {
+        if (cfg_.vram_q2) return q2_pinned_ && he.pinned_q2_blob != nullptr;
+        return q2_pinned_ && he.pinned_q2_blob != nullptr && use_cold_q2_exp(e, he);
+      };
+      auto can_stage_pcie = [&](int e, const HostExpert& he) -> bool {
+        if (stage_uses_q2(e, he)) return true;
+        return experts_pinned_ && he.pinned_blob != nullptr && gpu_supported(he);
+      };
       n_dec_pcie = 0;
-      if (experts_pinned_ && cfg_.pcie_frac > 0.0f && cold_exps.size() >= 2) {
+      if ((experts_pinned_ || q2_pinned_) && cfg_.pcie_frac > 0.0f && cold_exps.size() >= 2) {
         std::sort(cold_exps.begin(), cold_exps.end(), [&](int a, int b) {
           return exp_routes[static_cast<size_t>(a)].size() > exp_routes[static_cast<size_t>(b)].size();
         });
         n_dec_pcie = std::clamp(static_cast<int>(std::lround(cold_exps.size() * cfg_.pcie_frac)),
                                 1, std::min<int>(4, static_cast<int>(cold_exps.size()) - 1));
-      } else if (cfg_.auto_balance && experts_pinned_ && cfg_.pcie_frac == 0.0f && cold_exps.size() >= 2) {
+      } else if (cfg_.auto_balance && (experts_pinned_ || q2_pinned_) && cfg_.pcie_frac == 0.0f && cold_exps.size() >= 2) {
         std::sort(cold_exps.begin(), cold_exps.end(), [&](int a, int b) {
           return exp_routes[static_cast<size_t>(a)].size() > exp_routes[static_cast<size_t>(b)].size();
         });
@@ -3257,11 +3457,13 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
           const int cnt = static_cast<int>(exp_routes[static_cast<size_t>(e)].size());
           if (cnt < 4) break;
           const HostExpert& he = lw.host_exp[e];
-          const bool q2 = use_cold_q2_exp(e, he);
+          if (!can_stage_pcie(e, he)) break;
+          const bool q2 = stage_uses_q2(e, he);
           const double code_scale = expert_cpu_cost_weight(he.gu_code, he.dn_code) / 3.25;
           const double t_cpu_us = q2 ? (hw_cpu_q2_a_ + hw_cpu_q2_b_ * cnt)
                                      : ((hw_cpu_fitq_a_ + hw_cpu_fitq_b_ * cnt) * code_scale);
-          const double t_pcie_us = static_cast<double>(he.blob_bytes) / std::max(1.0, hw_pcie_gbps_ * 1e3);
+          const uint64_t xfer_bytes = q2 ? he.q2_blob_bytes : he.blob_bytes;
+          const double t_pcie_us = static_cast<double>(xfer_bytes) / std::max(1.0, hw_pcie_gbps_ * 1e3);
           if (t_pcie_us < 0.75 * t_cpu_us) ++n_dec_pcie;
           else break;
         }
@@ -3269,31 +3471,32 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       // CPU-only experts must remain in the suffix processed by the CPU.
       if (n_dec_pcie > 0) {
         auto end = std::partition(cold_exps.begin(), cold_exps.begin() + n_dec_pcie,
-                                  [&](int e) { return gpu_supported(lw.host_exp[e]); });
+                                  [&](int e) { return can_stage_pcie(e, lw.host_exp[e]); });
         n_dec_pcie = static_cast<int>(end - cold_exps.begin());
       }
       // FineMoE preemption: pause promotion DMAs while urgent staged PCIe DMA is active!
       if (n_dec_pcie > 0) poll_async_promote(false, l);
 
-      // Helper to launch a pinned DMA + staged expert kernel (zero CPU sync!)
-      const bool stage_q2 = (cfg_.vram_q2 || cfg_.vram_mixed_exact > 0) && q2_pinned_;
+      // Helper to launch a pinned DMA + staged expert kernel (zero CPU sync, per-expert Q2/FITQ!)
       auto kick_pinned_dma = [&](int e, int buf) {
         const HostExpert& he = lw.host_exp[e];
+        const bool q2 = stage_uses_q2(e, he);
         if (stage_slot_used_[buf]) {
           cuda_chk(cudaStreamWaitEvent(stream_pcie_, ev_gpu_stage_done_[buf], 0), "wait stage done pcie");
         }
-        const void* src_b = stage_q2 ? he.pinned_q2_blob : he.pinned_blob;
-        const size_t nb = static_cast<size_t>(stage_q2 ? he.q2_blob_bytes : he.blob_bytes);
+        const void* src_b = q2 ? he.pinned_q2_blob : he.pinned_blob;
+        const size_t nb = static_cast<size_t>(q2 ? he.q2_blob_bytes : he.blob_bytes);
         cuda_chk(cudaMemcpyAsync(d_stage_[buf], src_b, nb,
                                  cudaMemcpyHostToDevice, stream_pcie_), "H2D pinned stage");
         cuda_chk(cudaEventRecord(ev_pcie_ready_[buf], stream_pcie_), "rec pcie ready");
       };
       auto run_staged_on_main = [&](int e, int buf) {
         const HostExpert& he = lw.host_exp[e];
+        const bool q2 = stage_uses_q2(e, he);
         const auto& vec = exp_routes[static_cast<size_t>(e)];
         const int cnt = static_cast<int>(vec.size());
         cuda_chk(cudaStreamWaitEvent(stream_main_, ev_pcie_ready_[buf], 0), "wait pcie ready");
-        const uint8_t* base_h = stage_q2 ? he.pinned_q2_blob : he.pinned_blob;
+        const uint8_t* base_h = q2 ? he.pinned_q2_blob : he.pinned_blob;
         uint8_t* base_d = d_stage_[buf];
         auto ptr_d = [&](const void* hp) -> const void* {
           return hp ? static_cast<const void*>(base_d + (static_cast<const uint8_t*>(hp) - base_h)) : nullptr;
@@ -3314,7 +3517,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         }
         cuda_chk(cudaMemcpyAsync(d_st, h_st, cnt * sizeof(int32_t), cudaMemcpyHostToDevice, stream_main_), "H2D stoks");
         cuda_chk(cudaMemcpyAsync(d_sw, h_sw, cnt * sizeof(float), cudaMemcpyHostToDevice, stream_main_), "H2D sws");
-        if (stage_q2) {
+        if (q2) {
           const uint8_t* d_gu_os_p = base_d + align64(ColdQ2Sidecar::kGuQsBytes) + align64(ColdQ2Sidecar::kGuScBytes);
           const uint8_t* d_dn_qs_p = d_gu_os_p + align64(he.gu_out_sign_bytes);
           const uint8_t* d_dn_sc_p = d_dn_qs_p + align64(ColdQ2Sidecar::kDnQsBytes);
@@ -3988,6 +4191,12 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
         stage_slot_used_[0] = stage_slot_used_[1] = false;
         stage_tok_slot_ = 0;
       }
+    } else if (next_tokens_out == nullptr && max_logits_out == nullptr) {
+      // Phase 17: Final norm & rot_in_a8 are ready in d_x_i8_/d_norm_ for sample_last_logits(); skip redundant argmax!
+      cuda_chk(cudaStreamSynchronize(stream_main_), "sync batch norm");
+      cpu_sum_inflight_ = false;
+      stage_slot_used_[0] = stage_slot_used_[1] = false;
+      stage_tok_slot_ = 0;
     } else {
       if (lm_head_.is_q4()) {
         ops::launch_q4_lm_head_batch_argmax(
@@ -4010,7 +4219,7 @@ bool Gemma4Engine::step_batch(const int32_t* tokens, int R, int pos0, int n_logi
       stage_slot_used_[0] = stage_slot_used_[1] = false;
       stage_tok_slot_ = 0;
       if (next_tokens_out) {
-        for (int i = 0; i < n_logits_tail; ++i) next_tokens_out[i] = h_next_tok_[i];
+        for (int i = 0; i < n_logits_tail; ++i) next_tokens_out[i] = lm_to_vocab(h_next_tok_[i]);
       }
       if (max_logits_out) {
         for (int i = 0; i < n_logits_tail; ++i) max_logits_out[i] = h_max_logit_[i];
@@ -4171,11 +4380,47 @@ bool Gemma4Engine::step_batch_verify_stochastic(const int32_t* tokens, int R, in
   const int n_dft = R - 1;
   const int V = lm_head_.M;
 
+  auto verify_cpu_fallback = [&]() {
+    if (lm_short_to_vocab_.empty()) {
+      out_vr = verify_stochastic_drafts(h_batch_logits_, V, n_dft, drafts, q_dists, sp, rng_state,
+                                        history_before_drafts);
+      return;
+    }
+    out_vr = StochasticVerifyResult{};
+    std::vector<int32_t> hist_local;
+    hist_local.reserve(history_before_drafts.size() + static_cast<size_t>(n_dft));
+    for (int32_t tid : history_before_drafts) {
+      const int32_t lid = vocab_to_lm(tid);
+      if (lid >= 0 && lid < V) hist_local.push_back(lid);
+    }
+    SparseDist p_dist;
+    for (int i = 0; i < n_dft; ++i) {
+      build_sparse_dist(h_batch_logits_ + static_cast<size_t>(i) * V, V, sp,
+                        hist_local.data(), hist_local.size(), p_dist);
+      remap_dist_to_vocab(p_dist);
+      const int32_t x = drafts[i];
+      const double px = static_cast<double>(p_dist.prob_of(x));
+      const double qx = static_cast<double>(q_dists[i].prob_of(x));
+      const double accept_p = (qx > 0.0) ? std::min(1.0, px / qx) : 0.0;
+      if (splitmix64_uniform01(rng_state) < accept_p) {
+        ++out_vr.accepted;
+        const int32_t lid = vocab_to_lm(x);
+        if (lid >= 0 && lid < V) hist_local.push_back(lid);
+      } else {
+        out_vr.next_token = sample_residual(p_dist, q_dists[i], rng_state);
+        return;
+      }
+    }
+    build_sparse_dist(h_batch_logits_ + static_cast<size_t>(n_dft) * V, V, sp,
+                      hist_local.data(), hist_local.size(), p_dist);
+    remap_dist_to_vocab(p_dist);
+    out_vr.next_token = sample_from_dist(p_dist, rng_state);
+  };
+
   // Fallback when greedy, frequency_penalty active, missing pinned buffers, or exact_f32.
   if (sp.temperature <= 0.0f || sp.frequency_penalty != 0.0f || !h_verify_pkts_ || !h_verify_rep_ || cfg_.exact_f32 || cfg_.kv_fp16) {
     if (!step_batch(tokens, R, pos0, R, nullptr, nullptr, err, h_batch_logits_)) return false;
-    out_vr = verify_stochastic_drafts(h_batch_logits_, V, n_dft, drafts, q_dists, sp, rng_state,
-                                      history_before_drafts);
+    verify_cpu_fallback();
     return true;
   }
 
@@ -4198,8 +4443,8 @@ bool Gemma4Engine::step_batch_verify_stochastic(const int32_t* tokens, int R, in
       uniq.clear();
       uniq.reserve(hist_tail.size() - start);
       for (size_t i = start; i < hist_tail.size(); ++i) {
-        const int32_t tid = hist_tail[i];
-        if (tid >= 0 && tid < V) uniq.push_back(tid);
+        const int32_t lid = vocab_to_lm(hist_tail[i]);
+        if (lid >= 0 && lid < V) uniq.push_back(lid);
       }
       std::sort(uniq.begin(), uniq.end());
       uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
@@ -4213,8 +4458,7 @@ bool Gemma4Engine::step_batch_verify_stochastic(const int32_t* tokens, int R, in
   }
   if (!rep_ok) {
     if (!step_batch(tokens, R, pos0, R, nullptr, nullptr, err, h_batch_logits_)) return false;
-    out_vr = verify_stochastic_drafts(h_batch_logits_, V, n_dft, drafts, q_dists, sp, rng_state,
-                                      history_before_drafts);
+    verify_cpu_fallback();
     return true;
   }
 
@@ -4226,23 +4470,20 @@ bool Gemma4Engine::step_batch_verify_stochastic(const int32_t* tokens, int R, in
   float* d_logits = d_qkv_raw_;
   auto* d_pkts = reinterpret_cast<mtp::StochCandPacket*>(d_logits + static_cast<size_t>(R) * V);
   auto* d_reps = reinterpret_cast<int32_t*>(d_pkts + R);
+  auto* d_n_rep = d_reps + static_cast<size_t>(R) * 256;
   auto* h_pkts = static_cast<mtp::StochCandPacket*>(h_verify_pkts_);
 
   if (sp.has_penalties()) {
-    cuda_chk(cudaMemcpyAsync(d_reps, h_verify_rep_, static_cast<size_t>(R) * 256 * sizeof(int32_t),
+    std::memcpy(h_verify_rep_ + static_cast<size_t>(R) * 256, n_rep, static_cast<size_t>(R) * sizeof(int32_t));
+    cuda_chk(cudaMemcpyAsync(d_reps, h_verify_rep_,
+                             (static_cast<size_t>(R) * 256 + static_cast<size_t>(R)) * sizeof(int32_t),
                              cudaMemcpyHostToDevice, stream_main_), "H2D verify reps");
+    mtp::launch_apply_repeat_penalty_batch(d_logits, V, R, d_reps, d_n_rep,
+                                           sp.repeat_penalty, stream_main_, sp.presence_penalty);
   }
-  for (int r = 0; r < R; ++r) {
-    float* d_row = d_logits + static_cast<size_t>(r) * V;
-    if (sp.has_penalties() && n_rep[r] > 0) {
-      mtp::launch_apply_repeat_penalty(d_row, V, d_reps + static_cast<size_t>(r) * 256,
-                                       n_rep[r], sp.repeat_penalty, stream_main_, sp.presence_penalty);
-    }
-    mtp::launch_logits_compact_cutoff(d_row, V, sp.temperature,
-                                      d_lm_blk_val_ + static_cast<size_t>(r) * ops::kLmArgmaxMaxBlocks,
-                                      d_lm_out_val_ + r,
-                                      d_pkts + r, stream_main_, sp.min_p);
-  }
+  mtp::launch_logits_compact_cutoff_batch(d_logits, V, R, sp.temperature,
+                                          d_lm_blk_val_, ops::kLmArgmaxMaxBlocks,
+                                          d_lm_out_val_, d_pkts, stream_main_, sp.min_p);
   cuda_chk(cudaMemcpyAsync(h_pkts, d_pkts, static_cast<size_t>(R) * sizeof(mtp::StochCandPacket),
                            cudaMemcpyDeviceToHost, stream_main_), "D2H verify pkts");
   cuda_chk(cudaStreamSynchronize(stream_main_), "sync verify pkts");
@@ -4264,6 +4505,7 @@ bool Gemma4Engine::step_batch_verify_stochastic(const int32_t* tokens, int R, in
       cuda_chk(cudaStreamSynchronize(stream_main_), "sync verify row fallback");
       build_sparse_dist(h_row, V, sp, nullptr, 0, p_dist);
     }
+    remap_dist_to_vocab(p_dist);
   };
   for (int i = 0; i < n_dft; ++i) {
     build_row_dist(i);
@@ -4446,12 +4688,12 @@ bool Gemma4Engine::step_tree_stochastic(const SpecTree& tree, const std::vector<
                                  ? (history_before_tree.size() - need_hist)
                                  : 0;
       for (size_t i = h_start; i < history_before_tree.size(); ++i) {
-        const int32_t tid = history_before_tree[i];
-        if (tid >= 0 && tid < V) uniq.push_back(tid);
+        const int32_t lid = vocab_to_lm(history_before_tree[i]);
+        if (lid >= 0 && lid < V) uniq.push_back(lid);
       }
       for (size_t i = p_start; i < path_toks.size(); ++i) {
-        const int32_t tid = path_toks[i];
-        if (tid >= 0 && tid < V) uniq.push_back(tid);
+        const int32_t lid = vocab_to_lm(path_toks[i]);
+        if (lid >= 0 && lid < V) uniq.push_back(lid);
       }
       std::sort(uniq.begin(), uniq.end());
       uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
@@ -4491,20 +4733,18 @@ bool Gemma4Engine::step_tree_stochastic(const SpecTree& tree, const std::vector<
   if (rep_ok) {
     auto* d_pkts = reinterpret_cast<mtp::StochCandPacket*>(d_logits + static_cast<size_t>(R) * V);
     auto* d_reps = reinterpret_cast<int32_t*>(d_pkts + R);
+    auto* d_n_rep = d_reps + static_cast<size_t>(R) * 256;
     if (sp.has_penalties()) {
-      cuda_chk(cudaMemcpyAsync(d_reps, h_verify_rep_, static_cast<size_t>(R) * 256 * sizeof(int32_t),
+      std::memcpy(h_verify_rep_ + static_cast<size_t>(R) * 256, n_rep, static_cast<size_t>(R) * sizeof(int32_t));
+      cuda_chk(cudaMemcpyAsync(d_reps, h_verify_rep_,
+                               (static_cast<size_t>(R) * 256 + static_cast<size_t>(R)) * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream_main_), "H2D tree verify reps");
+      mtp::launch_apply_repeat_penalty_batch(d_logits, V, R, d_reps, d_n_rep,
+                                             sp.repeat_penalty, stream_main_, sp.presence_penalty);
     }
-    for (int r = 0; r < R; ++r) {
-      float* d_row = d_logits + static_cast<size_t>(r) * V;
-      if (sp.has_penalties() && n_rep[r] > 0) {
-        mtp::launch_apply_repeat_penalty(d_row, V, d_reps + static_cast<size_t>(r) * 256,
-                                         n_rep[r], sp.repeat_penalty, stream_main_, sp.presence_penalty);
-      }
-      mtp::launch_logits_compact_cutoff(d_row, V, sp.temperature,
-                                        d_lm_blk_val_ + static_cast<size_t>(r) * ops::kLmArgmaxMaxBlocks,
-                                        d_lm_out_val_ + r, d_pkts + r, stream_main_, sp.min_p);
-    }
+    mtp::launch_logits_compact_cutoff_batch(d_logits, V, R, sp.temperature,
+                                            d_lm_blk_val_, ops::kLmArgmaxMaxBlocks,
+                                            d_lm_out_val_, d_pkts, stream_main_, sp.min_p);
     cuda_chk(cudaMemcpyAsync(h_pkts, d_pkts, static_cast<size_t>(R) * sizeof(mtp::StochCandPacket),
                              cudaMemcpyDeviceToHost, stream_main_), "D2H tree verify pkts");
     cuda_chk(cudaStreamSynchronize(stream_main_), "sync tree verify pkts");
@@ -4524,15 +4764,24 @@ bool Gemma4Engine::step_tree_stochastic(const SpecTree& tree, const std::vector<
       cuda_chk(cudaStreamSynchronize(stream_main_), "sync tree row fallback");
       build_sparse_dist(h_row, V, sp, nullptr, 0, out);
     } else {
-      path_toks = history_before_tree;
+      path_toks.clear();
+      for (int32_t tid : history_before_tree) {
+        const int32_t lid = vocab_to_lm(tid);
+        if (lid >= 0 && lid < V) path_toks.push_back(lid);
+      }
       std::vector<int32_t> anc_t;
       int anc = r;
-      while (anc > 0) { anc_t.push_back(tree.tokens[anc]); anc = tree.parent[anc]; }
+      while (anc > 0) {
+        const int32_t lid = vocab_to_lm(tree.tokens[anc]);
+        if (lid >= 0 && lid < V) anc_t.push_back(lid);
+        anc = tree.parent[anc];
+      }
       std::reverse(anc_t.begin(), anc_t.end());
       path_toks.insert(path_toks.end(), anc_t.begin(), anc_t.end());
       build_sparse_dist(h_batch_logits_ + static_cast<size_t>(r) * V, V, sp,
                         path_toks.data(), path_toks.size(), out);
     }
+    remap_dist_to_vocab(out);
   };
 
   auto subtract_and_renorm = [](SparseDist& p_cur, const SparseDist& q_c) {
@@ -5236,28 +5485,32 @@ bool Gemma4Engine::prefill_chunk_borrowed(PrefillBorrowCtx& ctx, const int32_t* 
         d_final_norm_, d_lm_sign_in_,
         n_logits_tail, spec::kHiddenSize, 256, spec::kRmsNormEps,
         d_x_i8_, d_x_sc_, d_x_sum_, d_norm_, stream_main_);
-    if (lm_head_.is_q4()) {
-      ops::launch_q4_lm_head_batch_argmax(
-          lm_head_.q4_qs, lm_head_.q4_sc, lm_head_.M, lm_head_.K, n_logits_tail,
-          d_x_i8_, d_x_sc_, spec::kFinalLogitSoftcap,
-          d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
+    if (next_tokens_out == nullptr && max_logits_out == nullptr) {
+      cuda_chk(cudaStreamSynchronize(stream_main_), "sync big norm");
     } else {
-      ops::launch_plain8_lm_head_batch_argmax(
-          lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, n_logits_tail,
-          d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap,
-          d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
-    }
-    cuda_chk(cudaMemcpyAsync(h_next_tok_, d_lm_out_idx_, n_logits_tail * sizeof(int32_t),
-                             cudaMemcpyDeviceToHost, stream_main_), "D2H big tok");
-    cuda_chk(cudaMemcpyAsync(h_max_logit_, d_lm_out_val_, n_logits_tail * sizeof(float),
-                             cudaMemcpyDeviceToHost, stream_main_), "D2H big logit");
-    cuda_chk(cudaStreamSynchronize(stream_main_), "sync big batch");
-    if (prof) { stats_.prof.lm_head_ms += ms_since(tlm); }
-    if (next_tokens_out) {
-      for (int i = 0; i < n_logits_tail; ++i) next_tokens_out[i] = h_next_tok_[i];
-    }
-    if (max_logits_out) {
-      for (int i = 0; i < n_logits_tail; ++i) max_logits_out[i] = h_max_logit_[i];
+      if (lm_head_.is_q4()) {
+        ops::launch_q4_lm_head_batch_argmax(
+            lm_head_.q4_qs, lm_head_.q4_sc, lm_head_.M, lm_head_.K, n_logits_tail,
+            d_x_i8_, d_x_sc_, spec::kFinalLogitSoftcap,
+            d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
+      } else {
+        ops::launch_plain8_lm_head_batch_argmax(
+            lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, n_logits_tail,
+            d_x_i8_, d_x_sc_, d_x_sum_, spec::kFinalLogitSoftcap,
+            d_lm_blk_val_, d_lm_blk_idx_, d_lm_out_val_, d_lm_out_idx_, stream_main_);
+      }
+      cuda_chk(cudaMemcpyAsync(h_next_tok_, d_lm_out_idx_, n_logits_tail * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, stream_main_), "D2H big tok");
+      cuda_chk(cudaMemcpyAsync(h_max_logit_, d_lm_out_val_, n_logits_tail * sizeof(float),
+                               cudaMemcpyDeviceToHost, stream_main_), "D2H big logit");
+      cuda_chk(cudaStreamSynchronize(stream_main_), "sync big batch");
+      if (prof) { stats_.prof.lm_head_ms += ms_since(tlm); }
+      if (next_tokens_out) {
+        for (int i = 0; i < n_logits_tail; ++i) next_tokens_out[i] = lm_to_vocab(h_next_tok_[i]);
+      }
+      if (max_logits_out) {
+        for (int i = 0; i < n_logits_tail; ++i) max_logits_out[i] = h_max_logit_[i];
+      }
     }
   } else {
     cuda_chk(cudaStreamSynchronize(stream_main_), "sync big chunk");
@@ -5516,6 +5769,7 @@ void Gemma4Engine::run_lm_head_batch_argmax(const float* d_hidden, int n_rows, i
   cuda_chk(cudaMemcpyAsync(h_out_toks, d_lm_out_idx_, static_cast<size_t>(n_rows) * sizeof(int32_t),
                            cudaMemcpyDeviceToHost, stream_main_), "D2H df argmax");
   cuda_chk(cudaStreamSynchronize(stream_main_), "sync df argmax");
+  for (int i = 0; i < n_rows; ++i) h_out_toks[i] = lm_to_vocab(h_out_toks[i]);
 }
 
 void Gemma4Engine::run_lm_head_batch_logits(const float* d_hidden, int n_rows,
@@ -5533,10 +5787,26 @@ void Gemma4Engine::run_lm_head_batch_logits(const float* d_hidden, int n_rows,
         lm_head_.u8, lm_head_.s_row, lm_head_.M, lm_head_.K, n_rows,
         d_x_i8_, d_x_sc_, d_x_sum_, softcap, d_logits, stream_main_);
   }
-  cuda_chk(cudaMemcpyAsync(h_out_logits, d_logits,
-                           static_cast<size_t>(n_rows) * lm_head_.M * sizeof(float),
-                           cudaMemcpyDeviceToHost, stream_main_), "D2H df logits");
-  cuda_chk(cudaStreamSynchronize(stream_main_), "sync df logits");
+  if (lm_short_to_vocab_.empty()) {
+    cuda_chk(cudaMemcpyAsync(h_out_logits, d_logits,
+                             static_cast<size_t>(n_rows) * lm_head_.M * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream_main_), "D2H df logits");
+    cuda_chk(cudaStreamSynchronize(stream_main_), "sync df logits");
+  } else {
+    const int V_eff = lm_head_.M;
+    cuda_chk(cudaMemcpyAsync(h_batch_logits_, d_logits,
+                             static_cast<size_t>(n_rows) * V_eff * sizeof(float),
+                             cudaMemcpyDeviceToHost, stream_main_), "D2H df sl logits");
+    cuda_chk(cudaStreamSynchronize(stream_main_), "sync df sl logits");
+    for (int r = 0; r < n_rows; ++r) {
+      float* dst = h_out_logits + static_cast<size_t>(r) * spec::kVocabSize;
+      std::fill(dst, dst + spec::kVocabSize, -1e9f);
+      const float* src = h_batch_logits_ + static_cast<size_t>(r) * V_eff;
+      for (int i = 0; i < V_eff; ++i) {
+        dst[lm_short_to_vocab_[static_cast<size_t>(i)]] = src[i];
+      }
+    }
+  }
 }
 
 }  // namespace g4x

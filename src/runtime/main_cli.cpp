@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -63,6 +65,7 @@ int main(int argc, char** argv) {
     else if (a == "--moe-wthr" && i + 1 < argc) cfg.moe_wthr = std::atof(argv[++i]);
     else if (a == "--mtp-full-vocab") mtp_full_vocab = true;
     else if (a == "--mtp-shortlist" && i + 1 < argc) mtp_shortlist_path = argv[++i];
+    else if (a == "--lm-shortlist" && i + 1 < argc) cfg.lm_shortlist_path = argv[++i];
     else if (a == "--no-verify-graph") cfg.verify_cuda_graph = false;
     else if (a == "--vram-q2") cfg.vram_q2 = true;
     else if (a == "--vram-mixed" && i + 1 < argc) cfg.vram_mixed_exact = std::atoi(argv[++i]);
@@ -73,6 +76,11 @@ int main(int argc, char** argv) {
     else if (a == "--prompt-lookup") use_prompt_lookup = true;
     else if (a == "--no-prompt-lookup") use_prompt_lookup = false;
     else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
+    else if (a == "--prompt-file" && i + 1 < argc) {
+      std::ifstream pfs(argv[++i]);
+      if (!pfs) { std::fprintf(stderr, "Error: cannot open --prompt-file\n"); return 1; }
+      std::ostringstream pss; pss << pfs.rdbuf(); prompt = pss.str();
+    }
     else if (a == "--image" && i + 1 < argc) image_paths.push_back(argv[++i]);
     else if (a == "--max-tokens" && i + 1 < argc) max_tokens = std::atoi(argv[++i]);
     else if (a == "--ctx" && i + 1 < argc) cfg.max_ctx = std::atoi(argv[++i]);

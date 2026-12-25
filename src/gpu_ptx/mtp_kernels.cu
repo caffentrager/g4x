@@ -1166,4 +1166,128 @@ void launch_logits_compact_cutoff(const float* d_logits, int V, float temperatur
   logits_compact_cutoff_kernel<<<nblk, 256, 0, s>>>(d_logits, V, d_max_out, margin, d_pkt);
 }
 
+__global__ void apply_repeat_penalty_batch_kernel(float* __restrict__ logits, int V,
+                                                  const int32_t* __restrict__ uniq_ids_256,
+                                                  const int32_t* __restrict__ n_uniq_arr,
+                                                  float repeat_penalty, float presence_penalty) {
+  const int r = blockIdx.x;
+  const int n_uniq = n_uniq_arr[r];
+  if (n_uniq <= 0) return;
+  float* row_logits = logits + static_cast<size_t>(r) * V;
+  const int32_t* row_ids = uniq_ids_256 + static_cast<size_t>(r) * 256;
+  for (int i = threadIdx.x; i < n_uniq; i += blockDim.x) {
+    const int32_t tid = row_ids[i];
+    if (tid >= 0 && tid < V) {
+      float lg = row_logits[tid];
+      if (repeat_penalty > 1.0f) {
+        lg = (lg > 0.0f) ? (lg / repeat_penalty) : (lg * repeat_penalty);
+      }
+      if (presence_penalty != 0.0f) {
+        lg -= presence_penalty;
+      }
+      row_logits[tid] = lg;
+    }
+  }
+}
+
+__global__ void logits_max_s1_batch_kernel(const float* __restrict__ logits, int V,
+                                           float* __restrict__ blk_max, int blk_stride) {
+  const int r = blockIdx.y;
+  const float* row_logits = logits + static_cast<size_t>(r) * V;
+  float mx = -1e30f;
+  const int stride = gridDim.x * blockDim.x;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += stride) {
+    mx = fmaxf(mx, row_logits[i]);
+  }
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ float sm[8];
+  if (lane == 0) sm[wid] = mx;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? sm[lane] : -1e30f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0) blk_max[static_cast<size_t>(r) * blk_stride + blockIdx.x] = v;
+  }
+}
+
+__global__ void logits_max_s2_batch_kernel(const float* __restrict__ blk_max, int blk_stride, int n_blk,
+                                           float* __restrict__ max_out,
+                                           StochCandPacket* __restrict__ pkts) {
+  const int r = blockIdx.x;
+  const float* row_bm = blk_max + static_cast<size_t>(r) * blk_stride;
+  float mx = -1e30f;
+  for (int i = threadIdx.x; i < n_blk; i += blockDim.x) {
+    mx = fmaxf(mx, row_bm[i]);
+  }
+  const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+  __shared__ float sm[8];
+  if (lane == 0) sm[wid] = mx;
+  __syncthreads();
+  if (wid == 0) {
+    float v = (lane < 8) ? sm[lane] : -1e30f;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if (lane == 0) {
+      max_out[r] = v;
+      pkts[r].count = 0;
+    }
+  }
+}
+
+__global__ void logits_compact_cutoff_batch_kernel(const float* __restrict__ logits, int V,
+                                                   const float* __restrict__ max_ptr,
+                                                   float margin,
+                                                   StochCandPacket* __restrict__ pkts) {
+  const int r = blockIdx.y;
+  const float* row_logits = logits + static_cast<size_t>(r) * V;
+  StochCandPacket* pkt = pkts + r;
+  const float cutoff = max_ptr[r] - margin;
+  const int stride = gridDim.x * blockDim.x;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += stride) {
+    const float lg = row_logits[i];
+    if (lg >= cutoff) {
+      const int pos = atomicAdd(&pkt->count, 1);
+      if (pos < kStochMaxCand) {
+        pkt->vals[pos] = lg;
+        pkt->ids[pos] = i;
+      }
+    }
+  }
+}
+
+void launch_apply_repeat_penalty_batch(float* d_logits, int V, int R,
+                                       const int32_t* d_uniq_ids_256, const int32_t* d_n_uniq,
+                                       float repeat_penalty, cudaStream_t s,
+                                       float presence_penalty) {
+  if (R <= 0 || (repeat_penalty <= 1.0f && presence_penalty == 0.0f)) return;
+  apply_repeat_penalty_batch_kernel<<<R, 256, 0, s>>>(
+      d_logits, V, d_uniq_ids_256, d_n_uniq, repeat_penalty, presence_penalty);
+}
+
+void launch_logits_compact_cutoff_batch(const float* d_logits, int V, int R, float temperature,
+                                        float* d_blk_max, int blk_stride, float* d_max_out,
+                                        StochCandPacket* d_pkts, cudaStream_t s,
+                                        float min_p) {
+  if (R <= 0) return;
+  constexpr int nblk = 256;
+  float margin = 18.0f * fmaxf(0.05f, temperature);
+  if (min_p > 0.0f && temperature > 0.0f) {
+    if (min_p >= 1.0f) {
+      margin = fminf(margin, 1e-3f);
+    } else {
+      const float mp_margin = -temperature * logf(min_p) + 1e-3f;
+      margin = fminf(margin, mp_margin);
+    }
+  }
+  const dim3 grid(nblk, R);
+  logits_max_s1_batch_kernel<<<grid, 256, 0, s>>>(d_logits, V, d_blk_max, blk_stride);
+  logits_max_s2_batch_kernel<<<R, 256, 0, s>>>(d_blk_max, blk_stride, nblk, d_max_out, d_pkts);
+  logits_compact_cutoff_batch_kernel<<<grid, 256, 0, s>>>(d_logits, V, d_max_out, margin, d_pkts);
+}
+
 }  // namespace g4x::mtp

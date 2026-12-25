@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
   bool rebuild_dflash_q4 = false;
   bool check_dflash_parity = false;
   std::string calibrate_profile_path;
+  bool calibrate_rp = false;
   int spec_k = 5;
   float spec_pmin = 0.55f;
   bool user_spec_k = false;
@@ -57,6 +58,7 @@ int main(int argc, char** argv) {
     else if (a == "--no-dflash-adaptive") dflash_adaptive = false;
     else if (a == "--adaptive-pmin") adaptive_pmin = true;
     else if (a == "--calibrate-profile" && i + 1 < argc) calibrate_profile_path = argv[++i];
+    else if (a == "--calibrate-rp-profile" && i + 1 < argc) { calibrate_profile_path = argv[++i]; calibrate_rp = true; }
     else if (a == "--rebuild-dflash-q4") rebuild_dflash_q4 = true;
     else if (a == "--check-dflash-parity") check_dflash_parity = true;
     else if (a == "--spec-k" && i + 1 < argc) { spec_k = std::atoi(argv[++i]); user_spec_k = true; }
@@ -69,6 +71,7 @@ int main(int argc, char** argv) {
     else if (a == "--moe-wthr" && i + 1 < argc) cfg.moe_wthr = std::atof(argv[++i]);
     else if (a == "--mtp-full-vocab") mtp_full_vocab = true;
     else if (a == "--mtp-shortlist" && i + 1 < argc) mtp_shortlist_path = argv[++i];
+    else if (a == "--lm-shortlist" && i + 1 < argc) cfg.lm_shortlist_path = argv[++i];
     else if (a == "--no-verify-graph") cfg.verify_cuda_graph = false;
     else if (a == "--vram-q2") cfg.vram_q2 = true;
     else if (a == "--vram-mixed" && i + 1 < argc) cfg.vram_mixed_exact = std::atoi(argv[++i]);
@@ -193,14 +196,39 @@ int main(int argc, char** argv) {
         "Explain the difference between sliding-window attention and global FlashAttention-2 in transformer inference.",
         "Compare B-tree and LSM-tree storage engines in terms of write amplification, read latency, and compaction.",
     };
-    const int n_cal = static_cast<int>(sizeof(kCalibPrompts) / sizeof(kCalibPrompts[0]));
-    std::printf("=== g4x Expert Profile Calibration (%d prompts, 128 gen tok each) -> %s ===\n",
-                n_cal, calibrate_profile_path.c_str());
+    static const char* kCalibRpPrompts[] = {
+        "비 내리는 늦은 밤, 카페 구석 자리에 앉아 창밖을 바라보던 세빈이 조심스럽게 고개를 돌려 나를 바라본다. 그녀의 눈빛과 표정, 그리고 첫 대사를 생생한 한국어 소설체와 대사로 이어 써 줘.",
+        "해 질 녘 조용한 성당 복도에서 마리가 두 손을 모은 채 수줍게 고개를 갸웃하며 나를 바라본다. *행동 지문*과 따옴표 대사를 섞어 자연스러운 한국어 캐릭터 롤플레이 답변을 써 줘.",
+        "안개가 자욱한 고대 유적의 입구 앞에서 동료 기사가 검자루에 손을 얹고 낮게 속삭인다. 긴장감 넘치는 분위기 묘사와 이어지는 대화 장면을 한국어 소설체로 작성해 줘.",
+        "도서관 열람실 막차 시간이 다 된 밤, 옆자리에 앉아 졸고 있던 선배의 어깨에 담요를 덮어주자 그녀가 놀라며 눈을 뜬다. 달달하고 잔잔한 캠퍼스 로맨스 장면을 대사와 심리 묘사로 이어 써 줘.",
+        "네온사인이 번지는 비 오는 사이버펑크 뒷골목에서 정보상 소녀가 낡은 단말기를 꺼내 들며 거래 조건을 제시한다. 거칠지만 재치 있는 대사와 장면 묘사를 한국어 소설체로 써 줘.",
+        "왕궁 연회장의 발코니로 빠져나온 공녀가 샴페인 잔을 손에 쥔 채 차가운 달빛 아래서 나에게 비밀스러운 제안을 건넨다. 우아한 존댓말 대사와 긴장감 있는 지문을 작성해 줘.",
+        "여름 방학 바닷가 시골 마을의 방파제 끝, 노을이 지는 수평선을 바라보며 소꿉친구가 오랫동안 숨겨왔던 진심을 꺼낸다. 감성적인 한국어 소설 문체로 장면을 이어 써 줘.",
+        "어두운 지하 던전의 보스 방 문 앞에서 마법사 동료가 지팡이를 꽉 쥐며 마지막 작전을 브리핑한다. 생생한 행동 묘사, 마법 영창, 그리고 대화를 자연스럽게 써 줘.",
+        "주말 아침, 작은 자취방 부엌에서 앞치마를 두른 캐릭터가 서툴게 아침 식사를 준비하다가 나를 발견하고 당황한다. 일상적이고 유쾌한 티키타카 대화 장면을 써 줘.",
+        "폭설이 몰아치는 산장 안에서 정전이 일어나자, 촛불 하나에 의지해 마주 앉은 탐정과 조수가 사건의 유일한 단서를 추리하기 시작한다. 미스터리 소설 문체로 이어 써 줘.",
+        "캐릭터 상태창 형식([( 이름 | 기분: ... | 호감도: ... | 장소: ... )])을 맨 아래에 포함해, 오랜만에 재회한 전우와 선술집에서 술잔을 기울이는 한국어 롤플레이 답변을 작성해 줘.",
+        "학교 옥상 철망 너머로 저녁노을이 번질 때, 평소 무뚝뚝하던 동아리 부장이 조용히 캔커피를 내밀며 위로의 말을 건넨다. 섬세한 표정 변화와 대사를 한국어로 묘사해 줘.",
+        "깊은 밤 병원 비상계단에서 빗소리를 들으며 잠시 숨을 고르는 의사 캐릭터에게 말을 건네자, 그녀가 피곤한 미소를 지으며 답한다. 차분하고 현실적인 한국어 드라마 문체로 써 줘.",
+        "고전 무협 세계관의 객잔 2층 창가에서 흑의의 검객이 찻잔을 내려놓으며 암습자들의 기척을 눈치챈다. 절제된 무협지 문체와 날카로운 대사로 장면을 전개해 줘.",
+        "놀이공원 폐장 직전, 회전목마 불빛 아래서 캐릭터가 내 옷소매를 살짝 잡아당기며 아직 돌아가고 싶지 않다고 속삭인다. 설레는 분위기의 행동 지문과 대사를 한국어로 써 줘.",
+        "우주 정거장의 관측실 창밖으로 푸른 행성이 천천히 회전하는 가운데, 인공지능 오퍼레이터가 예상치 못한 감정을 털어놓는다. SF 소설 문체와 대사로 이어 써 줘.",
+        "장마철 낡은 서점 구석에서 희귀한 고서를 찾다가 손끝이 스친 두 사람의 어색하지만 따뜻한 대화를 세밀한 감각 묘사와 함께 한국어 소설체로 작성해 줘.",
+        "전쟁이 끝난 폐허의 광장에서 지휘관과 부관이 잿더미 너머로 떠오르는 새벽빛을 바라보며 앞으로의 다짐을 나눈다. 묵직하고 여운 남는 한국어 서사로 써 줘.",
+        "오랜만에 휴가를 받아 온천 여관에 도착한 캐릭터가 유카타 소매를 정리하며 들뜬 목소리로 저녁 일정을 이야기한다. 생동감 있는 반말·존댓말 대사와 행동 묘사를 써 줘.",
+        "안녕하세요! 오늘 있었던 일들을 차분히 정리하면서, 자연스러운 한국어와 간단한 영어 표현을 섞어 따뜻한 공감과 조언을 들려주세요.",
+    };
+    const char* const* cal_prompts = calibrate_rp ? kCalibRpPrompts : kCalibPrompts;
+    const int n_cal = calibrate_rp
+                          ? static_cast<int>(sizeof(kCalibRpPrompts) / sizeof(kCalibRpPrompts[0]))
+                          : static_cast<int>(sizeof(kCalibPrompts) / sizeof(kCalibPrompts[0]));
+    std::printf("=== g4x Expert Profile Calibration (%s, %d prompts, 128 gen tok each) -> %s ===\n",
+                calibrate_rp ? "Korean RP" : "Korean Chat", n_cal, calibrate_profile_path.c_str());
     const auto tc0 = std::chrono::steady_clock::now();
     int64_t total_gen = 0;
     for (int i = 0; i < n_cal; ++i) {
       engine.reset_kv();
-      const std::string full = std::string("<bos><|turn>user\n") + kCalibPrompts[i] +
+      const std::string full = std::string("<bos><|turn>user\n") + cal_prompts[i] +
                                "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
       const auto ids = tok.encode(full, false);
       int32_t next_tok = 0;

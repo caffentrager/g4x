@@ -52,6 +52,7 @@ struct EngineConfig {
   std::string expert_profile_path;  // Optional binary hit-count profile loaded on start & saved on unload
   bool expert_profile_readonly = false;  // Do not overwrite expert_profile_path on unload
   bool reset_expert_profile = false;     // Ignore existing file on load (for fresh calibration)
+  std::string lm_shortlist_path;    // Phase 17: Opt-in target LM head vocab shortlist (G4X_SHORTLIST_V1, e.g. 80K)
   bool profile = false;
   bool verbose = true;
 };
@@ -132,7 +133,8 @@ class Gemma4Engine {
                   std::string* err = nullptr,
                   const SamplingParams* sp = nullptr, uint64_t* rng_state = nullptr,
                   const std::vector<int32_t>* recent_tokens = nullptr,
-                  float* h_logits_out = nullptr);
+                  float* h_logits_out = nullptr,
+                  bool skip_logits_d2h = false);
 
   // Forward a causal batch of R tokens (1 <= R <= kMaxPrefillChunk) at positions [pos0 .. pos0+R-1].
   // - `n_logits_tail` in [0..min(R, 8)]: computes final norm (saved in d_tap_rows()) & LM-head argmax
@@ -451,6 +453,24 @@ class Gemma4Engine {
   float* d_final_norm_ = nullptr;
   uint32_t* d_lm_sign_in_ = nullptr;
   DevPlain8 lm_head_;
+  std::vector<int32_t> lm_short_to_vocab_;  // empty = full 262K vocab; else size == lm_head_.M
+  std::vector<int32_t> lm_vocab_to_short_;  // empty = full 262K vocab; else size == spec::kVocabSize (-1 if omitted)
+  int32_t lm_to_vocab(int32_t lid) const {
+    if (lm_short_to_vocab_.empty()) return lid;
+    return (lid >= 0 && lid < static_cast<int32_t>(lm_short_to_vocab_.size()))
+               ? lm_short_to_vocab_[static_cast<size_t>(lid)]
+               : lid;
+  }
+  int32_t vocab_to_lm(int32_t gid) const {
+    if (lm_vocab_to_short_.empty()) return gid;
+    return (gid >= 0 && gid < static_cast<int32_t>(lm_vocab_to_short_.size()))
+               ? lm_vocab_to_short_[static_cast<size_t>(gid)]
+               : -1;
+  }
+  void remap_dist_to_vocab(SparseDist& dist) const {
+    if (lm_short_to_vocab_.empty()) return;
+    for (auto& item : dist.items) item.id = lm_to_vocab(item.id);
+  }
 
   std::vector<LayerWeights> layers_;
 
@@ -714,6 +734,7 @@ class Gemma4Engine {
   int32_t* d_verify_pos0_ = nullptr;  // 4 B device pos0 pointer for verify CUDA Graphs
   void clear_verify_graphs();
   std::unordered_map<uint64_t, cudaGraphExec_t> verify_pre_moe_graphs_;
+  std::unordered_map<uint64_t, cudaGraphExec_t> verify_post_router_graphs_;
   bool verify_graph_warned_ = false;
   uint8_t* h_promote_bounce_ = nullptr;  // 5 MiB pinned host bounce buffer for truly async H2D promote
 

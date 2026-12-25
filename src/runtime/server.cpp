@@ -409,6 +409,7 @@ int main(int argc, char** argv) {
     else if (a == "--moe-wthr" && i + 1 < argc) cfg.moe_wthr = std::atof(argv[++i]);
     else if (a == "--mtp-full-vocab") mtp_full_vocab = true;
     else if (a == "--mtp-shortlist" && i + 1 < argc) mtp_shortlist_path = argv[++i];
+    else if (a == "--lm-shortlist" && i + 1 < argc) cfg.lm_shortlist_path = argv[++i];
     else if (a == "--no-verify-graph") cfg.verify_cuda_graph = false;
     else if (a == "--vram-q2") cfg.vram_q2 = true;
     else if (a == "--vram-mixed" && i + 1 < argc) cfg.vram_mixed_exact = std::atoi(argv[++i]);
@@ -457,6 +458,7 @@ int main(int argc, char** argv) {
           "  --tree-depth <D>         Max Tree-MTP depth (default 6)\n"
           "  --mtp-full-vocab         Disable FR-Spec 32K KO+EN MTP shortlist (use full 262K vocab)\n"
           "  --mtp-shortlist <path>   Build FR-Spec 32K shortlist from G4X_SHORTLIST_V1 or UTF-8 corpus\n"
+          "  --lm-shortlist <path>    Opt-in target LM head vocab shortlist (G4X_SHORTLIST_V1, e.g. 80K; frees ~272 MiB VRAM)\n"
           "  --no-verify-graph        Disable target verify pre-MoE CUDA Graph capture (R in 2..8)\n"
           "  --vram-q2                Store all VRAM-resident MoE experts as GPU-native Q2_LM (2.25 bpw)\n"
           "  --vram-mixed <N>         HOBBIT-VRAM: keep top N hottest experts exact 4.5bpw, rest Q2_LM\n"
@@ -851,13 +853,15 @@ int main(int argc, char** argv) {
       int32_t next_tok = 0;
       const int n_eval = static_cast<int>(prompt_ids.size() - lcp);
       cur_prefill_toks = prompt_ids.data();
+      const bool stochastic = sp.is_stochastic();
+      int32_t* pp_tok_ptr = stochastic ? nullptr : &next_tok;
       bool pp_ok = false;
       const bool want_ckpt = cacheable &&
                              stable_prefix_len >= 512 && stable_prefix_len < prompt_ids.size() &&
                              (prompt_ids.size() - stable_prefix_len) >= 128 && lcp < stable_prefix_len;
       if (!img_spans.empty()) {
         pp_ok = engine.prefill_multimodal(prompt_ids.data(), static_cast<int>(prompt_ids.size()), 0,
-                                          img_spans, &next_tok, nullptr, &err);
+                                          img_spans, pp_tok_ptr, nullptr, &err);
       } else if (want_ckpt) {
         const int n_pre = static_cast<int>(stable_prefix_len - lcp);
         const int n_suf = static_cast<int>(prompt_ids.size() - stable_prefix_len);
@@ -870,11 +874,11 @@ int main(int argc, char** argv) {
         if (pp_ok) {
           pp_ok = engine.prefill_tokens(prompt_ids.data() + stable_prefix_len, n_suf,
                                         static_cast<int>(stable_prefix_len),
-                                        &next_tok, nullptr, &err, /*compute_last_logits=*/true);
+                                        pp_tok_ptr, nullptr, &err, /*compute_last_logits=*/true);
         }
       } else {
         pp_ok = engine.prefill_tokens(prompt_ids.data() + lcp, n_eval, static_cast<int>(lcp),
-                                      &next_tok, nullptr, &err);
+                                      pp_tok_ptr, nullptr, &err);
       }
       cur_prefill_toks = nullptr;
       if (!pp_ok) {
@@ -896,7 +900,6 @@ int main(int argc, char** argv) {
         swa_ckpt_tokens.clear();
       }
       note_kv_written(prompt_ids.size());
-      const bool stochastic = sp.is_stochastic();
       if (stochastic) {
         next_tok = engine.sample_last_logits(sp, rng, prompt_ids);
       }

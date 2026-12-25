@@ -113,9 +113,10 @@ void launch_qk_norm_rope_kv_store_i8(const float* d_q_raw, const float* d_k_raw,
 
 // Unified unscaled GQA Attention reading INT8 KV (SWA K+V or Global single-buffer k_eq_v with on-the-fly RoPE!).
 // - Supports R >= 1 causal rows (row r attends up to `kv_end0 + r`; for MTP drafter pass R=1, kv_end0=seen).
-// - When R <= kMaxVerifyRows and d_split_buf != nullptr (sized >= R*n_q*kAttnMaxSplits*(hd+2) floats),
+// - When R <= kMaxVerifyRows and d_split_buf != nullptr (sized >= R*n_q*splits*(hd+2) floats,
+//   with splits <= 32 for R <= 8 and splits <= 16 for R in 9..16),
 //   uses multi-block Split-K across all 46 SMs (including indirect d_kv_end for MTP Global CUDA Graphs)!
-inline constexpr int kAttnMaxSplits = 16;
+inline constexpr int kAttnMaxSplits = 32;
 int gqa_attn_i8_num_splits(int R, int kv_end0, int window, bool is_global, bool has_split_buf, bool is_tree = false);
 void launch_gqa_attn_i8(const float* d_q,
                         const int8_t* d_k_i8, const __half* d_k_sc,
