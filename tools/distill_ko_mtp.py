@@ -587,7 +587,20 @@ def run_training(args: argparse.Namespace) -> None:
             allowed &= key > seen - window
         return allowed[None, None, :, :]
 
-    def unrolled_loss(student, emb_s, tap, kv28, kv29, t_ids, t_probs, unroll_k: int, *, fixed_rope: bool = True):
+    def unrolled_loss(
+        student,
+        emb_s,
+        tap,
+        kv28,
+        kv29,
+        t_ids,
+        t_probs,
+        unroll_k: int,
+        *,
+        fixed_rope: bool = True,
+        token_mask=None,
+        kl_weight: float = 0.7,
+    ):
         T = tap.shape[1]
         if not 1 <= unroll_k < T:
             raise ValueError(f"Need at least {unroll_k + 1} teacher positions, got {T}")
@@ -611,14 +624,26 @@ def run_training(args: argparse.Namespace) -> None:
             logp = F.log_softmax(logits.float(), dim=-1)
             logp_k = logp.gather(-1, t_ids[:, 1 + k : 1 + k + cur_T, :])
             probs = t_probs[:, 1 + k : 1 + k + cur_T, :]
-            kl_loss = F.kl_div(logp_k, probs, reduction="none").sum(dim=-1).mean()
+            kl_per_pos = F.kl_div(logp_k, probs, reduction="none").sum(dim=-1)
             target = t_ids[:, 1 + k : 1 + k + cur_T, 0]
-            ce_loss = F.nll_loss(logp.reshape(-1, logp.size(-1)), target.reshape(-1))
+            ce_per_pos = F.nll_loss(logp.reshape(-1, logp.size(-1)), target.reshape(-1), reduction="none").view_as(kl_per_pos)
+            if token_mask is not None:
+                m = token_mask[:, 1 + k : 1 + k + cur_T].to(kl_per_pos.dtype)
+                denom = m.sum()
+                if float(denom.item()) >= 1.0:
+                    kl_loss = (kl_per_pos * m).sum() / denom
+                    ce_loss = (ce_per_pos * m).sum() / denom
+                else:
+                    kl_loss = kl_per_pos.mean()
+                    ce_loss = ce_per_pos.mean()
+            else:
+                kl_loss = kl_per_pos.mean()
+                ce_loss = ce_per_pos.mean()
             kl_losses.append(kl_loss)
             ce_losses.append(ce_loss)
         kl = torch.stack(kl_losses).mean()
         ce = torch.stack(ce_losses).mean()
-        return 0.7 * kl + 0.3 * ce, kl.detach(), ce.detach()
+        return kl_weight * kl + (1.0 - kl_weight) * ce, kl.detach(), ce.detach()
 
     # Load Warm-start GGUF — keep student master weights in FP32 for AMP (autocast BF16)
     # so lr=1.5e-4..1.5e-5 AdamW updates never underflow BF16 precision (~6.7 GiB total).
@@ -628,6 +653,11 @@ def run_training(args: argparse.Namespace) -> None:
     student_dtype = torch.float32 if vram_gb >= 65 else torch.bfloat16
     student = Gemma4MtpStudent(vocab=262144).to(device="cuda", dtype=student_dtype)
     student.load_from_gguf_tensors(gguf_tensors)
+    if args.freeze_output_scales:
+        student.output_norm.weight.requires_grad_(False)
+        for blk in student.blocks:
+            blk.layer_output_scale.requires_grad_(False)
+        print("[Warmstart] Froze output_norm & blk.*.layer_output_scale (stochastic calibration protection)")
     print(f"[Warmstart] Loaded {len(gguf_tensors)} tensors ({student_dtype}) in {time.time() - t0:.1f}s")
 
     # Load Frozen Teacher
@@ -636,12 +666,14 @@ def run_training(args: argparse.Namespace) -> None:
     print(f"[Teacher] Loading {args.teacher_id} ...")
     tok = AutoTokenizer.from_pretrained(args.teacher_id, token=hf_token)
     extra_load_kw: dict[str, Any] = {}
+    has_pt27_props = hasattr(torch.cuda.get_device_properties(0), "memory_clock_rate")
     if args.experts_impl:
         extra_load_kw["experts_implementation"] = args.experts_impl
-    elif not hasattr(torch.cuda.get_device_properties(0), "memory_clock_rate"):
+    elif not has_pt27_props:
         # Work around transformers 5.x moe._cuda_strategy requiring PyTorch 2.7+ device properties
         # (batched_mm copies expert weights per token*top_k and OOMs on T=1024 prefill; eager uses ~50 MiB)
         extra_load_kw["experts_implementation"] = "eager"
+    print(f"[Teacher] torch={torch.__version__} | native_grouped_mm_ready={has_pt27_props} | experts_impl={extra_load_kw.get('experts_implementation', 'auto(grouped_mm)')}")
     if vram_gb >= 65 and not args.force_4bit:
         # transformers 5.x prefers `dtype`, fall back to `torch_dtype` for older versions
         try:
@@ -669,86 +701,191 @@ def run_training(args: argparse.Namespace) -> None:
         f"cache_kw={cache_kw}"
     )
 
-    # Build Dataset
+    # Build Dataset (either Stage-A on-policy JSONL or legacy HF off-policy streaming)
     def render_messages(msgs):
         norm = normalize_messages(msgs)
         if not norm:
             return ""
         return tok.apply_chat_template(norm, tokenize=False, add_generation_prompt=False, enable_thinking=False)
 
+    # Helper to compute exact assistant-prediction mask for Gemma 4 non-thinking turns.
+    # IMPORTANT: teacher target `t_ids[:, j]` at position `j` predicts token `j + 1`,
+    # so `pred_mask[0, j] = True` iff token `j + 1` is an assistant response token (incl. `<turn|>`).
+    assist_start_thought_ids = tok.encode("<|turn>model\n<|channel>thought\n<channel|>", add_special_tokens=False)
+    assist_start_plain_ids = tok.encode("<|turn>model\n", add_special_tokens=False)
+    turn_end_ids = tok.encode("<turn|>", add_special_tokens=False)
+
+    def build_assistant_pred_mask(id_list: list[int], prompt_len: int | None = None):
+        n = len(id_list)
+        tok_is_asst = torch.zeros(n, dtype=torch.bool)
+        if prompt_len is not None and 0 < prompt_len < n:
+            tok_is_asst[prompt_len:] = True
+            # Exclude trailing newline after `<turn|>` if present at the very end
+            if turn_end_ids and n >= len(turn_end_ids) + 1:
+                le = len(turn_end_ids)
+                if id_list[n - le - 1 : n - 1] == turn_end_ids:
+                    tok_is_asst[n - 1] = False
+        else:
+            if not assist_start_plain_ids or not turn_end_ids:
+                tok_is_asst[:] = True
+            else:
+                lt = len(assist_start_thought_ids)
+                lp = len(assist_start_plain_ids)
+                le = len(turn_end_ids)
+                i = 0
+                in_asst = False
+                while i < n:
+                    if not in_asst and lt > 0 and i + lt <= n and id_list[i : i + lt] == assist_start_thought_ids:
+                        i += lt
+                        in_asst = True
+                        continue
+                    if not in_asst and i + lp <= n and id_list[i : i + lp] == assist_start_plain_ids:
+                        i += lp
+                        in_asst = True
+                        continue
+                    if in_asst and i + le <= n and id_list[i : i + le] == turn_end_ids:
+                        tok_is_asst[i : i + le] = True  # Include <turn|> stop prediction
+                        i += le
+                        in_asst = False
+                        continue
+                    if in_asst:
+                        tok_is_asst[i] = True
+                    i += 1
+        pred_mask = torch.zeros((1, n), dtype=torch.bool)
+        if n > 1:
+            pred_mask[0, :-1] = tok_is_asst[1:]
+        if int(pred_mask.sum().item()) < 8:
+            pred_mask[:, :-1] = True
+        return pred_mask
+
     t0 = time.time()
-    samples: list[tuple[str, str]] = []
-    if args.custom_jsonl and os.path.exists(args.custom_jsonl):
-        custom_cnt = 0
-        with open(args.custom_jsonl, encoding="utf-8") as f:
+    use_asst_mask = bool(args.assistant_only_loss or args.onpolicy_jsonl)
+    ko_rp_valid: list[tuple[Any, Any]] = []
+    other_valid: list[tuple[Any, Any]] = []
+    counts = {"ko_rp": 0, "ko_gen": 0, "en": 0}
+
+    if args.onpolicy_jsonl:
+        if not os.path.exists(args.onpolicy_jsonl):
+            raise FileNotFoundError(f"--onpolicy-jsonl not found: {args.onpolicy_jsonl}")
+        n_onpol = 0
+        with open(args.onpolicy_jsonl, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
                 try:
-                    e = json.loads(line)
+                    rec = json.loads(line)
                 except ValueError:
                     continue
-                msgs = e.get("messages") or (e.get("payload") or {}).get("messages")
-                rendered = render_messages(msgs) if msgs else ""
-                if rendered:
-                    for _ in range(max(1, args.custom_repeat)):
-                        samples.append(("ko_rp_custom", rendered))
-                    custom_cnt += 1
-        print(f"[Data] Loaded {custom_cnt} custom Korean RP samples (x{max(1, args.custom_repeat)})")
-
-    scale = max(0.05, args.data_scale)
-    for tag, src_list in [("ko_rp", KO_RP_SOURCES), ("ko_gen", KO_GENERAL_SOURCES)]:
-        for ds_id, cfg_name, split, base_limit, fmt in src_list:
-            limit = max(1, int(round(base_limit * scale)))
-            try:
-                ds = load_dataset(ds_id, cfg_name, split=split, streaming=True)
-                cnt = 0
-                for row in ds:
-                    rendered = render_messages(extract_msgs_from_row(row, fmt))
+                source = str(rec.get("source") or "ko_rp")
+                prompt_text = rec.get("prompt_text")
+                prompt_tok_ids = rec.get("prompt_token_ids")
+                resp_text = rec.get("response_text")
+                if (prompt_tok_ids or prompt_text) and resp_text:
+                    p_ids = list(prompt_tok_ids) if isinstance(prompt_tok_ids, list) and prompt_tok_ids else tok(prompt_text, add_special_tokens=False)["input_ids"]
+                    r_ids = tok(resp_text + "<turn|>\n", add_special_tokens=False)["input_ids"]
+                    if len(r_ids) < max(16, args.unroll_k + 4):
+                        continue
+                    # Preserve full response tail when total length exceeds seq_len!
+                    max_p = max(32, seq_len - len(r_ids))
+                    if len(p_ids) > max_p:
+                        p_ids = p_ids[:16] + p_ids[-(max_p - 16) :]
+                    full_ids = (p_ids + r_ids)[:seq_len]
+                    p_len = min(len(p_ids), len(full_ids))
+                    ids_t = torch.tensor([full_ids], dtype=torch.long)
+                    mask_t = build_assistant_pred_mask(full_ids, prompt_len=p_len) if use_asst_mask else None
+                else:
+                    msgs = rec.get("messages") or []
+                    rendered = render_messages(msgs)
+                    if not rendered:
+                        continue
+                    ids_t = tok(rendered, truncation=True, max_length=seq_len, add_special_tokens=False, return_tensors="pt")["input_ids"]
+                    mask_t = build_assistant_pred_mask(ids_t[0].tolist()) if use_asst_mask else None
+                if ids_t.shape[1] < max(48, args.unroll_k + 8):
+                    continue
+                if source.startswith("ko_rp"):
+                    ko_rp_valid.append((ids_t, mask_t))
+                    counts["ko_rp"] += 1
+                elif source.startswith("ko"):
+                    other_valid.append((ids_t, mask_t))
+                    counts["ko_gen"] += 1
+                else:
+                    other_valid.append((ids_t, mask_t))
+                    counts["en"] += 1
+                n_onpol += 1
+        print(f"[Data] Loaded {n_onpol} on-policy trajectories from {args.onpolicy_jsonl} (assistant_only_loss={use_asst_mask})")
+    else:
+        samples: list[tuple[str, str]] = []
+        if args.custom_jsonl and os.path.exists(args.custom_jsonl):
+            custom_cnt = 0
+            with open(args.custom_jsonl, encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    msgs = e.get("messages") or (e.get("payload") or {}).get("messages")
+                    rendered = render_messages(msgs) if msgs else ""
                     if rendered:
-                        samples.append((tag, rendered))
-                        cnt += 1
-                    if cnt >= limit:
-                        break
-                print(f"[Data] Loaded {cnt:4d} from {ds_id} ({cfg_name})")
-            except Exception as ex:
-                print(f"[Data] Skipping {ds_id} ({cfg_name}): {ex}")
+                        for _ in range(max(1, args.custom_repeat)):
+                            samples.append(("ko_rp_custom", rendered))
+                        custom_cnt += 1
+            print(f"[Data] Loaded {custom_cnt} custom Korean RP samples (x{max(1, args.custom_repeat)})")
 
-    ko_count = sum(1 for tag, _ in samples if tag.startswith("ko"))
-    en_target = max(int(round(400 * scale)), ko_count // 4)
-    try:
-        ds_en = load_dataset("HuggingFaceH4/ultrachat_200k", "default", split="train_sft", streaming=True)
-        cnt = 0
-        for row in ds_en:
-            rendered = render_messages(row.get("messages") or [])
-            if rendered:
-                samples.append(("en_replay", rendered))
-                cnt += 1
-            if cnt >= en_target:
-                break
-        print(f"[Data] Loaded {cnt:4d} from HuggingFaceH4/ultrachat_200k (English replay)")
-    except Exception as ex:
-        print(f"[Data] Skipping English replay: {ex}")
+        scale = max(0.05, args.data_scale)
+        for tag, src_list in [("ko_rp", KO_RP_SOURCES), ("ko_gen", KO_GENERAL_SOURCES)]:
+            for ds_id, cfg_name, split, base_limit, fmt in src_list:
+                limit = max(1, int(round(base_limit * scale)))
+                try:
+                    ds = load_dataset(ds_id, cfg_name, split=split, streaming=True)
+                    cnt = 0
+                    for row in ds:
+                        rendered = render_messages(extract_msgs_from_row(row, fmt))
+                        if rendered:
+                            samples.append((tag, rendered))
+                            cnt += 1
+                        if cnt >= limit:
+                            break
+                    print(f"[Data] Loaded {cnt:4d} from {ds_id} ({cfg_name})")
+                except Exception as ex:
+                    print(f"[Data] Skipping {ds_id} ({cfg_name}): {ex}")
 
-    ko_rp_valid, other_valid = [], []
-    counts = {"ko_rp": 0, "ko_gen": 0, "en": 0}
-    for source, text in samples:
-        lang = source.split("_", 1)[0]
-        if not text or (lang == "ko" and not any("가" <= ch <= "힣" for ch in text)):
-            continue
-        ids = tok(text, truncation=True, max_length=seq_len, add_special_tokens=False, return_tensors="pt")["input_ids"]
-        if ids.shape[1] < max(48, args.unroll_k + 8):
-            continue
-        if source.startswith("ko_rp"):
-            ko_rp_valid.append(ids)
-            counts["ko_rp"] += 1
-        elif lang == "ko":
-            other_valid.append(ids)
-            counts["ko_gen"] += 1
-        else:
-            other_valid.append(ids)
-            counts["en"] += 1
+        ko_count = sum(1 for tag, _ in samples if tag.startswith("ko"))
+        en_target = max(int(round(400 * scale)), ko_count // 4)
+        try:
+            ds_en = load_dataset("HuggingFaceH4/ultrachat_200k", "default", split="train_sft", streaming=True)
+            cnt = 0
+            for row in ds_en:
+                rendered = render_messages(row.get("messages") or [])
+                if rendered:
+                    samples.append(("en_replay", rendered))
+                    cnt += 1
+                if cnt >= en_target:
+                    break
+            print(f"[Data] Loaded {cnt:4d} from HuggingFaceH4/ultrachat_200k (English replay)")
+        except Exception as ex:
+            print(f"[Data] Skipping English replay: {ex}")
+
+        for source, text in samples:
+            lang = source.split("_", 1)[0]
+            if not text or (lang == "ko" and not any("가" <= ch <= "힣" for ch in text)):
+                continue
+            ids = tok(text, truncation=True, max_length=seq_len, add_special_tokens=False, return_tensors="pt")["input_ids"]
+            if ids.shape[1] < max(48, args.unroll_k + 8):
+                continue
+            mask_t = build_assistant_pred_mask(ids[0].tolist()) if use_asst_mask else None
+            if source.startswith("ko_rp"):
+                ko_rp_valid.append((ids, mask_t))
+                counts["ko_rp"] += 1
+            elif lang == "ko":
+                other_valid.append((ids, mask_t))
+                counts["ko_gen"] += 1
+            else:
+                other_valid.append((ids, mask_t))
+                counts["en"] += 1
 
     total_ko = counts["ko_rp"] + counts["ko_gen"]
     total = total_ko + counts["en"]
@@ -801,8 +938,9 @@ def run_training(args: argparse.Namespace) -> None:
         top1_hits = [0] * args.unroll_k
         top5_hits = [0] * args.unroll_k
         totals = [0] * args.unroll_k
-        for inp_cpu in val_samples:
+        for inp_cpu, mask_cpu in val_samples:
             inp = inp_cpu.to(device)
+            mask_d = mask_cpu.to(device) if mask_cpu is not None else None
             emb_s, tap, kv28, kv29, t_ids, _ = extract_teacher_targets(inp)
             T = tap.shape[1]
             if T <= args.unroll_k + 1:
@@ -826,8 +964,17 @@ def run_training(args: argparse.Namespace) -> None:
                     cur_tap = next_tap[:, :-1]
                     target = t_ids[:, 1 + k : 1 + k + cur_T, 0]
                     top5 = torch.topk(logits.float(), 5, dim=-1).indices
-                    top1_hits[k] += int((top5[..., 0] == target).sum().item())
-                    top5_hits[k] += int((top5 == target.unsqueeze(-1)).any(dim=-1).sum().item())
+                    hit1 = (top5[..., 0] == target)
+                    hit5 = (top5 == target.unsqueeze(-1)).any(dim=-1)
+                    if mask_d is not None:
+                        mk = mask_d[:, 1 + k : 1 + k + cur_T]
+                        if int(mk.sum().item()) > 0:
+                            top1_hits[k] += int((hit1 & mk).sum().item())
+                            top5_hits[k] += int((hit5 & mk).sum().item())
+                            totals[k] += int(mk.sum().item())
+                            continue
+                    top1_hits[k] += int(hit1.sum().item())
+                    top5_hits[k] += int(hit5.sum().item())
                     totals[k] += int(target.numel())
         top1_rates = [top1_hits[k] / max(1, totals[k]) for k in range(args.unroll_k)]
         top5_rates = [top5_hits[k] / max(1, totals[k]) for k in range(args.unroll_k)]
@@ -860,12 +1007,14 @@ def run_training(args: argparse.Namespace) -> None:
         return
 
     total_opt_steps = math.ceil(max_steps / args.grad_accum)
-    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=0.01, betas=(0.9, 0.95))
+    trainable_params = [p for p in student.parameters() if p.requires_grad]
+    opt = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=0.01, betas=(0.9, 0.95))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_opt_steps, eta_min=args.lr * 0.1)
     plan = (max_steps, args.grad_accum, args.unroll_k, fixed_rope)
     micro_step = 0
     opt_step = 0
     best_e_accept = -1.0
+    best_tensors_fp32 = None
 
     if os.path.exists(ckpt_path) and not args.no_resume:
         ck = torch.load(ckpt_path, map_location="cpu", weights_only=True)
@@ -899,10 +1048,19 @@ def run_training(args: argparse.Namespace) -> None:
         group_size = min(args.grad_accum, max_steps - micro_step)
         opt.zero_grad(set_to_none=True)
         for _ in range(group_size):
-            inp = train_samples[micro_step % len(train_samples)].to(device)
+            inp_cpu, mask_cpu = train_samples[micro_step % len(train_samples)]
+            inp = inp_cpu.to(device)
+            mask_d = mask_cpu.to(device) if mask_cpu is not None else None
             targets = extract_teacher_targets(inp)
             with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                loss, kl, ce = unrolled_loss(student, *targets, args.unroll_k, fixed_rope=fixed_rope)
+                loss, kl, ce = unrolled_loss(
+                    student,
+                    *targets,
+                    args.unroll_k,
+                    fixed_rope=fixed_rope,
+                    token_mask=mask_d,
+                    kl_weight=args.kl_weight,
+                )
             (loss / group_size).backward()
             running_loss += float(loss.item())
             running_kl += float(kl.item())
@@ -944,8 +1102,8 @@ def run_training(args: argparse.Namespace) -> None:
             log_metric({"event": "val", "micro_step": micro_step, "opt_step": opt_step, **val_res})
             if val_res["e_accept"] > best_e_accept:
                 best_e_accept = val_res["e_accept"]
-                trained_best = student.dump_to_gguf_tensors(gguf_tensors)
-                write_gguf_v3(best_q4_path, gguf_kvs, trained_best, quant_mode="q4_0", align=gguf_align)
+                best_tensors_fp32 = student.dump_to_gguf_tensors(gguf_tensors)
+                write_gguf_v3(best_q4_path, gguf_kvs, best_tensors_fp32, quant_mode="q4_0", align=gguf_align)
                 print(
                     f"[Best] New best E[acc]={best_e_accept:.3f} -> exported {best_q4_path} "
                     f"({os.path.getsize(best_q4_path)/1024**2:.1f} MiB)"
@@ -970,6 +1128,26 @@ def run_training(args: argparse.Namespace) -> None:
     if not args.skip_f16:
         write_gguf_v3(final_f16_path, gguf_kvs, trained_tensors, quant_mode="f16", align=gguf_align)
         print(f"[Export] F16  GGUF: {final_f16_path} ({os.path.getsize(final_f16_path)/1024**2:.1f} MiB)")
+    if args.wise_ft_alphas:
+        soup_src = best_tensors_fp32 if best_tensors_fp32 is not None else trained_tensors
+        soup_tag = "best" if best_tensors_fp32 is not None else "final"
+        for tok_a in args.wise_ft_alphas.split(","):
+            tok_a = tok_a.strip()
+            if not tok_a:
+                continue
+            alpha = float(tok_a)
+            if not (0.0 < alpha < 1.0):
+                continue
+            blended = {}
+            for k, (dims, orig_t, arr_new) in soup_src.items():
+                _, _, arr_base = gguf_tensors[k]
+                if k.endswith("layer_output_scale.weight") or k == "output_norm.weight":
+                    blended[k] = (dims, orig_t, arr_base.copy())
+                else:
+                    blended[k] = (dims, orig_t, ((1.0 - alpha) * arr_base + alpha * arr_new).astype(np.float32))
+            soup_path = os.path.join(args.out_dir, f"gemma-4-26B-A4B-ko-mtp-wiseft-a{int(round(alpha*100)):02d}-Q4_0.gguf")
+            write_gguf_v3(soup_path, gguf_kvs, blended, quant_mode="q4_0", align=gguf_align)
+            print(f"[Export] WiSE-FT ({soup_tag}) alpha={alpha:.2f}: {soup_path} ({os.path.getsize(soup_path)/1024**2:.1f} MiB)")
     print(f"[Done] Total training time: {(time.time() - train_t0)/60.0:.1f} min | Best E[acc]={best_e_accept:.3f}")
 
 
@@ -990,6 +1168,11 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--val-samples", type=int, default=32, help="Held-out Korean RP validation sample count")
     p.add_argument("--custom-jsonl", default="", help="Optional custom Korean RP JSONL ({\"messages\":[...]})")
     p.add_argument("--custom-repeat", type=int, default=3, help="Upsample weight for custom JSONL")
+    p.add_argument("--onpolicy-jsonl", default="", help="Stage-A on-policy JSONL from generate_onpolicy_ko_rp.py (v2)")
+    p.add_argument("--assistant-only-loss", action="store_true", help="Mask KL/CE & val strictly on assistant response tokens")
+    p.add_argument("--freeze-output-scales", action="store_true", help="Freeze output_norm & blk.*.layer_output_scale for stochastic calibration")
+    p.add_argument("--kl-weight", type=float, default=0.7, help="KL weight in (kl_weight*KL + (1-kl_weight)*CE); e.g. 0.85 for v2")
+    p.add_argument("--wise-ft-alphas", default="", help="Comma-separated WiSE-FT blend alphas vs warmstart (e.g. 0.35,0.55,0.75)")
     p.add_argument("--data-scale", type=float, default=1.0, help="Scale factor for dataset limits (e.g. 0.1 for smoke test)")
     p.add_argument("--seed", type=int, default=42, help="Random seed for validation split & shuffle")
     p.add_argument("--incremental-rope", action="store_true", help="Use pos0+k instead of runtime-aligned fixed pos0")
